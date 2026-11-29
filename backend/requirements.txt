@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+httpx
+pydantic
+pydantic-settings
+python-dotenv
+aiofiles
+python-multipart
+Pillow
+pillow-avif-plugin
+imagecodecs

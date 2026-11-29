@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AI 相册助手</string>
+    
+    <!-- 导航 -->
+    <string name="nav_gallery">相册</string>
+    <string name="nav_search">搜索</string>
+    <string name="nav_tasks">任务</string>
+    <string name="nav_settings">设置</string>
+    
+    <!-- 相册页面 -->
+    <string name="gallery_title">我的相册</string>
+    <string name="gallery_refresh">刷新</string>
+    <string name="gallery_back">返回</string>
+    <string name="gallery_select_count">分类 (%d)</string>
+    <string name="gallery_loading">加载中...</string>
+    <string name="gallery_error">加载失败</string>
+    <string name="gallery_retry">重试</string>
+    <string name="gallery_image_count">%d 张</string>
+    
+    <!-- 搜索页面 -->
+    <string name="search_title">搜索</string>
+    <string name="search_placeholder">搜索图片、标签...</string>
+    <string name="search_clear">清除</string>
+    <string name="search_popular_tags">热门标签</string>
+    <string name="search_no_results">未找到匹配的图片</string>
+    <string name="search_results_count">找到 %d 张图片</string>
+    <string name="search_hint">输入关键词或选择标签搜索</string>
+    
+    <!-- 任务页面 -->
+    <string name="tasks_title">任务</string>
+    <string name="tasks_empty">暂无任务</string>
+    <string name="tasks_empty_hint">在相册页面选择图片开始分类</string>
+    <string name="tasks_processed">已处理: %1$d/%2$d</string>
+    <string name="tasks_success_fail">成功: %1$d | 失败: %2$d</string>
+    <string name="tasks_eta">预计剩余: %s</string>
+    <string name="tasks_pause">暂停</string>
+    <string name="tasks_resume">继续</string>
+    <string name="tasks_stop">停止</string>
+    
+    <!-- 任务状态 -->
+    <string name="status_idle">空闲</string>
+    <string name="status_scanning">扫描中</string>
+    <string name="status_running">处理中</string>
+    <string name="status_paused">已暂停</string>
+    <string name="status_completed">已完成</string>
+    <string name="status_error">出错</string>
+    
+    <!-- 设置页面 -->
+    <string name="settings_title">设置</string>
+    <string name="settings_backend">后端服务</string>
+    <string name="settings_server_url">服务器地址</string>
+    <string name="settings_server_url_hint">http://192.168.1.100:8000</string>
+    <string name="settings_ai_model">AI 模型</string>
+    <string name="settings_api_url">API 地址</string>
+    <string name="settings_api_key">API Key</string>
+    <string name="settings_model_name">模型名称</string>
+    <string name="settings_classify">分类设置</string>
+    <string name="settings_batch_size">批量大小</string>
+    <string name="settings_concurrency">并发数</string>
+    <string name="settings_thumb_size">AI 识图分辨率</string>
+    <string name="settings_skip_processed">跳过已处理图片</string>
+    <string name="settings_fast_mode">快速模式（并发处理）</string>
+    <string name="settings_display">显示</string>
+    <string name="settings_blur_nsfw">模糊 NSFW 内容</string>
+    <string name="settings_nsfw_threshold">NSFW 阈值</string>
+    <string name="settings_storage">存储</string>
+    <string name="settings_albums_root">相册输出目录</string>
+    
+    <!-- 通用 -->
+    <string name="ok">确定</string>
+    <string name="cancel">取消</string>
+    <string name="show">显示</string>
+    <string name="hide">隐藏</string>
+    <string name="selected">已选中</string>
+</resources>

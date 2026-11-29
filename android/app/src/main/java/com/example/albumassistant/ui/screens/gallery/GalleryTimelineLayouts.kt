@@ -1,0 +1,1085 @@
+package com.example.albumassistant.ui.screens.gallery
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.staggeredgrid.LazyStaggeredGridState
+import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
+import androidx.compose.foundation.lazy.staggeredgrid.items as staggeredItems
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.UnfoldLess
+import androidx.compose.material.icons.filled.UnfoldMore
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import com.example.albumassistant.data.service.AlistService
+import com.example.albumassistant.data.service.MediaDimensionProber
+import com.example.albumassistant.domain.model.FolderNode
+import com.example.albumassistant.domain.model.ImageAsset
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/**
+ * 时间轴月份分组结果（纯 Kotlin，便于 JVM 单元测试验证）。
+ */
+data class TimelineMonthSection(
+    val monthKey: String,
+    val displayTitle: String,
+    val year: Int,
+    val month: Int,
+    val images: List<ImageAsset>
+)
+
+sealed class TimelineGridEntry {
+    abstract val stableKey: String
+    abstract val sectionTitle: String
+
+    data class MonthHeader(
+        val monthKey: String,
+        val displayTitle: String,
+        val itemCount: Int,
+        val isCollapsed: Boolean = false
+    ) : TimelineGridEntry() {
+        override val stableKey: String = "tl_hdr_$monthKey"
+        override val sectionTitle: String = displayTitle
+    }
+
+    data class PhotoTile(
+        val image: ImageAsset,
+        val spanCols: Int,
+        val isHero: Boolean,
+        val monthKey: String,
+        override val sectionTitle: String
+    ) : TimelineGridEntry() {
+        override val stableKey: String = "tl_img_${image.id}"
+    }
+}
+
+/**
+ * 纯函数解析 `ImageAsset.modified` 为毫秒时间戳（支持 epoch ms / sec / 常见日期时间字符串）。
+ */
+fun parseTimelineEpochMs(modified: String): Long {
+    val raw = modified.trim()
+    if (raw.isEmpty()) return 0L
+    raw.toLongOrNull()?.let { value ->
+        return when {
+            value > 1_000_000_000_000L -> value
+            value > 1_000_000_000L -> value * 1000L
+            else -> value
+        }
+    }
+    val patterns = listOf(
+        "yyyy-MM-dd HH:mm:ss",
+        "yyyy-MM-dd HH:mm",
+        "yyyy/MM/dd HH:mm:ss",
+        "yyyy/MM/dd HH:mm",
+        "yyyy-MM-dd'T'HH:mm:ss",
+        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+        "yyyy-MM-dd"
+    )
+    for (p in patterns) {
+        try {
+            val parsed = SimpleDateFormat(p, Locale.US).parse(raw)?.time
+            if (parsed != null && parsed > 0L) return parsed
+        } catch (_: Exception) {
+        }
+    }
+    return 0L
+}
+
+/**
+ * 按「年/月」将媒体列表分组并按时间倒序排列（最新月份在前）。
+ */
+fun groupImagesByTimelineMonth(
+    images: List<ImageAsset>,
+    isEnglish: Boolean = false
+): List<TimelineMonthSection> {
+    if (images.isEmpty()) return emptyList()
+    val cal = Calendar.getInstance()
+    val keyed = images.map { img ->
+        val epoch = parseTimelineEpochMs(img.modified)
+        if (epoch > 0L) {
+            cal.timeInMillis = epoch
+            val y = cal.get(Calendar.YEAR)
+            val m = cal.get(Calendar.MONTH) + 1
+            Triple(y * 100 + m, epoch, img)
+        } else {
+            Triple(0, 0L, img)
+        }
+    }
+
+    return keyed
+        .groupBy { it.first }
+        .entries
+        .sortedByDescending { it.key }
+        .map { (ym, group) ->
+            val sortedImgs = group.sortedByDescending { it.second }.map { it.third }
+            if (ym <= 0) {
+                TimelineMonthSection(
+                    monthKey = "0000-00",
+                    displayTitle = if (isEnglish) "Earlier" else "更早 / 未知时间",
+                    year = 0,
+                    month = 0,
+                    images = sortedImgs
+                )
+            } else {
+                val y = ym / 100
+                val m = ym % 100
+                val key = String.format(Locale.US, "%04d-%02d", y, m)
+                val title = if (isEnglish) {
+                    String.format(Locale.US, "%04d-%02d", y, m)
+                } else {
+                    "${y}年${m}月"
+                }
+                TimelineMonthSection(
+                    monthKey = key,
+                    displayTitle = title,
+                    year = y,
+                    month = m,
+                    images = sortedImgs
+                )
+            }
+        }
+}
+
+/**
+ * 构建智能 Hero Mosaic 时间轴网格项：
+ * - 当列数 >= 3 且某月份含 >= 3 张媒体时，自动将本月精选图（优先收藏 / 视频 / 首图）提权为 `2 列宽` Hero Tile，
+ *   营造高端相册编排节奏感，其余图片紧凑排列零浪费留白。
+ */
+fun buildTimelineMosaicEntries(
+    sections: List<TimelineMonthSection>,
+    favoritePaths: Set<String>,
+    columns: Int,
+    collapsedMonths: Set<String> = emptySet()
+): List<TimelineGridEntry> {
+    val safeCols = columns.coerceIn(2, 5)
+    val out = ArrayList<TimelineGridEntry>(sections.sumOf { it.images.size + 1 })
+    for (sec in sections) {
+        val collapsed = sec.monthKey in collapsedMonths
+        out.add(TimelineGridEntry.MonthHeader(sec.monthKey, sec.displayTitle, sec.images.size, collapsed))
+        if (collapsed) continue
+        val heroIdx = if (safeCols >= 3 && sec.images.size >= 3) {
+            sec.images.indexOfFirst { it.path in favoritePaths }
+                .takeIf { it >= 0 }
+                ?: sec.images.indexOfFirst { it.isVideo }.takeIf { it >= 0 }
+                ?: 0
+        } else -1
+
+        val ordered = if (heroIdx > 0) {
+            buildList(sec.images.size) {
+                add(sec.images[heroIdx])
+                sec.images.forEachIndexed { idx, asset -> if (idx != heroIdx) add(asset) }
+            }
+        } else {
+            sec.images
+        }
+
+        ordered.forEachIndexed { idx, asset ->
+            val promoteHero = heroIdx >= 0 && idx == 0
+            out.add(
+                TimelineGridEntry.PhotoTile(
+                    image = asset,
+                    spanCols = if (promoteHero) 2.coerceAtMost(safeCols) else 1,
+                    isHero = promoteHero,
+                    monthKey = sec.monthKey,
+                    sectionTitle = sec.displayTitle
+                )
+            )
+        }
+    }
+    return out
+}
+
+/**
+ * 根据双指捏合手势动态调整列数步进（纯函数，便于单测）：
+ * - 手指张开（zoom > 1.24）：列数减少（单图变大）5 -> 4 -> 3 -> 2；
+ * - 手指捏紧（zoom < 0.80）：列数增多（全局紧凑）2 -> 3 -> 4 -> 5。
+ */
+fun stepPinchGridColumns(currentColumns: Int, cumulativeZoom: Float): Int {
+    val cur = currentColumns.coerceIn(2, 5)
+    return when {
+        cumulativeZoom >= 1.24f -> (cur - 1).coerceAtLeast(2)
+        cumulativeZoom <= 0.80f -> (cur + 1).coerceAtMost(5)
+        else -> cur
+    }
+}
+
+/**
+ * 零冲突双指捏合列数缩放修饰符：
+ * - 仅在双指同时按下时介入，单指滑动/点击完全无拦截透传给底层 LazyGrid / StaggeredGrid！
+ */
+fun Modifier.pinchGridColumnResizer(
+    currentColumns: Int,
+    minColumns: Int = 2,
+    maxColumns: Int = 5,
+    onColumnsChange: (Int) -> Unit
+): Modifier = this.pointerInput(currentColumns, minColumns, maxColumns) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false)
+        var cumulativeZoom = 1f
+        var colsNow = currentColumns.coerceIn(minColumns, maxColumns)
+        do {
+            val event = awaitPointerEvent()
+            val pressedCount = event.changes.count { it.pressed }
+            if (pressedCount >= 2) {
+                val z = event.calculateZoom()
+                if (z != 1f && z.isFinite()) {
+                    cumulativeZoom *= z
+                    val stepped = stepPinchGridColumns(colsNow, cumulativeZoom).coerceIn(minColumns, maxColumns)
+                    if (stepped != colsNow) {
+                        colsNow = stepped
+                        cumulativeZoom = 1f
+                        onColumnsChange(stepped)
+                    }
+                    event.changes.forEach { it.consume() }
+                }
+            }
+        } while (event.changes.any { it.pressed })
+    }
+}
+
+/**
+ * 全相册时间轴视图（PLAN.md 专项四）：
+ * - 顶层悬浮当前「年/月」吸顶胶囊 + 智能 Hero Mosaic 排版（`GridItemSpan` 2 列精选卡）
+ * - 右缘高速时间拖拽滑块（Fast Scroller），按住滑动即刻跨越数千张照片并弹出大号月份胶囊
+ * - 支持双指捏合无缝切换 2 ↔ 3 ↔ 4 ↔ 5 列
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun GalleryTimelineView(
+    @Suppress("UNUSED_PARAMETER") folders: List<FolderNode>,
+    images: List<ImageAsset>,
+    columns: Int,
+    selectedIds: Set<String>,
+    @Suppress("UNUSED_PARAMETER") selectedFolderPaths: Set<String>,
+    @Suppress("UNUSED_PARAMETER") favoriteFolders: Set<String>,
+    favoriteImages: Set<String>,
+    blurNsfw: Boolean,
+    nsfwThreshold: Float,
+    showAnalysis: Boolean,
+    viewerBackground: String,
+    alistUrl: String,
+    alistToken: String,
+    isLoadingMore: Boolean,
+    gridState: LazyGridState,
+    @Suppress("UNUSED_PARAMETER") onFolderClick: (FolderNode) -> Unit,
+    @Suppress("UNUSED_PARAMETER") onFolderSelect: (FolderNode) -> Unit,
+    onImageClick: (ImageAsset) -> Unit,
+    onImageSelect: (ImageAsset) -> Unit,
+    onColumnsChange: (Int) -> Unit,
+    collapsedMonths: Set<String> = emptySet(),
+    onToggleMonthCollapse: ((String) -> Unit)? = null,
+    onToggleCollapseAll: ((List<String>) -> Unit)? = null,
+    topContentPadding: androidx.compose.ui.unit.Dp = 0.dp,
+    showStickyControls: Boolean = true,
+    itemOverlayBadge: ((ImageAsset) -> String?)? = null
+) {
+    val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
+    val haptic = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val safeCols = columns.coerceIn(2, 5)
+
+    val sections = remember(images, isEn) { groupImagesByTimelineMonth(images, isEn) }
+    val allMonthKeys = remember(sections) { sections.map { it.monthKey } }
+    val entries = remember(sections, favoriteImages, safeCols, collapsedMonths) {
+        buildTimelineMosaicEntries(sections, favoriteImages, safeCols, collapsedMonths)
+    }
+
+    val currentStickyInfo by remember(entries, sections) {
+        derivedStateOf {
+            val firstIdx = gridState.firstVisibleItemIndex.coerceIn(0, (entries.size - 1).coerceAtLeast(0))
+            when (val e = entries.getOrNull(firstIdx)) {
+                is TimelineGridEntry.MonthHeader -> e.monthKey to e.displayTitle
+                is TimelineGridEntry.PhotoTile -> e.monthKey to e.sectionTitle
+                null -> sections.firstOrNull()?.let { it.monthKey to it.displayTitle } ?: ("" to "")
+            }
+        }
+    }
+    val currentStickyMonthKey = currentStickyInfo.first
+    val currentStickyTitle = currentStickyInfo.second
+    val allCollapsed = allMonthKeys.isNotEmpty() && allMonthKeys.all { it in collapsedMonths }
+
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubFraction by remember { mutableFloatStateOf(0f) }
+    var scrubLabel by remember { mutableStateOf("") }
+
+    val scrollProgress by remember(entries.size) {
+        derivedStateOf {
+            val total = entries.size.coerceAtLeast(1)
+            (gridState.firstVisibleItemIndex.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pinchGridColumnResizer(
+                currentColumns = safeCols,
+                minColumns = 2,
+                maxColumns = 5,
+                onColumnsChange = { next ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onColumnsChange(next)
+                }
+            )
+    ) {
+        LazyVerticalGrid(
+            state = gridState,
+            columns = GridCells.Fixed(safeCols),
+            contentPadding = PaddingValues(
+                start = 2.dp,
+                end = 2.dp,
+                top = topContentPadding + if (currentStickyTitle.isNotEmpty() && images.isNotEmpty() && showStickyControls) 36.dp else 4.dp,
+                bottom = 148.dp
+            ),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            items(
+                items = entries,
+                key = { it.stableKey },
+                span = { entry ->
+                    when (entry) {
+                        is TimelineGridEntry.MonthHeader -> GridItemSpan(maxLineSpan)
+                        is TimelineGridEntry.PhotoTile -> GridItemSpan(entry.spanCols.coerceAtMost(maxLineSpan))
+                    }
+                },
+                contentType = { entry ->
+                    when (entry) {
+                        is TimelineGridEntry.MonthHeader -> "tl_header"
+                        is TimelineGridEntry.PhotoTile -> if (entry.isHero) "tl_hero" else "tl_tile"
+                    }
+                }
+            ) { entry ->
+                when (entry) {
+                    is TimelineGridEntry.MonthHeader -> {
+                        val canToggle = onToggleMonthCollapse != null
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    start = if (entry.isCollapsed) 6.dp else 0.dp,
+                                    end = if (entry.isCollapsed) 6.dp else 0.dp,
+                                    top = if (entry.isCollapsed) 5.dp else 10.dp,
+                                    bottom = if (entry.isCollapsed) 2.dp else 4.dp
+                                ),
+                            shape = RoundedCornerShape(if (entry.isCollapsed) 12.dp else 0.dp),
+                            color = if (entry.isCollapsed) MaterialTheme.colorScheme.surfaceContainerLow else Color.Transparent,
+                            border = if (entry.isCollapsed) BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)) else null
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(
+                                        if (canToggle) Modifier.clickable { onToggleMonthCollapse?.invoke(entry.monthKey) }
+                                        else Modifier
+                                    )
+                                    .padding(
+                                        horizontal = if (entry.isCollapsed) 12.dp else 10.dp,
+                                        vertical = if (entry.isCollapsed) 11.dp else 6.dp
+                                    ),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    if (canToggle) {
+                                        Icon(
+                                            imageVector = if (entry.isCollapsed) Icons.Default.KeyboardArrowRight else Icons.Default.KeyboardArrowDown,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = entry.displayTitle,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Text(
+                                    text = if (entry.isCollapsed) {
+                                        if (isEn) "${entry.itemCount} items" else "${entry.itemCount} 张"
+                                    } else {
+                                        "${entry.itemCount}"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+
+                    is TimelineGridEntry.PhotoTile -> {
+                        TimelinePhotoTileCard(
+                            image = entry.image,
+                            isHero = entry.isHero,
+                            aspectRatio = if (entry.isHero) 1.52f else 1f,
+                            isSelected = entry.image.id in selectedIds,
+                            isFavorite = entry.image.path in favoriteImages,
+                            blurNsfw = blurNsfw,
+                            nsfwThreshold = nsfwThreshold,
+                            showAnalysis = showAnalysis,
+                            viewerBackground = viewerBackground,
+                            alistUrl = alistUrl,
+                            alistToken = alistToken,
+                            cornerRadiusDp = 3,
+                            overlayBadgeText = itemOverlayBadge?.invoke(entry.image),
+                            onClick = { onImageClick(entry.image) },
+                            onLongClick = { onImageSelect(entry.image) }
+                        )
+                    }
+                }
+            }
+
+            if (isLoadingMore) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                    }
+                }
+            }
+        }
+
+        // 顶部悬浮年/月吸顶胶囊 + 折叠定位快捷按钮（沉浸态自动隐藏，零遮挡）
+        AnimatedVisibility(
+            visible = showStickyControls && currentStickyTitle.isNotEmpty() && images.isNotEmpty(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(start = 10.dp, top = topContentPadding + 4.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val curCollapsed = currentStickyMonthKey in collapsedMonths
+                Surface(
+                    onClick = {
+                        if (currentStickyMonthKey.isNotEmpty()) {
+                            onToggleMonthCollapse?.invoke(currentStickyMonthKey)
+                        }
+                    },
+                    enabled = onToggleMonthCollapse != null && currentStickyMonthKey.isNotEmpty(),
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
+                    border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                    shadowElevation = 2.dp
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = currentStickyTitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        if (onToggleMonthCollapse != null) {
+                            Icon(
+                                imageVector = if (curCollapsed) Icons.Default.KeyboardArrowRight else Icons.Default.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (onToggleCollapseAll != null && sections.size >= 2) {
+                    Surface(
+                        onClick = { onToggleCollapseAll.invoke(allMonthKeys) },
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.86f),
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                        shadowElevation = 2.dp
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (allCollapsed) Icons.Default.UnfoldMore else Icons.Default.UnfoldLess,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = if (allCollapsed) {
+                                    if (isEn) "Expand" else "展开"
+                                } else {
+                                    if (isEn) "Fold" else "折叠"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 右缘高速时间轴滑块（Fast Scroller + 悬浮年份月份大胶囊）
+        if (entries.size >= 14) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+                    .width(28.dp)
+                    .padding(top = 44.dp, bottom = 120.dp)
+                    .pointerInput(entries.size) {
+                        detectVerticalDragGestures(
+                            onDragStart = { offset ->
+                                isScrubbing = true
+                                val frac = (offset.y / size.height.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                scrubFraction = frac
+                                val targetEntryIdx = (frac * (entries.size - 1)).roundToInt().coerceIn(0, entries.lastIndex)
+                                scrubLabel = entries[targetEntryIdx].sectionTitle
+                                scope.launch {
+                                    gridState.scrollToItem(targetEntryIdx.coerceAtLeast(0))
+                                }
+                            },
+                            onVerticalDrag = { change, _ ->
+                                change.consume()
+                                val frac = (change.position.y / size.height.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                scrubFraction = frac
+                                val targetEntryIdx = (frac * (entries.size - 1)).roundToInt().coerceIn(0, entries.lastIndex)
+                                scrubLabel = entries[targetEntryIdx].sectionTitle
+                                scope.launch {
+                                    gridState.scrollToItem(targetEntryIdx.coerceAtLeast(0))
+                                }
+                            },
+                            onDragEnd = { isScrubbing = false },
+                            onDragCancel = { isScrubbing = false }
+                        )
+                    }
+            ) {
+                val trackHeightPx = with(LocalDensity.current) { maxHeight.toPx() }
+                val thumbH = with(LocalDensity.current) { 42.dp.toPx() }
+                val effectiveFrac = if (isScrubbing) scrubFraction else scrollProgress
+                val thumbTopPx = ((trackHeightPx - thumbH).coerceAtLeast(0f) * effectiveFrac).roundToInt()
+
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset { IntOffset(x = 0, y = thumbTopPx) }
+                        .padding(end = 3.dp)
+                        .width(if (isScrubbing) 8.dp else 5.dp)
+                        .height(42.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isScrubbing) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f)
+                        )
+                )
+            }
+
+            AnimatedVisibility(
+                visible = isScrubbing && scrubLabel.isNotEmpty(),
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 36.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.96f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                    shadowElevation = 6.dp
+                ) {
+                    Text(
+                        text = scrubLabel,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 原生纵横比瀑布流视图（PLAN.md 专项四 `LazyVerticalStaggeredGrid`）：
+ * - 零强制正方形裁切，实时探测原图纵横比呈现竖图/横图/长图自然构图；
+ * - 支持双指捏合动态切换 2 ↔ 3 ↔ 4 列并触发底部无限加载。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun GalleryWaterfallView(
+    @Suppress("UNUSED_PARAMETER") folders: List<FolderNode>,
+    images: List<ImageAsset>,
+    columns: Int,
+    selectedIds: Set<String>,
+    @Suppress("UNUSED_PARAMETER") selectedFolderPaths: Set<String>,
+    @Suppress("UNUSED_PARAMETER") favoriteFolders: Set<String>,
+    favoriteImages: Set<String>,
+    blurNsfw: Boolean,
+    nsfwThreshold: Float,
+    showAnalysis: Boolean,
+    viewerBackground: String,
+    alistUrl: String,
+    alistToken: String,
+    hasMore: Boolean,
+    isLoadingMore: Boolean,
+    staggeredState: LazyStaggeredGridState,
+    onLoadMore: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onFolderClick: (FolderNode) -> Unit,
+    @Suppress("UNUSED_PARAMETER") onFolderSelect: (FolderNode) -> Unit,
+    onImageClick: (ImageAsset) -> Unit,
+    onImageSelect: (ImageAsset) -> Unit,
+    onColumnsChange: (Int) -> Unit,
+    topContentPadding: androidx.compose.ui.unit.Dp = 0.dp,
+    itemOverlayBadge: ((ImageAsset) -> String?)? = null
+) {
+    val haptic = LocalHapticFeedback.current
+    val safeCols = columns.coerceIn(2, 4)
+
+    LaunchedEffect(staggeredState, hasMore, isLoadingMore) {
+        snapshotFlow {
+            val layoutInfo = staggeredState.layoutInfo
+            val total = layoutInfo.totalItemsCount
+            val lastIdx = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            total > 0 && lastIdx >= (total - 10)
+        }.collect { shouldLoad ->
+            if (shouldLoad && hasMore && !isLoadingMore) {
+                onLoadMore()
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pinchGridColumnResizer(
+                currentColumns = safeCols,
+                minColumns = 2,
+                maxColumns = 4,
+                onColumnsChange = { next ->
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onColumnsChange(next)
+                }
+            )
+    ) {
+        LazyVerticalStaggeredGrid(
+            state = staggeredState,
+            columns = StaggeredGridCells.Fixed(safeCols),
+            contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = topContentPadding + 4.dp, bottom = 148.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalItemSpacing = 4.dp,
+            modifier = Modifier.fillMaxSize()
+        ) {
+            staggeredItems(
+                items = images,
+                key = { "wf_img_${it.id}" },
+                contentType = { "wf_photo" }
+            ) { image ->
+                val seededRatio = remember(image.path) {
+                    MediaDimensionProber.peekAspectRatio(image.path)?.coerceIn(0.56f, 1.85f) ?: 1f
+                }
+                var ratio by remember(image.path) { mutableFloatStateOf(seededRatio) }
+                LaunchedEffect(image.path, image.isVideo) {
+                    if (MediaDimensionProber.peekAspectRatio(image.path) == null && !image.path.startsWith("alist://")) {
+                        val probed = withContext(Dispatchers.IO) {
+                            MediaDimensionProber.probe(image.path, isVideo = image.isVideo)
+                        }
+                        if (probed != null && probed.width > 0 && probed.height > 0) {
+                            ratio = (probed.width.toFloat() / probed.height.toFloat()).coerceIn(0.56f, 1.85f)
+                        }
+                    }
+                }
+                TimelinePhotoTileCard(
+                    image = image,
+                    isHero = false,
+                    aspectRatio = ratio,
+                    isSelected = image.id in selectedIds,
+                    isFavorite = image.path in favoriteImages,
+                    blurNsfw = blurNsfw,
+                    nsfwThreshold = nsfwThreshold,
+                    showAnalysis = showAnalysis,
+                    viewerBackground = viewerBackground,
+                    alistUrl = alistUrl,
+                    alistToken = alistToken,
+                    cornerRadiusDp = 6,
+                    overlayBadgeText = itemOverlayBadge?.invoke(image),
+                    onClick = { onImageClick(image) },
+                    onLongClick = { onImageSelect(image) }
+                )
+            }
+
+            if (isLoadingMore) {
+                item(span = StaggeredGridItemSpan.FullLine) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TimelineCompactFolderTile(
+    folder: FolderNode,
+    isSelected: Boolean,
+    isFavorite: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(1.15f)
+            .clip(RoundedCornerShape(12.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+        shape = RoundedCornerShape(12.dp),
+        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+        else MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(
+            width = if (isSelected) 1.5.dp else 1.dp,
+            color = if (isSelected) MaterialTheme.colorScheme.primary
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+        )
+    ) {
+        Box(modifier = Modifier.fillMaxSize().padding(8.dp)) {
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    Icons.Default.Folder,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(28.dp)
+                )
+                Text(
+                    text = folder.name,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (isFavorite) {
+                Icon(
+                    Icons.Default.Star,
+                    contentDescription = null,
+                    tint = Color(0xFFF59E0B),
+                    modifier = Modifier.align(Alignment.TopStart).size(14.dp)
+                )
+            }
+            if (isSelected) {
+                Icon(
+                    Icons.Default.CheckCircle,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.align(Alignment.TopEnd).size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TimelinePhotoTileCard(
+    image: ImageAsset,
+    isHero: Boolean,
+    aspectRatio: Float,
+    isSelected: Boolean,
+    isFavorite: Boolean,
+    blurNsfw: Boolean,
+    nsfwThreshold: Float,
+    showAnalysis: Boolean,
+    viewerBackground: String,
+    alistUrl: String,
+    alistToken: String,
+    cornerRadiusDp: Int = 8,
+    overlayBadgeText: String? = null,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val isAlist = image.path.startsWith("alist://")
+    val nsfwScore = remember(image.label, viewerBackground) {
+        com.example.albumassistant.domain.model.effectiveNsfwScore(
+            image.label?.safeTags.orEmpty(),
+            image.label?.nsfw,
+            viewerBackground
+        ) ?: 0f
+    }
+    val shouldBlur = blurNsfw && nsfwScore >= nsfwThreshold
+
+    val candidateUrls = remember(image.path, image.thumbUrl, image.rawUrl, image.alistSign, alistUrl) {
+        if (isAlist) {
+            listOfNotNull(
+                image.thumbUrl?.takeIf { it.isNotBlank() },
+                image.rawUrl?.takeIf { it.isNotBlank() },
+                if (alistUrl.isNotEmpty()) {
+                    AlistService.buildDownloadUrl(alistUrl, image.path, image.alistSign).takeIf { it.isNotBlank() }
+                } else null
+            ).distinct().ifEmpty { listOf(image.path) }
+        } else {
+            listOf(image.path)
+        }
+    }
+    var candidateIndex by remember(image.path, candidateUrls) { mutableIntStateOf(0) }
+    val imageUrl = candidateUrls.getOrElse(candidateIndex) { candidateUrls.last() }
+    val mediaKind = com.example.albumassistant.ui.components.rememberMediaKindBadge(
+        path = image.path,
+        name = image.name,
+        isVideo = image.isVideo,
+        size = image.size,
+        modified = image.modified
+    )
+
+    val shape = RoundedCornerShape(cornerRadiusDp.dp)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .aspectRatio(aspectRatio.coerceIn(0.52f, 2.0f))
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .then(
+                if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape)
+                else Modifier
+            )
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    ) {
+        AsyncImage(
+            model = remember(imageUrl, alistUrl, alistToken, isAlist, isHero) {
+                coil.request.ImageRequest.Builder(context)
+                    .data(imageUrl)
+                    .memoryCacheKey("tl_${if (isHero) "hero" else "tile"}:$imageUrl")
+                    .size(if (isHero) 720 else 420)
+                    .apply {
+                        if (alistToken.isNotEmpty() && isAlist && AlistService.isSameHost(alistUrl, imageUrl)) {
+                            addHeader("Authorization", alistToken)
+                        }
+                        if (AlistService.isBaiduHost(imageUrl)) {
+                            addHeader("User-Agent", "pan.baidu.com")
+                        }
+                    }
+                    .crossfade(false)
+                    .build()
+            },
+            contentDescription = image.name,
+            contentScale = ContentScale.Crop,
+            onError = {
+                if (candidateIndex + 1 < candidateUrls.size) candidateIndex += 1
+            },
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (shouldBlur) Modifier.blur(20.dp) else Modifier)
+        )
+
+        if (isHero && showAnalysis) {
+            val catLabel = image.label?.category?.takeIf { it.isNotBlank() } ?: image.name.substringBeforeLast('.')
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.62f))
+                        )
+                    )
+                    .padding(horizontal = 10.dp, vertical = 7.dp)
+            ) {
+                Text(
+                    text = catLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        } else if (showAnalysis && !image.label?.category.isNullOrBlank()) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(5.dp),
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.56f)
+            ) {
+                Text(
+                    text = image.label?.category.orEmpty(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        }
+
+        if (mediaKind != com.example.albumassistant.data.service.MediaKindBadge.STATIC) {
+            com.example.albumassistant.ui.components.MediaKindBadgePill(
+                kind = mediaKind,
+                compact = !isHero,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(5.dp)
+            )
+        }
+
+        if (!overlayBadgeText.isNullOrBlank()) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(5.dp),
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
+            ) {
+                Text(
+                    text = overlayBadgeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        } else if (isFavorite) {
+            Icon(
+                Icons.Default.Star,
+                contentDescription = null,
+                tint = Color(0xFFFFB300),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(5.dp)
+                    .size(16.dp)
+            )
+        }
+
+        if (isSelected) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f))
+            )
+            Icon(
+                Icons.Default.CheckCircle,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(20.dp)
+            )
+        }
+    }
+}

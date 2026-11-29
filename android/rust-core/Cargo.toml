@@ -1,0 +1,36 @@
+[package]
+name = "rust_album_core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Unified memory-safe Rust image decode, SIMD resize, mmap transcode, and heuristic analysis core for AI Album Assistant"
+
+[lib]
+name = "rust_album_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# 100% pure-Rust memory-safe JPEG XL decoder + low-level LF/DC fast thumbnail crates (all already in lockfile)
+jxl-oxide = { version = "0.11", default-features = false, features = ["rayon"] }
+jxl-bitstream = "0.6"
+jxl-frame = "0.12"
+jxl-vardct = "0.10"
+jxl-color = "0.10"
+jxl-oxide-common = "0.2"
+# Pure-Rust standard image codecs (JPEG, PNG, WebP, GIF, BMP, TIFF)
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff"] }
+# ARM64 NEON / x86 SIMD accelerated downsampling
+fast_image_resize = { version = "5", default-features = false }
+# Zero-copy virtual memory file mapping
+memmap2 = "0.9"
+# Global bounded worker thread pool (fixed 3 threads)
+rayon = "1.10"
+# Direct zero-JNA-overhead Android JNI bindings
+jni = "0.21"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

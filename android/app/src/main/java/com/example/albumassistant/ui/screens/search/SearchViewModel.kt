@@ -1,0 +1,577 @@
+package com.example.albumassistant.ui.screens.search
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.albumassistant.data.repository.SearchRepository
+import com.example.albumassistant.data.repository.FileRepository
+import com.example.albumassistant.data.repository.TaskRepository
+import com.example.albumassistant.domain.model.ImageAsset
+import com.example.albumassistant.domain.model.SearchFilterMode
+import com.example.albumassistant.domain.model.TagInfo
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import javax.inject.Inject
+
+/**
+ * 搜索页面状态
+ */
+data class SearchUiState(
+    val query: String = "",
+    val selectedTags: Set<String> = emptySet(),
+    val filterMode: SearchFilterMode = SearchFilterMode.ALL,
+    val selectedPaths: Set<String> = emptySet(),
+    val popularTags: List<TagInfo> = emptyList(),
+    val results: List<ImageAsset> = emptyList(),
+    val total: Int = 0,
+    val page: Int = 1,
+    val pageSize: Int = 25,
+    val isSearching: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val error: String? = null,
+    val message: String? = null,
+    val blurNsfw: Boolean = true,
+    val nsfwThreshold: Float = 0.7f,
+    // AList Auth (Needed for Poster)
+    val alistUrl: String = "",
+    val alistToken: String = "",
+    val sourceMode: String = "local",
+    val resolvedAlistMedia: Map<String, FileRepository.AlistResolvedMedia> = emptyMap(),
+    // 随机轮播
+    val enableSearchPoster: Boolean = true,
+    val enableSlideshow: Boolean = true,
+    val posterHideNsfw: Boolean = true,
+    val randomImages: List<ImageAsset> = emptyList(),
+    val currentSlideIndex: Int = 0,
+    val slideshowInterval: Long = 5000L,
+    // 搜索页 NSFW 切换
+    val showNsfw: Boolean = false,
+    val viewerBackground: String = "white"
+)
+
+/**
+ * 搜索页面 ViewModel
+ */
+@HiltViewModel
+class SearchViewModel @Inject constructor(
+    private val searchRepository: SearchRepository,
+    private val fileRepository: FileRepository,
+    private val taskRepository: TaskRepository,
+    private val configRepository: com.example.albumassistant.data.repository.ConfigRepository
+) : ViewModel() {
+    
+    private val _uiState = MutableStateFlow(SearchUiState())
+    val uiState: StateFlow<SearchUiState> = _uiState.asStateFlow()
+    
+    private var searchJob: Job? = null
+    private var slideshowJob: Job? = null
+    private val inFlightAlistResolves = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    
+    private var lastPosterConfigKey: String? = null
+
+    init {
+        loadConfig()
+        loadPopularTags()
+        observeMediaMutations()
+        // 默认加载所有图片
+        performSearch()
+    }
+
+    /**
+     * 监听全局媒体变更（删除/移动/在看图器重识或改标签/转码），0 延迟热更新画报卡片与搜索结果
+     */
+    private fun observeMediaMutations() {
+        viewModelScope.launch {
+            fileRepository.mediaEvents.collect { event ->
+                when (event) {
+                    is com.example.albumassistant.data.repository.MediaMutationEvent.Deleted -> {
+                        _uiState.update { state ->
+                            val nextResults = state.results.filterNot { it.path == event.path }
+                            val nextRandom = state.randomImages.filterNot { it.path == event.path }
+                            state.copy(
+                                results = nextResults,
+                                total = if (nextResults.size != state.results.size) (state.total - 1).coerceAtLeast(0) else state.total,
+                                randomImages = nextRandom,
+                                selectedPaths = state.selectedPaths - event.path
+                            )
+                        }
+                    }
+                    is com.example.albumassistant.data.repository.MediaMutationEvent.Updated -> {
+                        val fresh = runCatching { fileRepository.getFreshImageDetails(event.path) }.getOrNull() ?: return@collect
+                        _uiState.update { state ->
+                            state.copy(
+                                results = state.results.map { if (it.path == event.path) fresh else it },
+                                randomImages = state.randomImages.map { if (it.path == event.path) fresh else it }
+                            )
+                        }
+                    }
+                    is com.example.albumassistant.data.repository.MediaMutationEvent.Moved -> {
+                        val fresh = runCatching { fileRepository.getFreshImageDetails(event.newPath) }.getOrNull()
+                        _uiState.update { state ->
+                            state.copy(
+                                results = state.results.mapNotNull { img ->
+                                    if (img.path == event.oldPath) fresh else img
+                                },
+                                randomImages = state.randomImages.mapNotNull { img ->
+                                    if (img.path == event.oldPath) fresh else img
+                                },
+                                selectedPaths = state.selectedPaths - event.oldPath
+                            )
+                        }
+                    }
+                    is com.example.albumassistant.data.repository.MediaMutationEvent.BatchChanged -> {
+                        refreshSearchAndPosterInPlace()
+                    }
+                }
+            }
+        }
+        // 监听后台分类任务完成：画报/重识单图完成后自动原地更新卡片元数据（不重置页码，无需退出重进）
+        viewModelScope.launch {
+            var activeTaskId: String? = null
+            var lastCompletedTaskId: String? = null
+            taskRepository.getAllTasksFlow().collect { tasks ->
+                val running = tasks.firstOrNull {
+                    it.status == com.example.albumassistant.domain.model.TaskStatus.RUNNING ||
+                        it.status == com.example.albumassistant.domain.model.TaskStatus.SCANNING
+                }
+                val latestCompleted = tasks.firstOrNull {
+                    it.status == com.example.albumassistant.domain.model.TaskStatus.COMPLETED
+                }?.id
+                if (running != null) {
+                    activeTaskId = running.id
+                } else if (activeTaskId != null) {
+                    activeTaskId = null
+                    lastCompletedTaskId = latestCompleted
+                    refreshSearchAndPosterInPlace()
+                } else if (latestCompleted != null && lastCompletedTaskId != null && latestCompleted != lastCompletedTaskId) {
+                    // 捕获极速 ONNX 单图重识（<200ms 跳过 RUNNING 直接 COMPLETED）
+                    lastCompletedTaskId = latestCompleted
+                    refreshSearchAndPosterInPlace()
+                } else if (lastCompletedTaskId == null && latestCompleted != null) {
+                    lastCompletedTaskId = latestCompleted
+                }
+            }
+        }
+    }
+
+    /**
+     * 供 SearchScreen 在 ON_RESUME（例如从看图器改完标签/重识返回画报）时调用，
+     * 绕过缓存直读 Room 最新标签并原地更新画报卡片（不跳页、不洗牌）。
+     */
+    fun refreshVisiblePosterMetadata() {
+        viewModelScope.launch {
+            val state = _uiState.value
+            if (state.randomImages.isNotEmpty()) {
+                val refreshed = state.randomImages.mapNotNull { old ->
+                    if (!fileRepository.isImagePathValid(old.path)) null
+                    else runCatching { fileRepository.getFreshImageDetails(old.path) }.getOrNull() ?: old
+                }
+                _uiState.update { it.copy(randomImages = refreshed) }
+            }
+            if (state.results.isNotEmpty()) {
+                val refreshedResults = state.results.mapNotNull { old ->
+                    if (!fileRepository.isImagePathValid(old.path)) null
+                    else runCatching { fileRepository.getFreshImageDetails(old.path) }.getOrNull() ?: old
+                }
+                _uiState.update { it.copy(results = refreshedResults) }
+            }
+        }
+    }
+
+    /**
+     * 手动换一批随机画报照片（清空旧批重新随机抽取最多 30 张精选已打标照片）
+     */
+    fun shuffleRandomPoster() {
+        loadRandomImages()
+    }
+
+    private suspend fun refreshSearchAndPosterInPlace() {
+        val state = _uiState.value
+        if (state.query.isNotEmpty() || state.selectedTags.isNotEmpty() || state.filterMode != SearchFilterMode.ALL) {
+            performSearch()
+        }
+        if (state.enableSearchPoster) {
+            if (state.randomImages.isEmpty()) {
+                loadRandomImages()
+            } else {
+                // 原地刷新已有画报卡片的最新分类/标签/描述，保留当前翻阅页码，同时剔除已删图片
+                val refreshed = state.randomImages.mapNotNull { old ->
+                    if (!fileRepository.isImagePathValid(old.path)) null
+                    else runCatching { fileRepository.getFreshImageDetails(old.path) }.getOrNull() ?: old
+                }
+                _uiState.update { it.copy(randomImages = refreshed) }
+            }
+        }
+    }
+    
+    private fun loadConfig() {
+        viewModelScope.launch {
+            configRepository.configFlow.collect { config ->
+                _uiState.update {
+                    it.copy(
+                        blurNsfw = config.blurNsfw,
+                        nsfwThreshold = config.nsfwThreshold,
+                        slideshowInterval = config.slideshowInterval,
+                        enableSearchPoster = config.enableSearchPoster,
+                        enableSlideshow = config.enableSlideshow,
+                        posterHideNsfw = config.posterHideNsfw,
+                        alistUrl = config.alistUrl,
+                        alistToken = config.alistToken,
+                        sourceMode = config.sourceMode,
+                        viewerBackground = config.viewerBackground
+                    )
+                }
+
+                // 仅在画报相关配置变化时重载随机图，避免切页/无关配置更新导致卡顿
+                val posterConfigKey = listOf(
+                    config.enableSearchPoster,
+                    config.enableSlideshow,
+                    config.posterHideNsfw,
+                    config.nsfwThreshold,
+                    config.sourceMode,
+                    config.alistUrl,
+                    config.alistToken
+                ).joinToString("|")
+
+                if (posterConfigKey != lastPosterConfigKey) {
+                    lastPosterConfigKey = posterConfigKey
+                    if (config.enableSearchPoster) {
+                        loadRandomImages()
+                        if (config.enableSlideshow) {
+                            if (slideshowJob?.isActive != true) startSlideshow()
+                        } else {
+                            stopSlideshow()
+                        }
+                    } else {
+                        stopSlideshow()
+                    }
+                }
+            }
+        }
+    }
+    
+    /**
+     * 加载全部标签
+     */
+    private fun loadPopularTags() {
+        viewModelScope.launch {
+            searchRepository.getPopularTagsFlow(limit = Int.MAX_VALUE).collect { tags ->
+                _uiState.update { it.copy(popularTags = tags) }
+            }
+        }
+    }
+    
+    /**
+     * 加载随机图片用于轮播
+     */
+    private fun loadRandomImages() {
+        viewModelScope.launch {
+            try {
+                val allImages = searchRepository.getRandomImages(50)
+                val validImages = allImages.filter { img ->
+                    fileRepository.isImagePathValid(img.path)
+                }
+                val state = _uiState.value
+                val images = if (state.posterHideNsfw) {
+                    validImages.filter { img ->
+                        val nsfw = img.label?.nsfw ?: 0f
+                        nsfw < state.nsfwThreshold
+                    }.take(30)
+                } else {
+                    validImages.take(30)
+                }
+                _uiState.update { it.copy(randomImages = images, currentSlideIndex = 0) }
+                startSlideshow()
+            } catch (e: Exception) {
+                // 忽略错误，轮播不影响主功能
+            }
+        }
+    }
+    
+    /**
+     * 启动自动轮播
+     */
+    private fun startSlideshow() {
+        // Slideshow logic moved to UI (HorizontalPager)
+        slideshowJob?.cancel()
+    }
+
+    private fun stopSlideshow() {
+        slideshowJob?.cancel()
+        slideshowJob = null
+    }
+    
+    /**
+     * 切换 NSFW 可见性
+     */
+    fun toggleShowNsfw() {
+        _uiState.update { it.copy(showNsfw = !it.showNsfw) }
+    }
+
+    fun toggleViewerBackground() {
+        val current = _uiState.value.viewerBackground
+        val next = if (current.equals("black", ignoreCase = true)) "white" else "black"
+        configRepository.updateThemeOptimistically(viewerBackground = next)
+        _uiState.update { it.copy(viewerBackground = next) }
+        viewModelScope.launch {
+            runCatching {
+                val cfg = configRepository.loadConfig()
+                configRepository.saveConfig(cfg.copy(viewerBackground = next))
+            }
+        }
+    }
+    
+    /**
+     * 更新搜索关键词
+     */
+    fun updateQuery(query: String) {
+        _uiState.update { it.copy(query = query, page = 1) }
+        debounceSearch()
+    }
+    
+    /**
+     * 清除搜索关键词
+     */
+    fun clearQuery() {
+        _uiState.update { it.copy(query = "", page = 1) }
+        performSearch()
+    }
+    
+    /**
+     * 切换标签选中状态（即时更新 UI 选中态，防抖合并快速多选触发的数据库查询避免卡顿）
+     */
+    fun toggleTag(tag: String) {
+        _uiState.update {
+            val filters = com.example.albumassistant.domain.model.SearchFilters(it.query, it.selectedTags).toggle(tag)
+            it.copy(selectedTags = filters.tags, page = 1)
+        }
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            delay(110)
+            performSearch()
+        }
+    }
+    
+    /**
+     * 清除所有已选标签
+     */
+    fun openSearchLink(link: String) {
+        searchJob?.cancel()
+        _uiState.update {
+            val filters = com.example.albumassistant.domain.model.SearchFilters(it.query, it.selectedTags).openLink(link)
+            it.copy(query = filters.query, selectedTags = filters.tags, page = 1)
+        }
+        performSearch()
+    }
+
+    fun clearSelectedTags() {
+        _uiState.update { it.copy(selectedTags = emptySet(), page = 1) }
+        performSearch()
+    }
+
+    fun setFilterMode(mode: SearchFilterMode) {
+        searchJob?.cancel()
+        _uiState.update { it.copy(filterMode = mode, page = 1, selectedPaths = emptySet()) }
+        performSearch()
+    }
+
+    fun toggleSelection(path: String) {
+        _uiState.update { state ->
+            val next = if (path in state.selectedPaths) state.selectedPaths - path else state.selectedPaths + path
+            state.copy(selectedPaths = next)
+        }
+    }
+
+    fun clearSelection() {
+        _uiState.update { it.copy(selectedPaths = emptySet()) }
+    }
+
+    fun selectAllLoaded() {
+        _uiState.update { state ->
+            val allPaths = state.results.map { it.path }.toSet()
+            val next = if (allPaths.isNotEmpty() && state.selectedPaths.containsAll(allPaths)) emptySet() else allPaths
+            state.copy(selectedPaths = next)
+        }
+    }
+
+    fun clearMessage() {
+        _uiState.update { it.copy(message = null, error = null) }
+    }
+
+    fun classifySelectedSearchImages() {
+        val selected = _uiState.value.selectedPaths.toList()
+        if (selected.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val baseDir = selected.first().substringBeforeLast('/', "")
+                taskRepository.startClassification(
+                    paths = selected,
+                    outputBasePath = baseDir,
+                    forceReprocess = true
+                )
+                _uiState.update {
+                    it.copy(
+                        selectedPaths = emptySet(),
+                        message = "已开始处理选中的 ${selected.size} 张图片"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(error = "启动任务失败: ${e.message}") }
+            }
+        }
+    }
+
+    fun favoriteSelectedSearchImages() {
+        val selected = _uiState.value.selectedPaths
+        if (selected.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val config = configRepository.loadConfig()
+                val storagePaths = selected.map { p ->
+                    if (p.startsWith("alist://")) "alist:${p.removePrefix("alist://").trimStart('/')}"
+                    else if (p.startsWith("local:") || p.startsWith("alist:")) p
+                    else "local:$p"
+                }.toSet()
+                configRepository.saveConfig(config.copy(favoriteImages = config.favoriteImages + storagePaths))
+                _uiState.update {
+                    it.copy(
+                        selectedPaths = emptySet(),
+                        message = "已收藏 ${selected.size} 张图片"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(error = "收藏失败: ${e.message}") }
+            }
+        }
+    }
+
+    fun clearSelectedSearchMetadata() {
+        val selected = _uiState.value.selectedPaths.toList()
+        if (selected.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                fileRepository.clearResults(selected)
+                _uiState.update {
+                    it.copy(
+                        selectedPaths = emptySet(),
+                        message = "已清除 ${selected.size} 张图片的分类数据",
+                        page = 1
+                    )
+                }
+                performSearch()
+            } catch (e: Exception) {
+                _uiState.update { it.copy(error = "清除失败: ${e.message}") }
+            }
+        }
+    }
+    
+    /**
+     * 防抖搜索
+     */
+    private fun debounceSearch() {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            delay(300) // 300ms 防抖
+            performSearch()
+        }
+    }
+    
+    /**
+     * 执行搜索
+     */
+    private var resultJob: kotlinx.coroutines.Job? = null
+
+    private fun performSearch() {
+        resultJob?.cancel()
+        val state = _uiState.value
+        if (state.query.isEmpty() && state.selectedTags.isEmpty() && state.filterMode == SearchFilterMode.ALL) {
+            _uiState.update { it.copy(results = emptyList(), total = 0, isSearching = false, isLoadingMore = false) }
+            return
+        }
+        
+        resultJob = viewModelScope.launch {
+            _uiState.update {
+                if (state.page > 1) {
+                    it.copy(isLoadingMore = true, error = null)
+                } else {
+                    it.copy(isSearching = true, error = null)
+                }
+            }
+            
+            try {
+                val result = searchRepository.search(
+                    query = state.query,
+                    tags = state.selectedTags.toList(),
+                    page = state.page,
+                    pageSize = state.pageSize,
+                    filterMode = state.filterMode,
+                    nsfwThreshold = state.nsfwThreshold,
+                    viewerBackground = state.viewerBackground
+                )
+                _uiState.update {
+                    it.copy(
+                        isSearching = false,
+                        isLoadingMore = false,
+                        results = if (state.page > 1) it.results + result.items else result.items,
+                        total = result.total
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(isSearching = false, isLoadingMore = false, error = e.message)
+                }
+            }
+        }
+    }
+    
+    /**
+     * 加载更多结果
+     */
+    fun loadMore() {
+        val state = _uiState.value
+        if (state.isSearching || state.results.size >= state.total) return
+        
+        _uiState.update { it.copy(page = it.page + 1) }
+        performSearch()
+    }
+
+    fun resolveAlistMediaForPath(path: String, forceRefresh: Boolean = false) {
+        if (!path.startsWith("alist://")) return
+        if (!forceRefresh && _uiState.value.resolvedAlistMedia.containsKey(path)) return
+        val lockKey = if (forceRefresh) "force:$path" else path
+        if (!inFlightAlistResolves.add(lockKey)) return
+        viewModelScope.launch {
+            try {
+                val resolved = runCatching {
+                    fileRepository.resolveAlistMedia(path, forceRefresh = forceRefresh)
+                }.getOrNull()
+                if (resolved != null) {
+                    _uiState.update { state ->
+                        state.copy(resolvedAlistMedia = state.resolvedAlistMedia + (path to resolved))
+                    }
+                }
+            } finally {
+                inFlightAlistResolves.remove(lockKey)
+            }
+        }
+    }
+
+    /**
+     * 点击图片时设置查看列表上下文
+     * @param path 点击图片的路径
+     * @param contextList 当前展示的图片列表 (可选，默认为搜索结果)
+     */
+    fun onImageClick(path: String, contextList: List<ImageAsset>? = null) {
+        val targetList = contextList ?: uiState.value.results
+        fileRepository.cacheAssets(targetList)
+        val paths = targetList.map { it.path }
+        fileRepository.setViewerImageList(paths)
+    }
+}

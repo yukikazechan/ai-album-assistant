@@ -1,0 +1,50 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Node / Frontend
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Android signing & local build artifacts
+keystore.properties
+*.keystore
+*.jks
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+android/app/release/
+*.apk
+android/.idea/
+android/rust-core/target/
+android/rust-core/.cargo/config.toml
+android/native-mnn/build/
+android/native-mnn/.cxx/
+
+# Python / Desktop build & local runtime data
+__pycache__/
+*.pyc
+/build/
+/data/
+/backend/data/
+*.db
+.env

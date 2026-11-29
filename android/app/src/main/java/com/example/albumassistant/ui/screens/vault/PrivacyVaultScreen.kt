@@ -1,0 +1,1298 @@
+package com.example.albumassistant.ui.screens.vault
+
+import android.app.Activity
+import android.app.KeyguardManager
+import android.content.Context
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.Build
+import android.os.CancellationSignal
+import android.view.WindowManager
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.hilt.navigation.compose.hiltViewModel
+import coil.compose.AsyncImage
+import com.example.albumassistant.data.service.PhantomTankHidePolicy
+import com.example.albumassistant.data.service.PrivacyShieldConfig
+import com.example.albumassistant.data.service.PrivacyVaultService
+import com.example.albumassistant.data.service.VaultEntry
+import com.example.albumassistant.data.service.VaultIsolationMode
+import com.example.albumassistant.ui.screens.gallery.GalleryTimelineView
+import com.example.albumassistant.ui.screens.gallery.GalleryWaterfallView
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
+
+private enum class VaultAlbumMode { TIMELINE, WATERFALL }
+
+private val TEMP_RELEASE_PRESET_SECS = listOf(15, 30, 60, 180, 300, 600)
+
+/**
+ * 隐私空间主界面：
+ * - 解锁后直接呈现与首页一致的原生「时间轴 / 瀑布流」私密相册（支持月份折叠、双指捏合列数、长按批量与内置全屏看图器）；
+ * - 全部拦截策略、隔离方式、阈值联动、临时显示时长细分与幻影坦克策略收纳于独立「隐私工作台」底部面板中。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun PrivacyVaultScreen(
+    onBack: () -> Unit,
+    viewModel: PrivacyVaultViewModel = hiltViewModel()
+) {
+    val uiState by viewModel.uiState.collectAsState()
+    val context = LocalContext.current
+    val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    var isUnlocked by remember { mutableStateOf(false) }
+    var authHint by remember { mutableStateOf<String?>(null) }
+
+    var albumMode by rememberSaveable { mutableStateOf(VaultAlbumMode.TIMELINE) }
+    var columnCount by rememberSaveable { mutableIntStateOf(3) }
+    var collapsedMonths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showWorkbenchSheet by remember { mutableStateOf(false) }
+    var tempDurationPickerTargetIds by remember { mutableStateOf<List<String>?>(null) }
+    var confirmDeleteIds by remember { mutableStateOf<List<String>?>(null) }
+    var viewerStartEntryId by remember { mutableStateOf<String?>(null) }
+
+    val gridState = rememberLazyGridState()
+    val staggeredState = rememberLazyStaggeredGridState()
+
+    // 防截屏保护（解锁后按工作台开关生效，退出/锁定时自动释放）
+    DisposableEffect(isUnlocked, uiState.config.preventScreenshots) {
+        val window = (context as? Activity)?.window
+        val secureOn = isUnlocked && uiState.config.preventScreenshots
+        if (secureOn) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    // 1 秒心跳刷新临时显示倒计时
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(uiState.entries) {
+        val hasTemp = uiState.entries.any { it.tempUnfrozenUntilMs > 0L }
+        while (hasTemp) {
+            nowMs = System.currentTimeMillis()
+            delay(1000L)
+        }
+    }
+
+    com.example.albumassistant.ui.components.TransientSnackbarEffect(
+        message = uiState.message,
+        onConsumed = { viewModel.clearMessage() },
+        hostState = snackbarHostState
+    )
+
+    val credentialLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            isUnlocked = true
+            authHint = null
+            viewModel.refresh()
+        } else {
+            authHint = if (isEn) "Authentication cancelled" else "身份验证已取消"
+        }
+    }
+
+    fun requestUnlock() {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val isDeviceSecure = km?.isDeviceSecure == true
+        if (!isDeviceSecure) {
+            isUnlocked = true
+            viewModel.refresh()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val prompt = BiometricPrompt.Builder(context)
+                    .setTitle(if (isEn) "Privacy Vault" else "隐私空间")
+                    .setSubtitle(if (isEn) "Verify identity to unlock" else "验证身份以解锁")
+                    .setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                    .build()
+                prompt.authenticate(
+                    CancellationSignal(),
+                    ContextCompat.getMainExecutor(context),
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                            isUnlocked = true
+                            authHint = null
+                            viewModel.refresh()
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                            authHint = errString?.toString()
+                        }
+                    }
+                )
+            }.onFailure {
+                @Suppress("DEPRECATION")
+                val intent = km?.createConfirmDeviceCredentialIntent(
+                    if (isEn) "Privacy Vault" else "隐私空间",
+                    if (isEn) "Verify identity to unlock" else "验证身份以解锁"
+                )
+                if (intent != null) credentialLauncher.launch(intent) else isUnlocked = true
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val intent = km?.createConfirmDeviceCredentialIntent(
+                if (isEn) "Privacy Vault" else "隐私空间",
+                if (isEn) "Verify identity to unlock" else "验证身份以解锁"
+            )
+            if (intent != null) credentialLauncher.launch(intent) else isUnlocked = true
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!isUnlocked) requestUnlock()
+    }
+
+    // 多选态按返回键优先退出多选
+    BackHandler(enabled = selectedIds.isNotEmpty() && viewerStartEntryId == null) {
+        selectedIds = emptySet()
+    }
+
+    val entryById = remember(uiState.entries) { uiState.entries.associateBy { it.id } }
+    val albumAssets = remember(uiState.entries) { viewModel.toAlbumAssets(uiState.entries) }
+    val activeTempEntries = remember(uiState.entries, nowMs) {
+        uiState.entries.filter { it.isTemporarilyUnfrozen(nowMs) }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
+                        if (selectedIds.isNotEmpty()) {
+                            Text(
+                                text = if (isEn) "${selectedIds.size} Selected" else "已选 ${selectedIds.size} 项",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (isEn) "Privacy Vault" else "隐私空间",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (isUnlocked && uiState.entries.isNotEmpty()) {
+                                    Text(
+                                        text = "${uiState.entries.size}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    navigationIcon = {
+                        if (selectedIds.isNotEmpty()) {
+                            IconButton(onClick = { selectedIds = emptySet() }) {
+                                Icon(Icons.Default.Close, contentDescription = "取消")
+                            }
+                        } else {
+                            IconButton(onClick = onBack) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                            }
+                        }
+                    },
+                    actions = {
+                        if (!isUnlocked) return@TopAppBar
+                        if (selectedIds.isNotEmpty()) {
+                            IconButton(onClick = {
+                                selectedIds = if (selectedIds.size == uiState.entries.size) emptySet()
+                                else uiState.entries.map { it.id }.toSet()
+                            }) {
+                                Icon(Icons.Default.SelectAll, contentDescription = if (isEn) "Select All" else "全选")
+                            }
+                        } else {
+                            IconButton(onClick = {
+                                albumMode = if (albumMode == VaultAlbumMode.TIMELINE) VaultAlbumMode.WATERFALL else VaultAlbumMode.TIMELINE
+                            }) {
+                                Icon(
+                                    imageVector = if (albumMode == VaultAlbumMode.TIMELINE) Icons.Default.DateRange else Icons.Default.Dashboard,
+                                    contentDescription = if (albumMode == VaultAlbumMode.TIMELINE) "时间轴" else "瀑布流"
+                                )
+                            }
+                            IconButton(onClick = { showWorkbenchSheet = true }) {
+                                Icon(Icons.Default.Tune, contentDescription = if (isEn) "Workbench" else "隐私工作台")
+                            }
+                            IconButton(onClick = {
+                                selectedIds = emptySet()
+                                viewerStartEntryId = null
+                                isUnlocked = false
+                            }) {
+                                Icon(Icons.Default.Lock, contentDescription = if (isEn) "Lock" else "锁定")
+                            }
+                        }
+                    }
+                )
+            },
+            bottomBar = {
+                if (isUnlocked && selectedIds.isNotEmpty()) {
+                    Surface(
+                        tonalElevation = 4.dp,
+                        shadowElevation = 6.dp,
+                        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = { tempDurationPickerTargetIds = selectedIds.toList() },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                            ) {
+                                Icon(Icons.Default.Timer, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isEn) "Temp Show" else "临时显示", maxLines = 1, softWrap = false)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.restorePermanently(selectedIds.toList())
+                                    selectedIds = emptySet()
+                                },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                            ) {
+                                Text(if (isEn) "Unhide" else "移出", maxLines = 1, softWrap = false)
+                            }
+                            TextButton(
+                                onClick = { confirmDeleteIds = selectedIds.toList() },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    if (isEn) "Delete" else "删除",
+                                    color = MaterialTheme.colorScheme.error,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            snackbarHost = {
+                com.example.albumassistant.ui.components.CompactToastSnackbarHost(
+                    hostState = snackbarHostState,
+                    bottomPadding = 16.dp
+                )
+            }
+        ) { padding ->
+            if (!isUnlocked) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding)
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.Security,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(34.dp)
+                                )
+                            }
+                            Text(
+                                text = if (isEn) "Privacy Vault Locked" else "隐私空间已锁定",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (isEn) {
+                                    "Hidden photos live in private storage and won't appear in system or third-party pickers."
+                                } else {
+                                    "移入的照片仅存于应用私有目录，不会出现在系统相册及三方应用中。"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                            authHint?.let { hint ->
+                                Text(text = hint, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
+                            }
+                            Button(
+                                onClick = { requestUnlock() },
+                                shape = CircleShape,
+                                modifier = Modifier.fillMaxWidth().height(46.dp)
+                            ) {
+                                Icon(Icons.Default.LockOpen, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (isEn) "Unlock" else "验证解锁")
+                            }
+                        }
+                    }
+                }
+                return@Scaffold
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+            ) {
+                // 仅当存在「临时显示中」条目时展示轻量倒计时条，平时完全不占版面
+                if (activeTempEntries.isNotEmpty()) {
+                    val minLeft = activeTempEntries.minOf { it.remainingUnfrozenSeconds(nowMs) }
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.82f)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    Icons.Default.Timer,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = if (isEn) {
+                                        "${activeTempEntries.size} temporarily visible (${minLeft}s)"
+                                    } else {
+                                        "${activeTempEntries.size} 项临时显示中 · 剩余 ${PrivacyVaultService.formatDurationZh(minLeft)}"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = if (isEn) "Hide All" else "立即收回",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable { viewModel.relockAllTemporary() }
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (albumAssets.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(28.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                                modifier = Modifier.size(44.dp)
+                            )
+                            Text(
+                                text = if (isEn) "No hidden photos" else "暂无隐藏照片",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (isEn) {
+                                    "Select photos in Gallery to hide, or scan automatically in Workbench."
+                                } else {
+                                    "可在相册中长按照片点「隐藏」，或在右上角工作台一键扫描移入。"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                FilledTonalButton(
+                                    onClick = { viewModel.quarantineAllDetectedNow() },
+                                    enabled = !uiState.isBusy
+                                ) {
+                                    if (uiState.isBusy) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(if (isEn) "Scan & Hide" else "扫描敏感图")
+                                }
+                                OutlinedButton(onClick = { showWorkbenchSheet = true }) {
+                                    Icon(Icons.Default.Tune, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(if (isEn) "Workbench" else "工作台")
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    val overlayBadgeFor: (com.example.albumassistant.domain.model.ImageAsset) -> String? = { asset ->
+                        val entry = entryById[asset.id]
+                        if (entry != null && entry.isTemporarilyUnfrozen(nowMs)) {
+                            val sec = entry.remainingUnfrozenSeconds(nowMs)
+                            val mm = sec / 60
+                            val ss = sec % 60
+                            if (mm > 0) String.format("%d:%02d", mm, ss) else "${ss}s"
+                        } else null
+                    }
+
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        if (albumMode == VaultAlbumMode.TIMELINE) {
+                            GalleryTimelineView(
+                                folders = emptyList(),
+                                images = albumAssets,
+                                columns = columnCount,
+                                selectedIds = selectedIds,
+                                selectedFolderPaths = emptySet(),
+                                favoriteFolders = emptySet(),
+                                favoriteImages = emptySet(),
+                                blurNsfw = false,
+                                nsfwThreshold = 1f,
+                                showAnalysis = false,
+                                viewerBackground = "black",
+                                alistUrl = "",
+                                alistToken = "",
+                                isLoadingMore = false,
+                                gridState = gridState,
+                                onFolderClick = {},
+                                onFolderSelect = {},
+                                onImageClick = { asset ->
+                                    if (selectedIds.isNotEmpty()) {
+                                        selectedIds = if (asset.id in selectedIds) selectedIds - asset.id else selectedIds + asset.id
+                                    } else {
+                                        viewerStartEntryId = asset.id
+                                    }
+                                },
+                                onImageSelect = { asset ->
+                                    selectedIds = if (asset.id in selectedIds) selectedIds - asset.id else selectedIds + asset.id
+                                },
+                                onColumnsChange = { columnCount = it.coerceIn(2, 5) },
+                                collapsedMonths = collapsedMonths,
+                                onToggleMonthCollapse = { mk ->
+                                    collapsedMonths = if (mk in collapsedMonths) collapsedMonths - mk else collapsedMonths + mk
+                                },
+                                onToggleCollapseAll = { keys ->
+                                    collapsedMonths = if (keys.isNotEmpty() && keys.all { it in collapsedMonths }) emptySet() else keys.toSet()
+                                },
+                                itemOverlayBadge = overlayBadgeFor
+                            )
+                        } else {
+                            GalleryWaterfallView(
+                                folders = emptyList(),
+                                images = albumAssets,
+                                columns = columnCount.coerceIn(2, 4),
+                                selectedIds = selectedIds,
+                                selectedFolderPaths = emptySet(),
+                                favoriteFolders = emptySet(),
+                                favoriteImages = emptySet(),
+                                blurNsfw = false,
+                                nsfwThreshold = 1f,
+                                showAnalysis = false,
+                                viewerBackground = "black",
+                                alistUrl = "",
+                                alistToken = "",
+                                hasMore = false,
+                                isLoadingMore = false,
+                                staggeredState = staggeredState,
+                                onLoadMore = {},
+                                onFolderClick = {},
+                                onFolderSelect = {},
+                                onImageClick = { asset ->
+                                    if (selectedIds.isNotEmpty()) {
+                                        selectedIds = if (asset.id in selectedIds) selectedIds - asset.id else selectedIds + asset.id
+                                    } else {
+                                        viewerStartEntryId = asset.id
+                                    }
+                                },
+                                onImageSelect = { asset ->
+                                    selectedIds = if (asset.id in selectedIds) selectedIds - asset.id else selectedIds + asset.id
+                                },
+                                onColumnsChange = { columnCount = it.coerceIn(2, 4) },
+                                itemOverlayBadge = overlayBadgeFor
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 内置私密全屏看图器（左右滑切、双指缩放、黑白底切换查幻影坦克，永不外泄至系统相册）
+        val startId = viewerStartEntryId
+        if (isUnlocked && startId != null && uiState.entries.isNotEmpty()) {
+            val initialIndex = uiState.entries.indexOfFirst { it.id == startId }.coerceAtLeast(0)
+            VaultFullscreenViewer(
+                entries = uiState.entries,
+                initialIndex = initialIndex,
+                nowMs = nowMs,
+                defaultTempSec = uiState.config.defaultTempReleaseSec,
+                getVaultFile = viewModel::getVaultFile,
+                onDismiss = { viewerStartEntryId = null },
+                onTempShow = { entry, sec -> viewModel.temporarilyRelease(listOf(entry.id), sec) },
+                onRelockNow = { entry -> viewModel.relockNow(entry.id) },
+                onRestore = { entry ->
+                    viewModel.restorePermanently(listOf(entry.id))
+                    if (uiState.entries.size <= 1) viewerStartEntryId = null
+                },
+                onRequestDelete = { entry -> confirmDeleteIds = listOf(entry.id) }
+            )
+        }
+    }
+
+    // 隐私工作台底部面板（收纳所有策略与开关）
+    if (showWorkbenchSheet) {
+        PrivacyWorkbenchBottomSheet(
+            config = uiState.config,
+            effectiveThreshold = uiState.effectiveThreshold,
+            isBusy = uiState.isBusy,
+            activeTempCount = activeTempEntries.size,
+            onDismiss = { showWorkbenchSheet = false },
+            onToggleEnabled = { viewModel.setShieldEnabled(it) },
+            onToggleWatchNew = { viewModel.setWatchNewMedia(it) },
+            onTogglePreventScreenshots = { viewModel.setPreventScreenshots(it) },
+            onToggleFollowGalleryThreshold = { viewModel.setFollowGalleryThreshold(it) },
+            onChangeThreshold = { viewModel.setThreshold(it) },
+            onSelectIsolationMode = { viewModel.setIsolationMode(it) },
+            onSelectDefaultTempSec = { viewModel.setDefaultTempReleaseSec(it) },
+            onSelectPhantomPolicy = { viewModel.setPhantomTankPolicy(it) },
+            onScanAndHideNow = { viewModel.quarantineAllDetectedNow() },
+            onRelockAllTemp = { viewModel.relockAllTemporary() }
+        )
+    }
+
+    // 批量/按需临时显示时长细分选择弹窗
+    tempDurationPickerTargetIds?.let { targetIds ->
+        var chosenSec by remember(targetIds) { mutableIntStateOf(uiState.config.defaultTempReleaseSec) }
+        AlertDialog(
+            onDismissRequest = { tempDurationPickerTargetIds = null },
+            title = { Text(if (isEn) "Temporary Display Duration" else "选择临时显示时长") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = if (isEn) {
+                            "Temporarily visible in system gallery for ${chosenSec}s, then hidden again automatically."
+                        } else {
+                            "临时恢复到原相册目录 ${PrivacyVaultService.formatDurationZh(chosenSec)} 便于发送，到期自动重新隐藏。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TempDurationPresetGrid(
+                        selectedSec = chosenSec,
+                        onSelectSec = { chosenSec = it }
+                    )
+                    Slider(
+                        value = chosenSec.toFloat(),
+                        onValueChange = { chosenSec = ((it / 15f).roundToInt() * 15).coerceIn(15, 900) },
+                        valueRange = 15f..900f
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.temporarilyRelease(targetIds, chosenSec)
+                    tempDurationPickerTargetIds = null
+                    selectedIds = emptySet()
+                }) {
+                    Text(if (isEn) "Show (${chosenSec}s)" else "显示 ${PrivacyVaultService.formatDurationZh(chosenSec)}")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { tempDurationPickerTargetIds = null }) {
+                    Text(if (isEn) "Cancel" else "取消")
+                }
+            }
+        )
+    }
+
+    // 永久删除确认弹窗
+    confirmDeleteIds?.let { ids ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteIds = null },
+            title = { Text(if (isEn) "Delete Permanently?" else "彻底删除？") },
+            text = {
+                Text(
+                    if (isEn) "Permanently delete ${ids.size} hidden item(s)? This cannot be undone."
+                    else "确认彻底删除选中的 ${ids.size} 项隐藏照片？删除后无法恢复。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.deletePermanently(ids)
+                    confirmDeleteIds = null
+                    selectedIds = selectedIds - ids.toSet()
+                    if (viewerStartEntryId in ids) viewerStartEntryId = null
+                }) {
+                    Text(if (isEn) "Delete" else "删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteIds = null }) {
+                    Text(if (isEn) "Cancel" else "取消")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun TempDurationPresetGrid(
+    selectedSec: Int,
+    onSelectSec: (Int) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        TEMP_RELEASE_PRESET_SECS.chunked(3).forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                rowItems.forEach { sec ->
+                    val active = selectedSec == sec
+                    Surface(
+                        onClick = { onSelectSec(sec) },
+                        modifier = Modifier.weight(1f),
+                        shape = CircleShape,
+                        color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(
+                            1.dp,
+                            if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        )
+                    ) {
+                        Text(
+                            text = PrivacyVaultService.formatDurationZh(sec),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PrivacyWorkbenchBottomSheet(
+    config: PrivacyShieldConfig,
+    effectiveThreshold: Float,
+    isBusy: Boolean,
+    activeTempCount: Int,
+    onDismiss: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit,
+    onToggleWatchNew: (Boolean) -> Unit,
+    onTogglePreventScreenshots: (Boolean) -> Unit,
+    onToggleFollowGalleryThreshold: (Boolean) -> Unit,
+    onChangeThreshold: (Float) -> Unit,
+    onSelectIsolationMode: (VaultIsolationMode) -> Unit,
+    onSelectDefaultTempSec: (Int) -> Unit,
+    onSelectPhantomPolicy: (PhantomTankHidePolicy) -> Unit,
+    onScanAndHideNow: () -> Unit,
+    onRelockAllTemp: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                text = if (isEn) "Privacy Workbench" else "隐私工作台",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+
+            // 1. 自动隔离 & 监听 & 防截屏
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    WorkbenchSwitchRow(
+                        title = if (isEn) "Auto-Hide Sensitive Photos" else "自动隔离敏感图片",
+                        subtitle = if (isEn) "Move above threshold automatically" else "打标超阈值或新图落地自动移入",
+                        checked = config.enabled,
+                        onCheckedChange = onToggleEnabled
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+                    WorkbenchSwitchRow(
+                        title = if (isEn) "Watch New Photos" else "监听新图落地",
+                        subtitle = if (isEn) "Quick check new shots/downloads via ONNX" else "拍照/保存后第一时间快速首筛",
+                        checked = config.watchNewMedia,
+                        onCheckedChange = onToggleWatchNew
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+                    WorkbenchSwitchRow(
+                        title = if (isEn) "Block Screenshots in Vault" else "隐私空间防截屏",
+                        subtitle = if (isEn) "Prevent screenshots and recent-apps preview" else "禁止截屏与后台任务卡片预览",
+                        checked = config.preventScreenshots,
+                        onCheckedChange = onTogglePreventScreenshots
+                    )
+                }
+            }
+
+            // 2. 隔离方式（切换即刻同步迁移已隐藏条目）
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = if (isEn) "Isolation Mode (Applies Immediately)" else "隔离方式（切换后对已隐藏照片即刻生效）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(
+                        VaultIsolationMode.SEAMLESS_ISOLATION to (if (isEn) "Full Hide" else "彻底隐藏"),
+                        VaultIsolationMode.DYNAMIC_CAMOUFLAGE to (if (isEn) "Placeholder" else "占位替换")
+                    ).forEach { (mode, title) ->
+                        val active = config.isolationMode == mode
+                        Surface(
+                            onClick = { if (!active && !isBusy) onSelectIsolationMode(mode) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(
+                                1.dp,
+                                if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                            )
+                        ) {
+                            Text(
+                                text = title,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(vertical = 10.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = if (config.isolationMode == VaultIsolationMode.SEAMLESS_ISOLATION) {
+                        if (isEn) "Deletes public copy & thumbnails so third-party pickers see nothing."
+                        else "彻底隐藏：物理删公有文件并清空缩略图缓存，系统相册和微信完全查无此图。"
+                    } else {
+                        if (isEn) "Keeps a harmless placeholder at original path (Phantom Tanks keep safe cover layer only)."
+                        else "占位替换：原路径保留无害占位图防三方缓存报错；幻影坦克自动压平仅留安全白底表图。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            // 3. 敏感度阈值（默认与首页模糊阈值一致）
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    WorkbenchSwitchRow(
+                        title = if (isEn) "Sync with Gallery Blur Threshold" else "与首页敏感模糊阈值一致",
+                        subtitle = if (isEn) "Single unified sensitivity across Gallery & Vault" else "改动滑块将同步更新首页 NSFW 模糊阈值",
+                        checked = config.followGalleryThreshold,
+                        onCheckedChange = onToggleFollowGalleryThreshold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (isEn) "Sensitivity Threshold" else "敏感度阈值",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "${(effectiveThreshold * 100).roundToInt()}%",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Slider(
+                        value = effectiveThreshold,
+                        onValueChange = onChangeThreshold,
+                        valueRange = 0.15f..0.95f
+                    )
+                }
+            }
+
+            // 4. 幻影坦克隐藏策略
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = if (isEn) "Phantom Tank Hiding Policy" else "幻影坦克隐藏策略",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                val policyItems = listOf(
+                    PhantomTankHidePolicy.ANY_LAYER_NSFW to (if (isEn) "Any Layer" else "任一层敏感"),
+                    PhantomTankHidePolicy.HIDE_ALL to (if (isEn) "Hide All" else "全部隐藏"),
+                    PhantomTankHidePolicy.COVER_ONLY to (if (isEn) "Cover Only" else "仅表图"),
+                    PhantomTankHidePolicy.IGNORE to (if (isEn) "Ignore" else "不隐藏")
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    policyItems.forEach { (policy, label) ->
+                        val active = config.phantomTankPolicy == policy
+                        Surface(
+                            onClick = { onSelectPhantomPolicy(policy) },
+                            modifier = Modifier.weight(1f),
+                            shape = CircleShape,
+                            color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(
+                                1.dp,
+                                if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                            )
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(vertical = 8.dp, horizontal = 2.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = when (config.phantomTankPolicy) {
+                        PhantomTankHidePolicy.ANY_LAYER_NSFW ->
+                            if (isEn) "Recommended: hides whenever dark inner layer OR light cover layer exceeds threshold."
+                            else "推荐：黑底里图或白底表图任意一层超阈值即隐藏，防点开大图或深色模式显露里图。"
+                        PhantomTankHidePolicy.HIDE_ALL ->
+                            if (isEn) "Hides all detected Phantom Tank images regardless of score."
+                            else "只要识别为幻影坦克，无论评分高低一律移入隐私空间。"
+                        PhantomTankHidePolicy.COVER_ONLY ->
+                            if (isEn) "Hides only when the visible light-background cover layer exceeds threshold."
+                            else "仅白底表图超阈值时隐藏；若表图正常则保留在公有相册方便直接发图。"
+                        PhantomTankHidePolicy.IGNORE ->
+                            if (isEn) "Never auto-hides Phantom Tank images."
+                            else "幻影坦克不参与自动隐藏，仅由手动操作管理。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            // 5. 临时显示默认时长细分
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isEn) "Default Temp Display" else "临时显示默认时长",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = PrivacyVaultService.formatDurationZh(config.defaultTempReleaseSec),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                TempDurationPresetGrid(
+                    selectedSec = config.defaultTempReleaseSec,
+                    onSelectSec = onSelectDefaultTempSec
+                )
+                Slider(
+                    value = config.defaultTempReleaseSec.toFloat(),
+                    onValueChange = {
+                        val snapped = ((it / 15f).roundToInt() * 15).coerceIn(15, 900)
+                        onSelectDefaultTempSec(snapped)
+                    },
+                    valueRange = 15f..900f
+                )
+            }
+
+            // 6. 工作台快捷操作
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onScanAndHideNow,
+                    enabled = !isBusy,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (isBusy) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isEn) "Scan & Hide Now" else "扫描并隐藏敏感图", maxLines = 1, softWrap = false)
+                }
+                if (activeTempCount > 0) {
+                    OutlinedButton(onClick = onRelockAllTemp) {
+                        Text(if (isEn) "Hide Temp ($activeTempCount)" else "收回临时($activeTempCount)", maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkbenchSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(text = title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+            Text(text = subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun VaultFullscreenViewer(
+    entries: List<VaultEntry>,
+    initialIndex: Int,
+    nowMs: Long,
+    defaultTempSec: Int,
+    getVaultFile: (VaultEntry) -> java.io.File,
+    onDismiss: () -> Unit,
+    onTempShow: (VaultEntry, Int) -> Unit,
+    onRelockNow: (VaultEntry) -> Unit,
+    onRestore: (VaultEntry) -> Unit,
+    onRequestDelete: (VaultEntry) -> Unit
+) {
+    val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
+    val pagerState = rememberPagerState(
+        initialPage = initialIndex.coerceIn(0, (entries.size - 1).coerceAtLeast(0)),
+        pageCount = { entries.size }
+    )
+    var darkCanvas by remember { mutableStateOf(true) }
+    var showDurationStrip by remember { mutableStateOf(false) }
+
+    BackHandler(onBack = onDismiss)
+
+    val currentEntry = entries.getOrNull(pagerState.currentPage) ?: return
+    val isTemp = currentEntry.isTemporarilyUnfrozen(nowMs)
+    val leftSec = currentEntry.remainingUnfrozenSeconds(nowMs)
+    val bgColor = if (darkCanvas) Color.Black else Color.White
+    val fgColor = if (darkCanvas) Color.White else Color.Black
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(bgColor)
+    ) {
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.fillMaxSize()
+        ) { page ->
+            val entry = entries[page]
+            val file = remember(entry.id) { getVaultFile(entry) }
+            var scale by remember(entry.id) { mutableFloatStateOf(1f) }
+            var offsetX by remember(entry.id) { mutableFloatStateOf(0f) }
+            var offsetY by remember(entry.id) { mutableFloatStateOf(0f) }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(entry.id) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val nextScale = (scale * zoom).coerceIn(1f, 5f)
+                            scale = nextScale
+                            if (nextScale > 1.02f) {
+                                offsetX += pan.x
+                                offsetY += pan.y
+                            } else {
+                                offsetX = 0f
+                                offsetY = 0f
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                AsyncImage(
+                    model = file,
+                    contentDescription = entry.displayName,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offsetX
+                            translationY = offsetY
+                        }
+                )
+            }
+        }
+
+        // 顶栏（返回 + 文件名 + 黑白底切换看幻影坦克里表图）
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .background(bgColor.copy(alpha = 0.72f))
+                .statusBarsPadding()
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onDismiss) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = fgColor)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = currentEntry.displayName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = fgColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${pagerState.currentPage + 1}/${entries.size}" +
+                        if (isTemp) " · 临时显示中 (${PrivacyVaultService.formatDurationZh(leftSec)})" else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = fgColor.copy(alpha = 0.7f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            IconButton(onClick = { darkCanvas = !darkCanvas }) {
+                Icon(
+                    imageVector = if (darkCanvas) Icons.Default.LightMode else Icons.Default.DarkMode,
+                    contentDescription = if (darkCanvas) "切白底" else "切黑底",
+                    tint = fgColor
+                )
+            }
+        }
+
+        // 底栏操作（细分临时显示时长 + 移出 + 删除）
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(bgColor.copy(alpha = 0.78f))
+                .navigationBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (showDurationStrip && !isTemp) {
+                TempDurationPresetGrid(
+                    selectedSec = defaultTempSec,
+                    onSelectSec = { sec ->
+                        showDurationStrip = false
+                        onTempShow(currentEntry, sec)
+                    }
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isTemp) {
+                    FilledTonalButton(
+                        onClick = { onRelockNow(currentEntry) },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Lock, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isEn) "Hide Now" else "立即收回", maxLines = 1, softWrap = false)
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = { showDurationStrip = !showDurationStrip },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Timer, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            if (showDurationStrip) (if (isEn) "Pick Duration" else "选时长")
+                            else (if (isEn) "Temp Show" else "临时显示"),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = { onRestore(currentEntry) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(if (isEn) "Unhide" else "移出隐藏", maxLines = 1, softWrap = false)
+                }
+                IconButton(onClick = { onRequestDelete(currentEntry) }) {
+                    Icon(Icons.Default.Delete, contentDescription = "删除", tint = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+    }
+}
