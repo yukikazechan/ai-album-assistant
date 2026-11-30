@@ -40,7 +40,12 @@ data class ImageViewerUiState(
     val sourceMode: String = "local",
     val alistUrl: String = "",
     val alistToken: String = "",
-    val resolvedAlistMedia: Map<String, FileRepository.AlistResolvedMedia> = emptyMap()
+    val resolvedAlistMedia: Map<String, FileRepository.AlistResolvedMedia> = emptyMap(),
+
+    // 隐私空间统一看图模式（当查看路径属于隐私安全舱条目时自动激活，复用完全一致的原生看图体验）
+    val vaultEntry: com.example.albumassistant.data.service.VaultEntry? = null,
+    val vaultDefaultTempSec: Int = 60,
+    val vaultPreventScreenshots: Boolean = true
 )
 
 @HiltViewModel
@@ -51,6 +56,8 @@ class ImageViewerViewModel @Inject constructor(
     private val taskRepository: TaskRepository,
     private val alistService: AlistService,
     private val imageTransformService: com.example.albumassistant.data.service.ImageTransformService,
+    private val privacyVaultService: com.example.albumassistant.data.service.PrivacyVaultService,
+    private val database: com.example.albumassistant.data.local.AppDatabase,
     savedStateHandle: SavedStateHandle
 ) : ViewModel() {
 
@@ -69,6 +76,7 @@ class ImageViewerViewModel @Inject constructor(
 
     init {
         loadConfig()
+        observeVaultUpdates()
         // 从导航参数获取路径
         val encodedPath: String? = savedStateHandle["path"]
         if (encodedPath != null) {
@@ -112,15 +120,72 @@ class ImageViewerViewModel @Inject constructor(
 
     private var loadJob: kotlinx.coroutines.Job? = null
 
+    private fun observeVaultUpdates() {
+        viewModelScope.launch {
+            privacyVaultService.configFlow.collect { cfg ->
+                _uiState.update {
+                    it.copy(
+                        vaultDefaultTempSec = cfg.defaultTempReleaseSec,
+                        vaultPreventScreenshots = cfg.preventScreenshots
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            privacyVaultService.entriesFlow.collect { list ->
+                val curVaultId = _uiState.value.vaultEntry?.id ?: return@collect
+                val fresh = list.firstOrNull { it.id == curVaultId }
+                if (fresh != null) {
+                    _uiState.update { it.copy(vaultEntry = fresh) }
+                }
+            }
+        }
+    }
+
     private fun loadImage(path: String) {
         loadJob?.cancel()
         resolveAlistMediaForPath(path)
         loadJob = viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, error = null) }
+            val matchedVault = withContext(Dispatchers.IO) {
+                privacyVaultService.findEntryByVaultPath(path)
+            }
+            if (matchedVault != null) {
+                val hydratedLabel = withContext(Dispatchers.IO) {
+                    val dao = database.imageResultDao()
+                    val roomRow = runCatching { dao.getResultByPath(matchedVault.originalPath) }.getOrNull()
+                        ?: matchedVault.savedMd5?.takeIf { it.isNotBlank() }?.let { md5 ->
+                            runCatching { dao.getResultsByMd5(md5).firstOrNull() }.getOrNull()
+                        }
+                    com.example.albumassistant.ui.screens.vault.PrivacyVaultViewModel.resolveEntryLabel(matchedVault, roomRow)
+                }
+                val vf = privacyVaultService.getVaultFile(matchedVault)
+                val vaultAsset = ImageAsset(
+                    id = matchedVault.id,
+                    path = vf.absolutePath,
+                    name = matchedVault.displayName,
+                    size = matchedVault.originalSize.takeIf { it > 0L } ?: vf.length(),
+                    format = matchedVault.displayName.substringAfterLast('.', "").uppercase(),
+                    modified = matchedVault.effectiveOriginalTimestampMs().toString(),
+                    status = if (hydratedLabel != null) com.example.albumassistant.domain.model.ImageStatus.LABELED
+                    else com.example.albumassistant.domain.model.ImageStatus.NEW,
+                    label = hydratedLabel,
+                    md5 = matchedVault.savedMd5
+                )
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        error = null,
+                        image = vaultAsset,
+                        vaultEntry = matchedVault
+                    )
+                }
+                return@launch
+            }
+            _uiState.update { it.copy(isLoading = true, error = null, vaultEntry = null) }
             try {
                 fileRepository.getImageDetailsFlow(path).collect { image ->
                     if (image != null) {
-                        _uiState.update { it.copy(isLoading = false, image = image) }
+                        _uiState.update { it.copy(isLoading = false, image = image, vaultEntry = null) }
                     } else {
                         // 如果获取不到详情，至少显示基本图片
                         // 但这里可能是 path 错误。
@@ -180,7 +245,8 @@ class ImageViewerViewModel @Inject constructor(
      */
     fun saveMetadata(editData: MetadataEditData) {
         val currentImage = _uiState.value.image ?: return
-        
+        val activeVaultEntry = _uiState.value.vaultEntry
+
         viewModelScope.launch {
             try {
                 // 解析标签并保留内部 PT*: 元数据
@@ -188,17 +254,28 @@ class ImageViewerViewModel @Inject constructor(
                     editedInput = editData.tags,
                     existingTags = currentImage.label?.safeTags.orEmpty()
                 )
-                
-                // 更新数据库
-                searchRepository.updateMetadata(
-                    path = currentImage.path,
-                    category = editData.category,
-                    subcategory = editData.subcategory,
-                    tags = tagsList,
-                    nsfw = editData.nsfw,
-                    description = editData.description
-                )
-                
+
+                if (activeVaultEntry != null) {
+                    privacyVaultService.updateEntryMetadata(
+                        entryId = activeVaultEntry.id,
+                        category = editData.category,
+                        subcategory = editData.subcategory,
+                        tags = tagsList,
+                        nsfw = editData.nsfw,
+                        description = editData.description
+                    ).getOrThrow()
+                } else {
+                    // 更新数据库
+                    searchRepository.updateMetadata(
+                        path = currentImage.path,
+                        category = editData.category,
+                        subcategory = editData.subcategory,
+                        tags = tagsList,
+                        nsfw = editData.nsfw,
+                        description = editData.description
+                    )
+                }
+
                 // 更新UI状态
                 val updatedLabel = ImageLabel(
                     category = editData.category,
@@ -207,14 +284,16 @@ class ImageViewerViewModel @Inject constructor(
                     nsfw = editData.nsfw,
                     description = editData.description.takeIf { it.isNotEmpty() }
                 )
-                
+
                 _uiState.update { state ->
                     state.copy(
                         image = state.image?.copy(label = updatedLabel),
                         message = "已保存图片信息"
                     )
                 }
-                fileRepository.notifyMediaUpdated(currentImage.path)
+                if (activeVaultEntry == null) {
+                    fileRepository.notifyMediaUpdated(currentImage.path)
+                }
             } catch (e: Exception) {
                 _uiState.update { it.copy(error = "保存失败: ${e.message}") }
             }
@@ -305,29 +384,87 @@ class ImageViewerViewModel @Inject constructor(
 
     fun deleteCurrentImage(onEmpty: () -> Unit) {
         val path = _uiState.value.image?.path ?: return
+        val activeVault = _uiState.value.vaultEntry
         viewModelScope.launch {
             try {
-                val deleted = fileRepository.deleteFile(path)
+                val deleted = if (activeVault != null) {
+                    privacyVaultService.deleteFromVaultPermanently(activeVault.id).isSuccess
+                } else {
+                    fileRepository.deleteFile(path)
+                }
                 if (!deleted) {
                     _uiState.update { it.copy(error = "删除失败，请检查文件权限或 AList 写入权限") }
                     return@launch
                 }
-                val oldList = _imageList.value
-                val currentIdx = oldList.indexOf(path).coerceAtLeast(0)
-                val newList = oldList.filterNot { it == path }
-                _imageList.value = newList
-                fileRepository.setViewerImageList(newList)
-                if (newList.isEmpty()) {
-                    onEmpty()
-                } else {
-                    val nextIdx = currentIdx.coerceAtMost(newList.lastIndex)
-                    val nextPath = newList[nextIdx]
-                    loadImage(nextPath)
-                    _uiState.update { it.copy(message = "已删除图片") }
-                }
+                if (activeVault != null) fileRepository.notifyBatchChanged()
+                advanceAfterRemovingPath(path, if (activeVault != null) "已从隐私空间彻底删除" else "已删除图片", onEmpty)
             } catch (e: Exception) {
                 _uiState.update { it.copy(error = "删除失败: ${e.message}") }
             }
+        }
+    }
+
+    private fun advanceAfterRemovingPath(removedPath: String, successMsg: String, onEmpty: () -> Unit) {
+        val oldList = _imageList.value
+        val currentIdx = oldList.indexOf(removedPath).coerceAtLeast(0)
+        val newList = oldList.filterNot { it == removedPath }
+        _imageList.value = newList
+        fileRepository.setViewerImageList(newList)
+        if (newList.isEmpty()) {
+            onEmpty()
+        } else {
+            val nextIdx = currentIdx.coerceAtMost(newList.lastIndex)
+            val nextPath = newList[nextIdx]
+            loadImage(nextPath)
+            _uiState.update { it.copy(message = successMsg) }
+        }
+    }
+
+    fun temporarilyReleaseCurrentVaultEntry(durationSec: Int) {
+        val entry = _uiState.value.vaultEntry ?: return
+        val clampedSec = durationSec.coerceIn(
+            com.example.albumassistant.data.service.PrivacyVaultService.MIN_TEMP_RELEASE_SEC,
+            com.example.albumassistant.data.service.PrivacyVaultService.MAX_TEMP_RELEASE_SEC
+        )
+        viewModelScope.launch {
+            privacyVaultService.temporarilyReleaseImage(entry.id, clampedSec * 1000L)
+                .onSuccess {
+                    fileRepository.notifyBatchChanged()
+                    val label = com.example.albumassistant.data.service.PrivacyVaultService.formatDurationZh(clampedSec)
+                    _uiState.update { it.copy(message = "已临时显示（$label 后自动隐藏）") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(error = "临时显示失败：${err.message}") }
+                }
+        }
+    }
+
+    fun relockCurrentVaultEntry() {
+        val entry = _uiState.value.vaultEntry ?: return
+        viewModelScope.launch {
+            privacyVaultService.relockTemporaryRelease(entry.id)
+                .onSuccess {
+                    fileRepository.notifyBatchChanged()
+                    _uiState.update { it.copy(message = "已重新隐藏") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(error = "收回失败：${err.message}") }
+                }
+        }
+    }
+
+    fun restoreCurrentVaultEntry(onEmpty: () -> Unit) {
+        val entry = _uiState.value.vaultEntry ?: return
+        val path = _uiState.value.image?.path ?: return
+        viewModelScope.launch {
+            privacyVaultService.restoreImage(entry.id)
+                .onSuccess {
+                    fileRepository.notifyBatchChanged()
+                    advanceAfterRemovingPath(path, "已移出至原相册", onEmpty)
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(error = "移出失败：${err.message}") }
+                }
         }
     }
 

@@ -69,6 +69,9 @@
 -keep class com.example.albumassistant.data.service.CropAspectPreset { *; }
 -keep class com.example.albumassistant.data.service.ImageFilterPreset { *; }
 -keep class com.example.albumassistant.data.service.ImageEditSpec { *; }
+-keep class com.example.albumassistant.data.service.MarkupTool { *; }
+-keep class com.example.albumassistant.data.service.MarkupPoint { *; }
+-keep class com.example.albumassistant.data.service.ImageMarkupOp { *; }
 -keep class com.example.albumassistant.data.service.FolderFormatStat { *; }
 -keep class com.example.albumassistant.data.service.FolderStorageAnalysis { *; }
 -keep class com.example.albumassistant.data.service.ImageTransformResult { *; }
@@ -82,6 +85,11 @@
 -keep class com.example.albumassistant.data.service.PhantomTankHidePolicy { *; }
 -keep class com.example.albumassistant.data.service.PrivacyShieldConfig { *; }
 -keep class com.example.albumassistant.data.service.FastScreenLogEntry { *; }
+-keep class com.example.albumassistant.data.service.AlistSyncConfig { *; }
+-keep class com.example.albumassistant.data.service.AlistSyncedFileRecord { *; }
+-keep class com.example.albumassistant.data.service.AlistSyncLogEntry { *; }
+-keep class com.example.albumassistant.data.service.LocalAlbumSyncFolder { *; }
+-keep class com.example.albumassistant.data.service.AlistSyncRuntimeState { *; }
 -keep class com.example.albumassistant.data.local.entity.** { *; }
 
 # Native JPEG XL & AVIF/HEIF (JNI bindings & custom exceptions)

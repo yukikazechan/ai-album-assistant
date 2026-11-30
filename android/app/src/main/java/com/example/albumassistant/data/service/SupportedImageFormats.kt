@@ -87,7 +87,10 @@ object SupportedImageFormats {
     }
 
     fun isVideoName(fileNameOrPath: String): Boolean {
-        val ext = extensionOf(fileNameOrPath)
+        val clean = if (fileNameOrPath.endsWith(".vault", ignoreCase = true)) {
+            fileNameOrPath.dropLast(6)
+        } else fileNameOrPath
+        val ext = extensionOf(clean)
         return ext.isNotEmpty() && ext in VIDEO_EXTENSIONS
     }
 

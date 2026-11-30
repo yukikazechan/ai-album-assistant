@@ -83,6 +83,7 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Transform
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
@@ -156,8 +157,23 @@ fun ImageViewerScreen(
     var detailsSheetInitialTab by remember { mutableIntStateOf(0) }
     var showRemoteOpenDialog by remember { mutableStateOf(false) }
     var showRemoteShareDialog by remember { mutableStateOf(false) }
+    var showVaultTempDurationDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
+
+    // 查看隐私空间文件时自动启用与隐私空间一致的防截屏保护，退出后自动恢复
+    androidx.compose.runtime.DisposableEffect(uiState.vaultEntry != null, uiState.vaultPreventScreenshots) {
+        val window = (context as? android.app.Activity)?.window
+        val secureOn = uiState.vaultEntry != null && uiState.vaultPreventScreenshots
+        if (secureOn) {
+            window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        onDispose {
+            if (secureOn) {
+                window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+    }
 
     BackHandler(enabled = isFullscreen) {
         isFullscreen = false
@@ -569,9 +585,11 @@ fun ImageViewerScreen(
                 TopAppBar(
                     modifier = Modifier.background(MaterialTheme.colorScheme.background),
                     title = {
-                        val name = if (pagerState.currentPage in imageList.indices) {
-                            imageList[pagerState.currentPage].substringAfterLast('/')
-                        } else currentImage?.name ?: ""
+                        val name = uiState.vaultEntry?.displayName
+                            ?: currentImage?.name?.takeIf { it.isNotBlank() }
+                            ?: if (pagerState.currentPage in imageList.indices) {
+                                imageList[pagerState.currentPage].substringAfterLast('/')
+                            } else ""
                         val isEnTop = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
                         val resShort = currentResolution?.shortLabel
                         val tileMetaText = activeTileStatus?.let { st ->
@@ -656,19 +674,21 @@ fun ImageViewerScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(CircleShape)
-                                        .clickable { viewModel.toggleFavorite() },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = if (uiState.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
-                                        contentDescription = "收藏",
-                                        tint = if (uiState.isFavorite) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                if (uiState.vaultEntry == null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .clickable { viewModel.toggleFavorite() },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = if (uiState.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
+                                            contentDescription = "收藏",
+                                            tint = if (uiState.isFavorite) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
                                 Box(
                                     modifier = Modifier
@@ -839,9 +859,13 @@ fun ImageViewerScreen(
                                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
                                 modifier = Modifier.padding(horizontal = 12.dp)
                             )
+                            val activeVaultEntry = uiState.vaultEntry
+                            val vaultIsTemp = activeVaultEntry?.isTemporarilyUnfrozen() == true
                             ViewerActionDock(
                                 isRemoteAlist = currentImage.path.startsWith("alist://"),
                                 isVideo = currentImage.isVideo,
+                                isVaultEntry = activeVaultEntry != null,
+                                isVaultTempReleased = vaultIsTemp,
                                 hasExistingLabel = hasRecognizedLabel,
                                 isReclassifying = uiState.isReclassifying,
                                 isPreparingExternal = uiState.isPreparingExternal,
@@ -862,6 +886,11 @@ fun ImageViewerScreen(
                                         openImageExternally(context, currentImage, uiState.alistUrl)
                                     }
                                 },
+                                onVaultTempOrRelock = {
+                                    if (vaultIsTemp) viewModel.relockCurrentVaultEntry()
+                                    else showVaultTempDurationDialog = true
+                                },
+                                onVaultRestore = { viewModel.restoreCurrentVaultEntry(onEmpty = onBack) },
                                 onDelete = { showDeleteConfirmDialog = true }
                             )
                         }
@@ -951,11 +980,14 @@ fun ImageViewerScreen(
     if (showDeleteConfirmDialog && currentImage != null) {
         val isEnDel = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
         val isRemoteDel = currentImage.path.startsWith("alist://")
+        val isVaultDel = uiState.vaultEntry != null
         AlertDialog(
             onDismissRequest = { showDeleteConfirmDialog = false },
             title = {
                 Text(
                     when {
+                        isEnDel && isVaultDel -> "Delete From Vault"
+                        isVaultDel -> "彻底删除隐藏文件"
                         isEnDel && isRemoteDel -> "Delete AList File"
                         isEnDel -> "Delete Media"
                         isRemoteDel -> "删除 AList 远程文件"
@@ -966,6 +998,8 @@ fun ImageViewerScreen(
             text = {
                 Text(
                     when {
+                        isEnDel && isVaultDel -> "Permanently delete \"${currentImage.name}\" from Privacy Vault? This cannot be undone."
+                        isVaultDel -> "确定要从隐私空间彻底删除「${currentImage.name}」吗？此操作无法撤销。"
                         isEnDel && isRemoteDel -> "Permanently delete \"${currentImage.name}\" from your AList server? This cannot be undone."
                         isEnDel -> "Permanently delete \"${currentImage.name}\" from local storage? This cannot be undone."
                         isRemoteDel -> "确定要从 AList 网盘永久删除「${currentImage.name}」吗？此操作无法撤销。"
@@ -986,6 +1020,58 @@ fun ImageViewerScreen(
             dismissButton = {
                 TextButton(onClick = { showDeleteConfirmDialog = false }) {
                     Text(if (isEnDel) "Cancel" else "取消")
+                }
+            }
+        )
+    }
+
+    if (showVaultTempDurationDialog && uiState.vaultEntry != null) {
+        val isEnTemp = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
+        val presets = listOf(15, 30, 60, 180, 300, 600)
+        AlertDialog(
+            onDismissRequest = { showVaultTempDurationDialog = false },
+            title = { Text(if (isEnTemp) "Temporary Show Duration" else "选择临时显示时长") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (isEnTemp) "Will automatically hide again after the selected duration."
+                        else "到期后将自动收回隐藏，原拍摄/创建时间保持不变。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        presets.forEach { sec ->
+                            val selected = sec == uiState.vaultDefaultTempSec
+                            Surface(
+                                onClick = {
+                                    showVaultTempDurationDialog = false
+                                    viewModel.temporarilyReleaseCurrentVaultEntry(sec)
+                                },
+                                shape = CircleShape,
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                                )
+                            ) {
+                                Text(
+                                    text = com.example.albumassistant.data.service.PrivacyVaultService.formatDurationZh(sec),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showVaultTempDurationDialog = false }) {
+                    Text(if (isEnTemp) "Close" else "取消")
                 }
             }
         )
@@ -1091,6 +1177,8 @@ private data class DockActionSpec(
 private fun ViewerActionDock(
     isRemoteAlist: Boolean,
     isVideo: Boolean = false,
+    isVaultEntry: Boolean = false,
+    isVaultTempReleased: Boolean = false,
     hasExistingLabel: Boolean,
     isReclassifying: Boolean,
     isPreparingExternal: Boolean,
@@ -1099,6 +1187,8 @@ private fun ViewerActionDock(
     onTransformEdit: () -> Unit,
     onShare: () -> Unit,
     onOpenExternal: () -> Unit,
+    onVaultTempOrRelock: () -> Unit = {},
+    onVaultRestore: () -> Unit = {},
     onDelete: () -> Unit
 ) {
     val strings = com.example.albumassistant.ui.i18n.LocalAppStrings.current
@@ -1107,30 +1197,35 @@ private fun ViewerActionDock(
     val errorTint = MaterialTheme.colorScheme.error
 
     val actions = buildList {
-        add(
-            DockActionSpec(
-                icon = Icons.Default.AutoAwesome,
-                label = when {
-                    isReclassifying -> if (isEn) "Tagging" else "识别中"
-                    hasExistingLabel -> if (isEn) "Re-tag" else "重识"
-                    isVideo -> if (isEn) "Frames" else "抽帧"
-                    else -> if (isEn) "AI Tag" else "识图"
-                },
-                tint = defaultTint,
-                isLoading = isReclassifying,
-                enabled = !isReclassifying,
-                onClick = onReclassify
+        if (isVaultEntry) {
+            add(
+                DockActionSpec(
+                    icon = if (isVaultTempReleased) Icons.Default.Refresh else Icons.Default.Visibility,
+                    label = if (isVaultTempReleased) {
+                        if (isEn) "Hide" else "收回"
+                    } else {
+                        if (isEn) "Temp" else "临时显"
+                    },
+                    tint = if (isVaultTempReleased) MaterialTheme.colorScheme.primary else defaultTint,
+                    onClick = onVaultTempOrRelock
+                )
             )
-        )
-        add(
-            DockActionSpec(
-                icon = Icons.Default.Edit,
-                label = if (isEn) "Metadata" else "改标",
-                tint = defaultTint,
-                onClick = onEdit
+            add(
+                DockActionSpec(
+                    icon = Icons.AutoMirrored.Filled.OpenInNew,
+                    label = if (isEn) "Unhide" else "移出",
+                    tint = defaultTint,
+                    onClick = onVaultRestore
+                )
             )
-        )
-        if (!isRemoteAlist) {
+            add(
+                DockActionSpec(
+                    icon = Icons.Default.Edit,
+                    label = if (isEn) "Metadata" else "改标",
+                    tint = defaultTint,
+                    onClick = onEdit
+                )
+            )
             add(
                 DockActionSpec(
                     icon = if (isVideo) Icons.Default.Transform else Icons.Default.Tune,
@@ -1143,35 +1238,81 @@ private fun ViewerActionDock(
                     onClick = onTransformEdit
                 )
             )
+            add(
+                DockActionSpec(
+                    icon = Icons.Default.Delete,
+                    label = if (isEn) "Delete" else "删除",
+                    tint = errorTint,
+                    onClick = onDelete
+                )
+            )
+        } else {
+            add(
+                DockActionSpec(
+                    icon = Icons.Default.AutoAwesome,
+                    label = when {
+                        isReclassifying -> if (isEn) "Tagging" else "识别中"
+                        hasExistingLabel -> if (isEn) "Re-tag" else "重识"
+                        isVideo -> if (isEn) "Frames" else "抽帧"
+                        else -> if (isEn) "AI Tag" else "识图"
+                    },
+                    tint = defaultTint,
+                    isLoading = isReclassifying,
+                    enabled = !isReclassifying,
+                    onClick = onReclassify
+                )
+            )
+            add(
+                DockActionSpec(
+                    icon = Icons.Default.Edit,
+                    label = if (isEn) "Metadata" else "改标",
+                    tint = defaultTint,
+                    onClick = onEdit
+                )
+            )
+            if (!isRemoteAlist) {
+                add(
+                    DockActionSpec(
+                        icon = if (isVideo) Icons.Default.Transform else Icons.Default.Tune,
+                        label = if (isVideo) {
+                            if (isEn) "To Anim" else "转动图"
+                        } else {
+                            if (isEn) "Edit" else "修图"
+                        },
+                        tint = defaultTint,
+                        onClick = onTransformEdit
+                    )
+                )
+            }
+            add(
+                DockActionSpec(
+                    icon = Icons.Default.Share,
+                    label = if (isEn) "Share" else "分享",
+                    tint = defaultTint,
+                    isLoading = isPreparingExternal,
+                    enabled = !isPreparingExternal,
+                    onClick = onShare
+                )
+            )
+            add(
+                DockActionSpec(
+                    icon = Icons.AutoMirrored.Filled.OpenInNew,
+                    label = if (isEn) "Open" else "打开",
+                    tint = defaultTint,
+                    isLoading = isPreparingExternal,
+                    enabled = !isPreparingExternal,
+                    onClick = onOpenExternal
+                )
+            )
+            add(
+                DockActionSpec(
+                    icon = Icons.Default.Delete,
+                    label = if (isEn) "Delete" else "删除",
+                    tint = errorTint,
+                    onClick = onDelete
+                )
+            )
         }
-        add(
-            DockActionSpec(
-                icon = Icons.Default.Share,
-                label = if (isEn) "Share" else "分享",
-                tint = defaultTint,
-                isLoading = isPreparingExternal,
-                enabled = !isPreparingExternal,
-                onClick = onShare
-            )
-        )
-        add(
-            DockActionSpec(
-                icon = Icons.AutoMirrored.Filled.OpenInNew,
-                label = if (isEn) "Open" else "打开",
-                tint = defaultTint,
-                isLoading = isPreparingExternal,
-                enabled = !isPreparingExternal,
-                onClick = onOpenExternal
-            )
-        )
-        add(
-            DockActionSpec(
-                icon = Icons.Default.Delete,
-                label = if (isEn) "Delete" else "删除",
-                tint = errorTint,
-                onClick = onDelete
-            )
-        )
     }
 
     // 图片与视频（抽帧→改标→分享→打开→删除，5~6 项）统一采用顺滑横向滑动胶囊栏，避免窄屏挤压与体验割裂

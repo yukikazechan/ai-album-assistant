@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -65,7 +66,28 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.example.albumassistant.ui.i18n.LocalAppStrings
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+/**
+ * 纯 Kotlin 等比视频渲染盒尺寸计算（等价于 ContentScale.Fit）：
+ * - 无论横屏、竖屏还是超长录屏视频，严格在可用容器内等比缩放，彻底杜绝撑满变形或高度裁切拉伸。
+ */
+internal fun computeFitVideoBox(
+    containerWidth: Float,
+    containerHeight: Float,
+    videoAspect: Float
+): Pair<Float, Float> {
+    if (containerWidth <= 0f || containerHeight <= 0f) return 0f to 0f
+    val safeAspect = videoAspect.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.2f, 5.0f) ?: (16f / 9f)
+    val containerAspect = containerWidth / containerHeight
+    return if (safeAspect > containerAspect) {
+        containerWidth to (containerWidth / safeAspect)
+    } else {
+        (containerHeight * safeAspect) to containerHeight
+    }
+}
 
 /**
  * 现代 Material 3 原生视频播放器（TextureView + MediaPlayer）：
@@ -115,8 +137,52 @@ fun NativeVideoPlayer(
     var isScrubbing by remember(videoPath) { mutableStateOf(false) }
     var scrubFraction by remember(videoPath) { mutableFloatStateOf(0f) }
     var videoAspect by remember(videoPath) { mutableFloatStateOf(16f / 9f) }
+    var probedRawDims by remember(videoPath) { mutableStateOf<Triple<Int, Int, Int>?>(null) } // (rawW, rawH, rotation)
     var showControls by remember(videoPath) { mutableStateOf(true) }
     var controlTick by remember(videoPath) { mutableIntStateOf(0) }
+
+    // 预探测本地视频真实显示宽高比（含 90°/270° 旋转元数据），避免起播首帧拉伸变形
+    LaunchedEffect(videoPath, isRemoteAlist) {
+        if (!isRemoteAlist && videoPath.isNotBlank()) {
+            val probed = withContext(Dispatchers.IO) {
+                runCatching {
+                    val retriever = android.media.MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(videoPath)
+                        val w = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                        val h = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                        val rot = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                        if (w > 0 && h > 0) Triple(w, h, rot) else null
+                    } finally {
+                        runCatching { retriever.release() }
+                    }
+                }.getOrNull()
+            }
+            if (probed != null) {
+                probedRawDims = probed
+                val (rw, rh, rot) = probed
+                val rotated = (rot % 180) != 0
+                val dispW = if (rotated) rh else rw
+                val dispH = if (rotated) rw else rh
+                if (dispW > 0 && dispH > 0) {
+                    videoAspect = dispW.toFloat() / dispH.toFloat()
+                }
+            }
+        }
+    }
+
+    fun resolveDisplayAspect(mpWidth: Int, mpHeight: Int): Float {
+        if (mpWidth <= 0 || mpHeight <= 0) return videoAspect
+        val probed = probedRawDims
+        if (probed != null) {
+            val (rw, rh, rot) = probed
+            if ((rot % 180) != 0 && mpWidth == rw && mpHeight == rh) {
+                // 部分 ROM 的 MediaPlayer 返回未旋转编码宽高，按旋转元数据修正为显示比例
+                return rh.toFloat() / rw.toFloat()
+            }
+        }
+        return mpWidth.toFloat() / mpHeight.toFloat()
+    }
 
     // 远程 AList 视频若刷新后拿到了新候选链，自动清除错误并恢复起播
     LaunchedEffect(effectiveSources) {
@@ -225,7 +291,7 @@ fun NativeVideoPlayer(
             mp.isLooping = true
             mp.setOnVideoSizeChangedListener { _, vw, vh ->
                 if (vw > 0 && vh > 0) {
-                    videoAspect = vw.toFloat() / vh.toFloat()
+                    videoAspect = resolveDisplayAspect(vw, vh)
                 }
             }
             mp.setOnInfoListener { _, what, _ ->
@@ -239,7 +305,7 @@ fun NativeVideoPlayer(
             mp.setOnPreparedListener { readyMp ->
                 durationMs = readyMp.duration.toLong().coerceAtLeast(0L)
                 if (readyMp.videoWidth > 0 && readyMp.videoHeight > 0) {
-                    videoAspect = readyMp.videoWidth.toFloat() / readyMp.videoHeight.toFloat()
+                    videoAspect = resolveDisplayAspect(readyMp.videoWidth, readyMp.videoHeight)
                 }
                 isPrepared = true
                 isBuffering = false
@@ -337,7 +403,7 @@ fun NativeVideoPlayer(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
@@ -357,10 +423,13 @@ fun NativeVideoPlayer(
         contentAlignment = Alignment.Center
     ) {
         if (hasStartedOnce && !isError) {
+            val (fitW, fitH) = computeFitVideoBox(
+                containerWidth = maxWidth.value,
+                containerHeight = maxHeight.value,
+                videoAspect = videoAspect
+            )
             AndroidView(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(videoAspect.coerceIn(0.35f, 3.0f)),
+                modifier = Modifier.size(width = fitW.dp, height = fitH.dp),
                 factory = { ctx ->
                     TextureView(ctx).apply {
                         isOpaque = false

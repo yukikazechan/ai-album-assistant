@@ -456,6 +456,15 @@ class PrivacyVaultService @Inject constructor(
 
     fun getVaultFile(entry: VaultEntry): File = File(vaultItemsDir, entry.vaultFileName)
 
+    fun findEntryByVaultPath(path: String): VaultEntry? {
+        if (path.isBlank()) return null
+        val fileName = File(path).name
+        val list = _entries.value.ifEmpty { loadEntriesInternal() }
+        return list.firstOrNull { entry ->
+            getVaultFile(entry).absolutePath == path || entry.vaultFileName == fileName
+        }
+    }
+
     /**
      * 启动/停止对系统 MediaStore 新图写入的实时监听（ContentObserver 快速通道，防拍照/收图后立刻切微信打时间差）。
      */
@@ -1354,6 +1363,60 @@ class PrivacyVaultService @Inject constructor(
                 }.onFailure {
                     if (cont.isActive) cont.resume(null)
                 }
+            }
+        }
+    }
+
+    /**
+     * 更新隐私空间内单条媒体的 AI 标签/分类/描述/NSFW 元数据，并同步写回 Room 数据库记录。
+     */
+    suspend fun updateEntryMetadata(
+        entryId: String,
+        category: String,
+        subcategory: String,
+        tags: List<String>,
+        nsfw: Float,
+        description: String
+    ): Result<VaultEntry> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            try {
+                val entries = reloadEntriesLocked().toMutableList()
+                val idx = entries.indexOfFirst { it.id == entryId }
+                require(idx >= 0) { "未找到对应的隐私空间条目" }
+                val old = entries[idx]
+                val updated = old.copy(
+                    nsfwScore = nsfw.coerceIn(0f, 1f),
+                    savedCategory = category.trim().takeIf { it.isNotEmpty() },
+                    savedSubcategory = subcategory.trim().takeIf { it.isNotEmpty() },
+                    savedTags = tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+                    savedDescription = description.trim().takeIf { it.isNotEmpty() }
+                )
+                entries[idx] = updated
+                saveEntriesInternal(entries)
+
+                // 同步更新 Room 中的原路径或安全舱路径元数据，确保恢复后标签/描述保持最新
+                try {
+                    val dao = database.imageResultDao()
+                    val vaultPath = getVaultFile(updated).absolutePath
+                    val existing = dao.getResultByPath(updated.originalPath)
+                        ?: dao.getResultByPath(vaultPath)
+                    if (existing != null) {
+                        dao.insert(
+                            existing.copy(
+                                category = updated.savedCategory ?: existing.category,
+                                subcategory = updated.savedSubcategory,
+                                tagsJson = gson.toJson(updated.safeSavedTags),
+                                nsfw = updated.nsfwScore,
+                                description = updated.savedDescription
+                            )
+                        )
+                    }
+                } catch (dbErr: Exception) {
+                    Log.w(TAG, "Failed to sync vault metadata to Room", dbErr)
+                }
+                Result.success(updated)
+            } catch (e: Exception) {
+                Result.failure(e)
             }
         }
     }

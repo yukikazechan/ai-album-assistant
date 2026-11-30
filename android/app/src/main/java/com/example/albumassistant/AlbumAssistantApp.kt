@@ -10,11 +10,16 @@ import dagger.hilt.android.HiltAndroidApp
  */
 @HiltAndroidApp
 class AlbumAssistantApp : Application(), coil.ImageLoaderFactory {
+
+    @javax.inject.Inject
+    lateinit var alistAutoSyncService: com.example.albumassistant.data.service.AlistAutoSyncService
     
     override fun onCreate() {
         super.onCreate()
         // 初始化 Root 工具（从 SharedPreferences 读取开关状态）
         com.example.albumassistant.data.utils.RootUtils.init(applicationContext)
+        // 启动 AList 自动云同步新媒体监听器（仅在用户开启自动同步时生效）
+        runCatching { alistAutoSyncService.ensureObserverStarted() }
         // 启动时静默清理超过 7 天的临时预览/解码残留文件，并异步预热 Rust 核心原生引擎
         Thread {
             runCatching {

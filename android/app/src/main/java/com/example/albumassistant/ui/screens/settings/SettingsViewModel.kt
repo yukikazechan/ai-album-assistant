@@ -179,11 +179,28 @@ class SettingsViewModel @Inject constructor(
     private val taskRepository: com.example.albumassistant.data.repository.TaskRepository,
     private val databaseBackupService: com.example.albumassistant.data.service.DatabaseBackupService,
     private val webDavService: com.example.albumassistant.data.service.WebDavService,
-    private val storageMaintenanceService: com.example.albumassistant.data.service.StorageMaintenanceService
+    private val storageMaintenanceService: com.example.albumassistant.data.service.StorageMaintenanceService,
+    private val alistAutoSyncService: com.example.albumassistant.data.service.AlistAutoSyncService
 ) : ViewModel() {
     
     private val _uiState = MutableStateFlow(SettingsUiState())
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
+
+    // v3.0.2: AList 本机自动云同步状态与元数据流
+    val alistSyncConfig: StateFlow<com.example.albumassistant.data.service.AlistSyncConfig> =
+        alistAutoSyncService.configFlow
+    val alistSyncState: StateFlow<com.example.albumassistant.data.service.AlistSyncRuntimeState> =
+        alistAutoSyncService.stateFlow
+
+    private val _alistSyncLocalFolders = MutableStateFlow<List<com.example.albumassistant.data.service.LocalAlbumSyncFolder>>(emptyList())
+    val alistSyncLocalFolders: StateFlow<List<com.example.albumassistant.data.service.LocalAlbumSyncFolder>> =
+        _alistSyncLocalFolders.asStateFlow()
+
+    private val _alistSyncRemoteMounts = MutableStateFlow<List<String>>(emptyList())
+    val alistSyncRemoteMounts: StateFlow<List<String>> = _alistSyncRemoteMounts.asStateFlow()
+
+    private val _isLoadingAlistSyncMeta = MutableStateFlow(false)
+    val isLoadingAlistSyncMeta: StateFlow<Boolean> = _isLoadingAlistSyncMeta.asStateFlow()
     
     private var pendingSaveJob: Job? = null
 
@@ -201,6 +218,9 @@ class SettingsViewModel @Inject constructor(
         refreshMnnPackages()
         observeMnnDownloads()
         refreshStorageHealth()
+        viewModelScope.launch {
+            runCatching { alistAutoSyncService.scanPendingStats() }
+        }
     }
 
     private fun observeMnnDownloads() {
@@ -2291,6 +2311,72 @@ class SettingsViewModel @Inject constructor(
         mnnImageSize = mnnImageSize,
         enableTaxonomyNormalization = enableTaxonomyNormalization
     )
+    }
+
+    // ==================== v3.0.2: AList 自动云同步备份 ====================
+
+    fun updateAlistSyncConfig(
+        transform: (com.example.albumassistant.data.service.AlistSyncConfig) -> com.example.albumassistant.data.service.AlistSyncConfig
+    ) {
+        alistAutoSyncService.updateConfig(transform)
+    }
+
+    fun triggerAlistSyncNow() {
+        viewModelScope.launch {
+            if (_uiState.value.alistUrl.isBlank()) {
+                _uiState.update { it.copy(error = "请先在「照片来源」填写 AList 地址并登录") }
+                return@launch
+            }
+            saveConfig(immediate = true)
+            alistAutoSyncService.syncNow(manual = true)
+        }
+    }
+
+    fun stopAlistSync() {
+        alistAutoSyncService.stopSync()
+    }
+
+    fun refreshAlistSyncMetadata() {
+        viewModelScope.launch {
+            _isLoadingAlistSyncMeta.value = true
+            try {
+                runCatching { alistAutoSyncService.scanPendingStats() }
+                runCatching {
+                    _alistSyncLocalFolders.value = alistAutoSyncService.listLocalAlbumFolders()
+                }
+                if (_uiState.value.alistUrl.isNotBlank()) {
+                    alistAutoSyncService.listRemoteRootMounts()
+                        .onSuccess { mounts -> _alistSyncRemoteMounts.value = mounts }
+                }
+            } finally {
+                _isLoadingAlistSyncMeta.value = false
+            }
+        }
+    }
+
+    fun measureAlistRemoteUsage() {
+        viewModelScope.launch {
+            if (_uiState.value.alistUrl.isBlank()) {
+                _uiState.update { it.copy(error = "请先在「照片来源」配置 AList 服务") }
+                return@launch
+            }
+            saveConfig(immediate = true)
+            alistAutoSyncService.measureRemoteDeviceUsage()
+                .onSuccess { (count, bytes) ->
+                    val sizeText = com.example.albumassistant.data.service.AlistAutoSyncService.formatStorageBytes(bytes)
+                    _uiState.update { it.copy(message = "云端本机备份实测：$count 项 · $sizeText") }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(error = "测算云端占用失败：${err.message ?: "请检查 AList 连接"}") }
+                }
+        }
+    }
+
+    fun clearAlistSyncLedger() {
+        viewModelScope.launch {
+            alistAutoSyncService.clearSyncLedger()
+            _uiState.update { it.copy(message = "已重置本机同步账本（云端备份文件保留）") }
+        }
     }
 }
 

@@ -278,7 +278,11 @@ fun AlbumAssistantNavHost(
                 popExitTransition = { slideOutHorizontally(tween(200)) { it / 4 } + fadeOut(tween(160)) }
             ) {
                 com.example.albumassistant.ui.screens.vault.PrivacyVaultScreen(
-                    onBack = { navController.popBackStack() }
+                    onBack = { navController.popBackStack() },
+                    onOpenImageViewer = { imagePath ->
+                        val encodedPath = java.net.URLEncoder.encode(imagePath, "UTF-8")
+                        navController.navigate("viewer/$encodedPath")
+                    }
                 )
             }
 

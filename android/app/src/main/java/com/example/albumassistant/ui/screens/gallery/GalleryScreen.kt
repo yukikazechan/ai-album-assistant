@@ -174,7 +174,7 @@ fun GalleryScreen(
     }
     var gridColumnCount by androidx.compose.runtime.saveable.rememberSaveable {
         androidx.compose.runtime.mutableIntStateOf(
-            displayPreferences.getInt("gallery_grid_columns", 3).coerceIn(2, 5)
+            displayPreferences.getInt("gallery_grid_columns", 3).coerceIn(2, 12)
         )
     }
     var lastPhotoStreamMode by remember { mutableStateOf(ViewMode.TIMELINE) }
@@ -1543,7 +1543,8 @@ fun GalleryScreen(
                             staggeredState = staggeredState,
                             gridColumnCount = gridColumnCount,
                             onGridColumnsChange = { nextCols ->
-                                val clamped = nextCols.coerceIn(2, 5)
+                                val maxCols = if (uiState.viewMode == ViewMode.TIMELINE) 12 else 5
+                                val clamped = nextCols.coerceIn(2, maxCols)
                                 if (clamped != gridColumnCount) {
                                     gridColumnCount = clamped
                                     displayPreferences.edit().putInt("gallery_grid_columns", clamped).apply()
@@ -1572,12 +1573,6 @@ fun GalleryScreen(
                     }
                 }
             }
-            
-            com.example.albumassistant.ui.components.CompactToastSnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier.align(Alignment.TopCenter),
-                topPadding = if (isImmersiveEligible) (floatingOverlayTopPaddingDp - 12.dp).coerceAtLeast(64.dp) else 8.dp
-            )
         }
         }
 
@@ -1661,6 +1656,18 @@ fun GalleryScreen(
                 }
             }
         }
+
+        // 轻提示胶囊置于最顶层（严格高于悬浮顶栏与状态栏），彻底杜绝删除/操作提示被顶部容器遮挡
+        val toastTopPadding = when {
+            !isImmersiveEligible -> 10.dp
+            isImmersiveChromeHidden && !uiState.hasSelection && !uiState.isPasteMode -> stableStatusBarTopDp + 14.dp
+            else -> floatingOverlayTopPaddingDp + 10.dp
+        }
+        com.example.albumassistant.ui.components.CompactToastSnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier.align(Alignment.TopCenter),
+            topPadding = toastTopPadding
+        )
         }
     }
 
@@ -2066,8 +2073,21 @@ private fun GalleryMoreActionsBottomSheet(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(end = 4.dp)
                         )
-                        listOf(2, 3, 4, 5).forEach { col ->
+                        val columnChoices = if (normalizedSheetMode == ViewMode.TIMELINE) {
+                            TIMELINE_ZOOM_LADDER
+                        } else if (normalizedSheetMode == ViewMode.WATERFALL) {
+                            listOf(2, 3, 4)
+                        } else {
+                            listOf(2, 3, 4, 5)
+                        }
+                        columnChoices.forEach { col ->
                             val sel = gridColumns == col
+                            val colText = when {
+                                col >= 10 -> if (isEnSheet) "Yr" else "年"
+                                isEnSheet -> "$col"
+                                columnChoices.size >= 6 -> "$col"
+                                else -> "${col}列"
+                            }
                             Surface(
                                 onClick = { onSelectColumns(col) },
                                 modifier = Modifier.weight(1f),
@@ -2075,7 +2095,7 @@ private fun GalleryMoreActionsBottomSheet(
                                 color = if (sel) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
                             ) {
                                 Text(
-                                    text = "${col}${if (isEnSheet) "" else "列"}",
+                                    text = colText,
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
                                     color = if (sel) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,

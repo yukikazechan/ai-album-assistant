@@ -137,6 +137,7 @@ private val TEMP_RELEASE_PRESET_SECS = listOf(15, 30, 60, 180, 300, 600)
 @Composable
 fun PrivacyVaultScreen(
     onBack: () -> Unit,
+    onOpenImageViewer: (String) -> Unit = {},
     viewModel: PrivacyVaultViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -144,7 +145,8 @@ fun PrivacyVaultScreen(
     val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var isUnlocked by remember { mutableStateOf(false) }
+    // 使用 rememberSaveable：点开原图进入原生看图器再返回时保持已解锁，不反复要求指纹验证
+    var isUnlocked by rememberSaveable { mutableStateOf(false) }
     var authHint by remember { mutableStateOf<String?>(null) }
 
     var albumMode by rememberSaveable { mutableStateOf(VaultAlbumMode.TIMELINE) }
@@ -154,7 +156,6 @@ fun PrivacyVaultScreen(
     var showWorkbenchSheet by remember { mutableStateOf(false) }
     var tempDurationPickerTargetIds by remember { mutableStateOf<List<String>?>(null) }
     var confirmDeleteIds by remember { mutableStateOf<List<String>?>(null) }
-    var viewerStartEntryId by remember { mutableStateOf<String?>(null) }
 
     val gridState = rememberLazyGridState()
     val staggeredState = rememberLazyStaggeredGridState()
@@ -258,7 +259,7 @@ fun PrivacyVaultScreen(
     }
 
     // 多选态按返回键优先退出多选
-    BackHandler(enabled = selectedIds.isNotEmpty() && viewerStartEntryId == null) {
+    BackHandler(enabled = selectedIds.isNotEmpty()) {
         selectedIds = emptySet()
     }
 
@@ -337,7 +338,6 @@ fun PrivacyVaultScreen(
                             }
                             IconButton(onClick = {
                                 selectedIds = emptySet()
-                                viewerStartEntryId = null
                                 isUnlocked = false
                             }) {
                                 Icon(Icons.Default.Lock, contentDescription = if (isEn) "Lock" else "锁定")
@@ -615,13 +615,14 @@ fun PrivacyVaultScreen(
                                     if (selectedIds.isNotEmpty()) {
                                         selectedIds = if (asset.id in selectedIds) selectedIds - asset.id else selectedIds + asset.id
                                     } else {
-                                        viewerStartEntryId = asset.id
+                                        viewModel.prepareViewerForEntries(uiState.entries, uiState.labelsByEntryId)
+                                        onOpenImageViewer(asset.path)
                                     }
                                 },
                                 onImageSelect = { asset ->
                                     selectedIds = if (asset.id in selectedIds) selectedIds - asset.id else selectedIds + asset.id
                                 },
-                                onColumnsChange = { columnCount = it.coerceIn(2, 5) },
+                                onColumnsChange = { columnCount = it.coerceIn(2, 12) },
                                 collapsedMonths = collapsedMonths,
                                 onToggleMonthCollapse = { mk ->
                                     collapsedMonths = if (mk in collapsedMonths) collapsedMonths - mk else collapsedMonths + mk
@@ -656,7 +657,8 @@ fun PrivacyVaultScreen(
                                     if (selectedIds.isNotEmpty()) {
                                         selectedIds = if (asset.id in selectedIds) selectedIds - asset.id else selectedIds + asset.id
                                     } else {
-                                        viewerStartEntryId = asset.id
+                                        viewModel.prepareViewerForEntries(uiState.entries, uiState.labelsByEntryId)
+                                        onOpenImageViewer(asset.path)
                                     }
                                 },
                                 onImageSelect = { asset ->
@@ -669,31 +671,6 @@ fun PrivacyVaultScreen(
                     }
                 }
             }
-        }
-
-        // 内置私密全屏看图器（左右滑切、双指缩放、黑白底切换查幻影坦克、完整标签与 AI 描述查看/编辑）
-        val startId = viewerStartEntryId
-        if (isUnlocked && startId != null && uiState.entries.isNotEmpty()) {
-            val initialIndex = uiState.entries.indexOfFirst { it.id == startId }.coerceAtLeast(0)
-            VaultFullscreenViewer(
-                entries = uiState.entries,
-                labelsByEntryId = uiState.labelsByEntryId,
-                initialIndex = initialIndex,
-                nowMs = nowMs,
-                defaultTempSec = uiState.config.defaultTempReleaseSec,
-                getVaultFile = viewModel::getVaultFile,
-                onDismiss = { viewerStartEntryId = null },
-                onTempShow = { entry, sec -> viewModel.temporarilyRelease(listOf(entry.id), sec) },
-                onRelockNow = { entry -> viewModel.relockNow(entry.id) },
-                onRestore = { entry ->
-                    viewModel.restorePermanently(listOf(entry.id))
-                    if (uiState.entries.size <= 1) viewerStartEntryId = null
-                },
-                onRequestDelete = { entry -> confirmDeleteIds = listOf(entry.id) },
-                onSaveMetadata = { entry, cat, sub, tags, nsfw, desc ->
-                    viewModel.updateEntryMetadata(entry, cat, sub, tags, nsfw, desc)
-                }
-            )
         }
     }
 
@@ -787,7 +764,6 @@ fun PrivacyVaultScreen(
                     viewModel.deletePermanently(ids)
                     confirmDeleteIds = null
                     selectedIds = selectedIds - ids.toSet()
-                    if (viewerStartEntryId in ids) viewerStartEntryId = null
                 }) {
                     Text(if (isEn) "Delete" else "删除", color = MaterialTheme.colorScheme.error)
                 }
@@ -1365,493 +1341,5 @@ private fun WorkbenchSwitchRow(
             Text(text = subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
-    }
-}
-
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
-@Composable
-private fun VaultFullscreenViewer(
-    entries: List<VaultEntry>,
-    labelsByEntryId: Map<String, ImageLabel>,
-    initialIndex: Int,
-    nowMs: Long,
-    defaultTempSec: Int,
-    getVaultFile: (VaultEntry) -> java.io.File,
-    onDismiss: () -> Unit,
-    onTempShow: (VaultEntry, Int) -> Unit,
-    onRelockNow: (VaultEntry) -> Unit,
-    onRestore: (VaultEntry) -> Unit,
-    onRequestDelete: (VaultEntry) -> Unit,
-    onSaveMetadata: (VaultEntry, String, String, List<String>, Float, String) -> Unit
-) {
-    val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
-    val pagerState = rememberPagerState(
-        initialPage = initialIndex.coerceIn(0, (entries.size - 1).coerceAtLeast(0)),
-        pageCount = { entries.size }
-    )
-    var darkCanvas by remember { mutableStateOf(true) }
-    var showDurationStrip by remember { mutableStateOf(false) }
-    var showMetadataSheet by remember { mutableStateOf(false) }
-    var showEditDialog by remember { mutableStateOf(false) }
-
-    BackHandler(onBack = onDismiss)
-
-    val currentEntry = entries.getOrNull(pagerState.currentPage) ?: return
-    val currentLabel = labelsByEntryId[currentEntry.id]
-    val activeBgKey = if (darkCanvas) "black" else "white"
-    val previewAsset = remember(currentEntry, currentLabel) {
-        com.example.albumassistant.domain.model.ImageAsset(
-            id = currentEntry.id,
-            path = currentEntry.originalPath,
-            name = currentEntry.displayName,
-            size = currentEntry.originalSize,
-            format = currentEntry.displayName.substringAfterLast('.', "").uppercase(),
-            modified = currentEntry.effectiveOriginalTimestampMs().toString(),
-            status = if (currentLabel != null) com.example.albumassistant.domain.model.ImageStatus.LABELED else com.example.albumassistant.domain.model.ImageStatus.NEW,
-            label = currentLabel
-        )
-    }
-    val posterPresentation = remember(previewAsset, activeBgKey) {
-        resolvePosterPresentation(previewAsset, activeBgKey)
-    }
-    val visibleTags = remember(currentLabel, posterPresentation) {
-        posterPresentation.visibleTags.ifEmpty { userVisibleTags(currentLabel?.safeTags.orEmpty()) }
-    }
-    val effectiveDesc = remember(currentLabel, posterPresentation) {
-        if (posterPresentation.isPhantomTank && posterPresentation.headlineText.isNotBlank() &&
-            posterPresentation.headlineText != currentEntry.displayName.substringBeforeLast('.')
-        ) {
-            posterPresentation.headlineText
-        } else {
-            currentLabel?.description?.takeIf { it.isNotBlank() }
-        }
-    }
-    val isTemp = currentEntry.isTemporarilyUnfrozen(nowMs)
-    val leftSec = currentEntry.remainingUnfrozenSeconds(nowMs)
-    val bgColor = if (darkCanvas) Color.Black else Color.White
-    val fgColor = if (darkCanvas) Color.White else Color.Black
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(bgColor)
-    ) {
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier.fillMaxSize()
-        ) { page ->
-            val entry = entries[page]
-            val file = remember(entry.id) { getVaultFile(entry) }
-            var scale by remember(entry.id) { mutableFloatStateOf(1f) }
-            var offsetX by remember(entry.id) { mutableFloatStateOf(0f) }
-            var offsetY by remember(entry.id) { mutableFloatStateOf(0f) }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(entry.id) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val nextScale = (scale * zoom).coerceIn(1f, 5f)
-                            scale = nextScale
-                            if (nextScale > 1.02f) {
-                                offsetX += pan.x
-                                offsetY += pan.y
-                            } else {
-                                offsetX = 0f
-                                offsetY = 0f
-                            }
-                        }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                AsyncImage(
-                    model = file,
-                    contentDescription = entry.displayName,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
-                            translationX = offsetX
-                            translationY = offsetY
-                        }
-                )
-            }
-        }
-
-        // 顶栏（返回 + 文件名 + 标签/描述详情 + 黑白底切换看幻影坦克里表图）
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .background(bgColor.copy(alpha = 0.72f))
-                .statusBarsPadding()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onDismiss) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = fgColor)
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = currentEntry.displayName,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = fgColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = "${pagerState.currentPage + 1}/${entries.size}" +
-                        (currentLabel?.category?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: "") +
-                        if (isTemp) " · 临时显示中 (${PrivacyVaultService.formatDurationZh(leftSec)})" else "",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = fgColor.copy(alpha = 0.72f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            IconButton(onClick = { showMetadataSheet = true }) {
-                Icon(
-                    imageVector = Icons.Default.Info,
-                    contentDescription = if (isEn) "Tags & Description" else "标签与描述",
-                    tint = fgColor
-                )
-            }
-            IconButton(onClick = { darkCanvas = !darkCanvas }) {
-                Icon(
-                    imageVector = if (darkCanvas) Icons.Default.LightMode else Icons.Default.DarkMode,
-                    contentDescription = if (darkCanvas) "切白底" else "切黑底",
-                    tint = fgColor
-                )
-            }
-        }
-
-        // 底栏（轻量标签与描述预览条 + 细分临时显示时长 + 移出 + 删除）
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(bgColor.copy(alpha = 0.80f))
-                .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            // 标签与 AI 描述精简条（点击弹出完整详情与编辑）
-            if (currentLabel != null || !effectiveDesc.isNullOrBlank() || visibleTags.isNotEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(fgColor.copy(alpha = 0.08f))
-                        .clickable { showMetadataSheet = true }
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        val catHeader = buildString {
-                            append(posterPresentation.categoryTitle ?: currentLabel?.category ?: "未分类")
-                            currentLabel?.subcategory?.takeIf { it.isNotBlank() }?.let { append(" / $it") }
-                        }
-                        Text(
-                            text = catHeader,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = fgColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        val nsfwPct = ((currentLabel?.nsfw ?: currentEntry.nsfwScore).coerceIn(0f, 1f) * 100).roundToInt()
-                        Text(
-                            text = "NSFW $nsfwPct%",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = fgColor.copy(alpha = 0.72f),
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                    if (!effectiveDesc.isNullOrBlank()) {
-                        Text(
-                            text = effectiveDesc,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = fgColor.copy(alpha = 0.84f),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (visibleTags.isNotEmpty()) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            visibleTags.take(6).forEach { tag ->
-                                Surface(
-                                    shape = CircleShape,
-                                    color = fgColor.copy(alpha = 0.14f)
-                                ) {
-                                    Text(
-                                        text = "#$tag",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = fgColor.copy(alpha = 0.92f),
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-                            if (visibleTags.size > 6) {
-                                Text(
-                                    text = "+${visibleTags.size - 6}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = fgColor.copy(alpha = 0.65f),
-                                    modifier = Modifier.padding(horizontal = 3.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (showDurationStrip && !isTemp) {
-                TempDurationPresetGrid(
-                    selectedSec = defaultTempSec,
-                    onSelectSec = { sec ->
-                        showDurationStrip = false
-                        onTempShow(currentEntry, sec)
-                    }
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (isTemp) {
-                    FilledTonalButton(
-                        onClick = { onRelockNow(currentEntry) },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Lock, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (isEn) "Hide Now" else "立即收回", maxLines = 1, softWrap = false)
-                    }
-                } else {
-                    FilledTonalButton(
-                        onClick = { showDurationStrip = !showDurationStrip },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Timer, null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            if (showDurationStrip) (if (isEn) "Pick Duration" else "选时长")
-                            else (if (isEn) "Temp Show" else "临时显示"),
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
-                OutlinedButton(
-                    onClick = { onRestore(currentEntry) },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(if (isEn) "Unhide" else "移出隐藏", maxLines = 1, softWrap = false)
-                }
-                IconButton(onClick = { onRequestDelete(currentEntry) }) {
-                    Icon(Icons.Default.Delete, contentDescription = "删除", tint = MaterialTheme.colorScheme.error)
-                }
-            }
-        }
-
-        // 完整标签与 AI 描述详情面板
-        if (showMetadataSheet) {
-            val detailSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-            ModalBottomSheet(
-                onDismissRequest = { showMetadataSheet = false },
-                sheetState = detailSheetState
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 18.dp)
-                        .padding(bottom = 26.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (isEn) "Tags & AI Description" else "标签与 AI 描述",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        FilledTonalButton(
-                            onClick = {
-                                showMetadataSheet = false
-                                showEditDialog = true
-                            },
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Icon(Icons.Default.Edit, null, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (isEn) "Edit" else "编辑", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-
-                    val nsfwPct = ((currentLabel?.nsfw ?: currentEntry.nsfwScore).coerceIn(0f, 1f) * 100).roundToInt()
-                    val catDisplay = buildString {
-                        append(currentLabel?.category?.takeIf { it.isNotBlank() } ?: (if (isEn) "Uncategorized" else "未分类"))
-                        currentLabel?.subcategory?.takeIf { it.isNotBlank() }?.let { append(" / $it") }
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-                    ) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = "${if (isEn) "Category" else "分类"}：$catDisplay   ·   NSFW $nsfwPct%",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "${if (isEn) "Original Path" else "原始路径"}：${currentEntry.originalPath}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            val dateFmt = remember { java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US) }
-                            val origTs = currentEntry.effectiveOriginalTimestampMs()
-                            if (origTs > 0L) {
-                                Text(
-                                    text = "${if (isEn) "Created" else "原始时间"}：${dateFmt.format(java.util.Date(origTs))}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = if (isEn) "AI Description" else "AI 描述",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = effectiveDesc ?: (if (isEn) "No description yet. Tap Edit to add one." else "暂无 AI 描述，点击右上角「编辑」可手动补充。"),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (effectiveDesc != null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = if (isEn) "Tags (${visibleTags.size})" else "标签（${visibleTags.size}）",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (visibleTags.isEmpty()) {
-                            Text(
-                                text = if (isEn) "No tags recorded." else "暂无标签记录。",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        } else {
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                visibleTags.forEach { tag ->
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
-                                    ) {
-                                        Text(
-                                            text = "#$tag",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 编辑隐藏照片标签与描述对话框
-        if (showEditDialog) {
-            var catInput by remember(currentEntry.id, currentLabel) { mutableStateOf(currentLabel?.category ?: "") }
-            var subInput by remember(currentEntry.id, currentLabel) { mutableStateOf(currentLabel?.subcategory ?: "") }
-            var tagsInput by remember(currentEntry.id, currentLabel) { mutableStateOf(visibleTags.joinToString(", ")) }
-            var descInput by remember(currentEntry.id, currentLabel) { mutableStateOf(currentLabel?.description ?: "") }
-            val currentNsfw = currentLabel?.nsfw ?: currentEntry.nsfwScore
-
-            AlertDialog(
-                onDismissRequest = { showEditDialog = false },
-                title = { Text(if (isEn) "Edit Metadata" else "编辑标签与描述") },
-                text = {
-                    Column(
-                        modifier = Modifier.verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = catInput,
-                            onValueChange = { catInput = it },
-                            label = { Text(if (isEn) "Category" else "主分类") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = subInput,
-                            onValueChange = { subInput = it },
-                            label = { Text(if (isEn) "Subcategory" else "子分类（可选）") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = tagsInput,
-                            onValueChange = { tagsInput = it },
-                            label = { Text(if (isEn) "Tags (comma-separated)" else "标签（逗号分隔）") },
-                            maxLines = 3,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = descInput,
-                            onValueChange = { descInput = it },
-                            label = { Text(if (isEn) "Description" else "AI 描述") },
-                            maxLines = 4,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = {
-                        val parsedTags = tagsInput.split(',', '，', '\n').map { it.trim() }.filter { it.isNotEmpty() }
-                        onSaveMetadata(currentEntry, catInput, subInput, parsedTags, currentNsfw, descInput)
-                        showEditDialog = false
-                    }) {
-                        Text(if (isEn) "Save" else "保存")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showEditDialog = false }) {
-                        Text(if (isEn) "Cancel" else "取消")
-                    }
-                }
-            )
-        }
     }
 }

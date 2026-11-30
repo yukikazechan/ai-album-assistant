@@ -136,6 +136,12 @@ fun SettingsScreen(
     onPendingSectionConsumed: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val alistSyncConfig by viewModel.alistSyncConfig.collectAsState()
+    val alistSyncState by viewModel.alistSyncState.collectAsState()
+    val alistSyncLocalFolders by viewModel.alistSyncLocalFolders.collectAsState()
+    val alistSyncRemoteMounts by viewModel.alistSyncRemoteMounts.collectAsState()
+    val isLoadingAlistSyncMeta by viewModel.isLoadingAlistSyncMeta.collectAsState()
+    var showAlistSyncSheet by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val mainScrollState = rememberScrollState()
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -675,6 +681,22 @@ fun SettingsScreen(
                     }
                 }
             }
+            
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // v3.0.2: 本机相册自动云同步至 AList（支持机型目录隔离、自定义备份路径与同步空间占用展示）
+            AlistAutoSyncCard(
+                alistConfigured = uiState.alistUrl.isNotBlank(),
+                config = alistSyncConfig,
+                runtimeState = alistSyncState,
+                isEnglish = strings.isEnglish,
+                onOpenConfigSheet = { showAlistSyncSheet = true },
+                onSyncNow = { viewModel.triggerAlistSyncNow() },
+                onStopSync = { viewModel.stopAlistSync() },
+                onToggleEnabled = { enabled ->
+                    viewModel.updateAlistSyncConfig { it.copy(enabled = enabled) }
+                }
+            )
             
             Spacer(modifier = Modifier.height(16.dp))
             
@@ -1905,6 +1927,26 @@ fun SettingsScreen(
         TaxonomyNormalizationReportDialog(
             summary = uiState.lastNormalizationSummary!!,
             onDismiss = { viewModel.dismissNormalizationReport() }
+        )
+    }
+
+    if (showAlistSyncSheet) {
+        AlistAutoSyncBottomSheet(
+            alistConfigured = uiState.alistUrl.isNotBlank(),
+            alistServerUrl = uiState.alistUrl,
+            config = alistSyncConfig,
+            runtimeState = alistSyncState,
+            localFolders = alistSyncLocalFolders,
+            remoteMounts = alistSyncRemoteMounts,
+            isLoadingMetadata = isLoadingAlistSyncMeta,
+            isEnglish = strings.isEnglish,
+            onDismiss = { showAlistSyncSheet = false },
+            onRefreshMetadata = { viewModel.refreshAlistSyncMetadata() },
+            onUpdateConfig = { transform -> viewModel.updateAlistSyncConfig(transform) },
+            onSyncNow = { viewModel.triggerAlistSyncNow() },
+            onStopSync = { viewModel.stopAlistSync() },
+            onMeasureRemoteUsage = { viewModel.measureAlistRemoteUsage() },
+            onClearLedger = { viewModel.clearAlistSyncLedger() }
         )
     }
 

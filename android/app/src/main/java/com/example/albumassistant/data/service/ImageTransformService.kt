@@ -127,6 +127,38 @@ enum class ImageFilterPreset(
     }
 }
 
+enum class MarkupTool(val key: String) {
+    PEN("pen"),
+    HIGHLIGHTER("highlighter"),
+    ARROW("arrow"),
+    RECT("rect"),
+    TEXT("text"),
+    MOSAIC("mosaic")
+}
+
+data class MarkupPoint(
+    val x: Float,
+    val y: Float
+)
+
+data class ImageMarkupOp(
+    val tool: MarkupTool,
+    val points: List<MarkupPoint> = emptyList(),
+    val colorArgb: Int = 0xFFFF3B30.toInt(),
+    val strokeFraction: Float = 0.012f,
+    val text: String = "",
+    val textScale: Float = 1.0f,
+    val textHasBackground: Boolean = true
+)
+
+data class ConversionSizeEstimate(
+    val beforeBytes: Long,
+    val estimatedBytes: Long,
+    val savedBytes: Long,
+    val savedPercent: Float,
+    val itemCount: Int = 1
+)
+
 data class ImageEditSpec(
     val rotateDegrees: Int = 0,
     val flipHorizontal: Boolean = false,
@@ -140,7 +172,8 @@ data class ImageEditSpec(
     val brightness: Float = 0f, // -0.4f..+0.4f
     val contrast: Float = 1f, // 0.6f..1.5f
     val saturation: Float = 1f, // 0f..1.8f
-    val filterPreset: ImageFilterPreset = ImageFilterPreset.NONE
+    val filterPreset: ImageFilterPreset = ImageFilterPreset.NONE,
+    val markups: List<ImageMarkupOp> = emptyList()
 ) {
     val hasCustomCrop: Boolean
         get() = cropLeft > 0.002f || cropTop > 0.002f || cropRight < 0.998f || cropBottom < 0.998f
@@ -155,7 +188,8 @@ data class ImageEditSpec(
             kotlin.math.abs(brightness) > 0.01f ||
             kotlin.math.abs(contrast - 1f) > 0.01f ||
             kotlin.math.abs(saturation - 1f) > 0.01f ||
-            filterPreset != ImageFilterPreset.NONE
+            filterPreset != ImageFilterPreset.NONE ||
+            markups.isNotEmpty()
 }
 
 data class SingleTransformResult(
@@ -496,7 +530,308 @@ class ImageTransformService @Inject constructor(
                 ownsCurrent = true
             }
 
+            // 5. 进阶涂鸦 / 荧光笔 / 箭头 / 方框 / 文字 / 真实像素马赛克合成
+            if (edit.markups.isNotEmpty()) {
+                val marked = if (ownsCurrent && current.isMutable && current.config == Bitmap.Config.ARGB_8888) {
+                    current
+                } else {
+                    val copy = current.copy(Bitmap.Config.ARGB_8888, true)
+                    if (ownsCurrent && copy !== current) current.recycle()
+                    ownsCurrent = true
+                    copy
+                }
+                renderMarkupsOntoBitmap(marked, edit.markups)
+                current = marked
+            }
+
             return current
+        }
+
+        /**
+         * 将涂鸦、荧光笔、箭头、方框、文字与真实像素马赛克高清合成到目标 Bitmap（支持实时预览与 4K 原图导出完全一致）。
+         */
+        fun renderMarkupsOntoBitmap(target: Bitmap, markups: List<ImageMarkupOp>) {
+            if (markups.isEmpty() || target.width <= 1 || target.height <= 1) return
+            val w = target.width.toFloat()
+            val h = target.height.toFloat()
+            val minSide = minOf(w, h)
+            val canvas = Canvas(target)
+
+            val mosaicOps = markups.filter { it.tool == MarkupTool.MOSAIC && it.points.isNotEmpty() }
+            val mosaicSource: Bitmap? = if (mosaicOps.isNotEmpty()) {
+                val blockPx = (minSide * 0.022f).roundToInt().coerceIn(8, 64)
+                val sw = (target.width / blockPx).coerceAtLeast(2)
+                val sh = (target.height / blockPx).coerceAtLeast(2)
+                val small = Bitmap.createScaledBitmap(target, sw, sh, true)
+                val pixelated = Bitmap.createScaledBitmap(small, target.width, target.height, false)
+                if (small !== pixelated) small.recycle()
+                pixelated
+            } else null
+
+            try {
+                for (op in markups) {
+                    val strokePx = (minSide * op.strokeFraction.coerceIn(0.004f, 0.08f)).coerceAtLeast(2f)
+                    when (op.tool) {
+                        MarkupTool.MOSAIC -> {
+                            if (mosaicSource != null && op.points.isNotEmpty()) {
+                                val path = buildSmoothPath(op.points, w, h)
+                                val layerId = canvas.saveLayer(0f, 0f, w, h, null)
+                                val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                    style = Paint.Style.STROKE
+                                    strokeWidth = strokePx * 2.4f
+                                    strokeCap = Paint.Cap.ROUND
+                                    strokeJoin = Paint.Join.ROUND
+                                    color = Color.WHITE
+                                }
+                                if (op.points.size == 1) {
+                                    maskPaint.style = Paint.Style.FILL
+                                    canvas.drawCircle(op.points[0].x * w, op.points[0].y * h, strokePx * 1.2f, maskPaint)
+                                } else {
+                                    canvas.drawPath(path, maskPaint)
+                                }
+                                val mosaicPaint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+                                    xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.SRC_IN)
+                                }
+                                canvas.drawBitmap(mosaicSource, 0f, 0f, mosaicPaint)
+                                canvas.restoreToCount(layerId)
+                            }
+                        }
+                        MarkupTool.PEN, MarkupTool.HIGHLIGHTER -> {
+                            if (op.points.isNotEmpty()) {
+                                val isHi = op.tool == MarkupTool.HIGHLIGHTER
+                                val baseColor = op.colorArgb
+                                val drawColor = if (isHi) {
+                                    Color.argb(115, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
+                                } else baseColor
+                                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                    color = drawColor
+                                    style = Paint.Style.STROKE
+                                    strokeWidth = if (isHi) strokePx * 2.2f else strokePx
+                                    strokeCap = Paint.Cap.ROUND
+                                    strokeJoin = Paint.Join.ROUND
+                                }
+                                if (op.points.size == 1) {
+                                    paint.style = Paint.Style.FILL
+                                    canvas.drawCircle(op.points[0].x * w, op.points[0].y * h, paint.strokeWidth * 0.5f, paint)
+                                } else {
+                                    canvas.drawPath(buildSmoothPath(op.points, w, h), paint)
+                                }
+                            }
+                        }
+                        MarkupTool.RECT -> {
+                            if (op.points.size >= 2) {
+                                val p0 = op.points.first()
+                                val p1 = op.points.last()
+                                val rect = android.graphics.RectF(
+                                    minOf(p0.x, p1.x) * w,
+                                    minOf(p0.y, p1.y) * h,
+                                    maxOf(p0.x, p1.x) * w,
+                                    maxOf(p0.y, p1.y) * h
+                                )
+                                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                    color = op.colorArgb
+                                    style = Paint.Style.STROKE
+                                    strokeWidth = strokePx
+                                    strokeJoin = Paint.Join.ROUND
+                                }
+                                val r = strokePx * 1.4f
+                                canvas.drawRoundRect(rect, r, r, paint)
+                            }
+                        }
+                        MarkupTool.ARROW -> {
+                            if (op.points.size >= 2) {
+                                val x1 = op.points.first().x * w
+                                val y1 = op.points.first().y * h
+                                val x2 = op.points.last().x * w
+                                val y2 = op.points.last().y * h
+                                val dx = x2 - x1
+                                val dy = y2 - y1
+                                val len = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                                if (len > 4f) {
+                                    val angle = kotlin.math.atan2(dy.toDouble(), dx.toDouble())
+                                    val headLen = (strokePx * 4.0f).coerceAtMost(len * 0.45f)
+                                    val headAngle = Math.toRadians(28.0)
+                                    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                        color = op.colorArgb
+                                        style = Paint.Style.STROKE
+                                        strokeWidth = strokePx
+                                        strokeCap = Paint.Cap.ROUND
+                                    }
+                                    val shaftEndX = x2 - (headLen * 0.65 * kotlin.math.cos(angle)).toFloat()
+                                    val shaftEndY = y2 - (headLen * 0.65 * kotlin.math.sin(angle)).toFloat()
+                                    canvas.drawLine(x1, y1, shaftEndX, shaftEndY, paint)
+                                    val headPath = android.graphics.Path().apply {
+                                        moveTo(x2, y2)
+                                        lineTo(
+                                            x2 - (headLen * kotlin.math.cos(angle - headAngle)).toFloat(),
+                                            y2 - (headLen * kotlin.math.sin(angle - headAngle)).toFloat()
+                                        )
+                                        lineTo(
+                                            x2 - (headLen * kotlin.math.cos(angle + headAngle)).toFloat(),
+                                            y2 - (headLen * kotlin.math.sin(angle + headAngle)).toFloat()
+                                        )
+                                        close()
+                                    }
+                                    val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                        color = op.colorArgb
+                                        style = Paint.Style.FILL
+                                    }
+                                    canvas.drawPath(headPath, fillPaint)
+                                }
+                            }
+                        }
+                        MarkupTool.TEXT -> {
+                            val label = op.text.trim()
+                            val anchor = op.points.firstOrNull()
+                            if (label.isNotEmpty() && anchor != null) {
+                                val textSizePx = (minSide * 0.056f * op.textScale.coerceIn(0.6f, 2.2f)).coerceAtLeast(16f)
+                                val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                    color = op.colorArgb
+                                    textSize = textSizePx
+                                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                                    textAlign = Paint.Align.CENTER
+                                }
+                                val lines = label.lines().take(5)
+                                val fm = textPaint.fontMetrics
+                                val lineH = (fm.descent - fm.ascent) * 1.15f
+                                val maxLineW = lines.maxOfOrNull { textPaint.measureText(it) } ?: 0f
+                                val totalH = lineH * lines.size
+                                val cx = anchor.x * w
+                                val cy = anchor.y * h
+                                if (op.textHasBackground) {
+                                    val padH = textSizePx * 0.42f
+                                    val padV = textSizePx * 0.25f
+                                    val lum = 0.299f * Color.red(op.colorArgb) + 0.587f * Color.green(op.colorArgb) + 0.114f * Color.blue(op.colorArgb)
+                                    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                        color = if (lum < 110f) Color.argb(210, 255, 255, 255) else Color.argb(185, 16, 18, 24)
+                                        style = Paint.Style.FILL
+                                    }
+                                    val bgRect = android.graphics.RectF(
+                                        cx - maxLineW * 0.5f - padH,
+                                        cy - totalH * 0.5f - padV,
+                                        cx + maxLineW * 0.5f + padH,
+                                        cy + totalH * 0.5f + padV
+                                    )
+                                    canvas.drawRoundRect(bgRect, textSizePx * 0.35f, textSizePx * 0.35f, bgPaint)
+                                } else {
+                                    textPaint.setShadowLayer(textSizePx * 0.12f, 0f, textSizePx * 0.06f, Color.argb(190, 0, 0, 0))
+                                }
+                                var curY = cy - totalH * 0.5f - fm.ascent
+                                for (line in lines) {
+                                    canvas.drawText(line, cx, curY, textPaint)
+                                    curY += lineH
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                mosaicSource?.let { if (!it.isRecycled) it.recycle() }
+            }
+        }
+
+        private fun buildSmoothPath(points: List<MarkupPoint>, w: Float, h: Float): android.graphics.Path {
+            val path = android.graphics.Path()
+            val first = points.first()
+            path.moveTo(first.x * w, first.y * h)
+            for (i in 1 until points.size) {
+                val prev = points[i - 1]
+                val curr = points[i]
+                val midX = (prev.x + curr.x) * 0.5f * w
+                val midY = (prev.y + curr.y) * 0.5f * h
+                path.quadTo(prev.x * w, prev.y * h, midX, midY)
+            }
+            val last = points.last()
+            path.lineTo(last.x * w, last.y * h)
+            return path
+        }
+
+        /**
+         * 纯 Kotlin 转码前实时体积预估模型（覆盖格式比例、画质曲线、无损开关、裁剪比例与长边缩放，便于单测）。
+         */
+        fun estimateConvertedSize(
+            beforeBytes: Long,
+            sourceExt: String,
+            targetFormat: TargetImageFormat,
+            quality: Int,
+            lossless: Boolean = false,
+            sourceWidth: Int = 0,
+            sourceHeight: Int = 0,
+            outputWidth: Int = 0,
+            outputHeight: Int = 0,
+            isVideoSource: Boolean = false,
+            videoDurationMs: Long = 0L,
+            videoFps: Int = 0,
+            videoMaxSide: Int = 720
+        ): ConversionSizeEstimate {
+            if (beforeBytes <= 0L) return ConversionSizeEstimate(0L, 0L, 0L, 0f)
+            val ext = sourceExt.trim().lowercase().removePrefix(".")
+            val resolved = if (isVideoSource && targetFormat == TargetImageFormat.KEEP_ORIGINAL) {
+                TargetImageFormat.JXL
+            } else {
+                TargetImageFormat.resolveForSource(targetFormat, ext)
+            }
+
+            if (isVideoSource) {
+                val durSec = (if (videoDurationMs > 0L) videoDurationMs / 1000.0 else 4.0).coerceIn(0.5, 60.0)
+                val fps = (if (videoFps > 0) videoFps else 15).coerceIn(4, 30)
+                val sideFactor = (videoMaxSide.coerceIn(320, 1920).toDouble() / 720.0).let { it * it }
+                val kbPerFrame = when (resolved) {
+                    TargetImageFormat.AVIF -> 9.5
+                    TargetImageFormat.JXL -> 13.5
+                    TargetImageFormat.WEBP -> 16.5
+                    TargetImageFormat.GIF -> 48.0
+                    else -> 15.0
+                }
+                val qScale = (quality.coerceIn(40, 100).toDouble() / resolved.defaultQuality.coerceAtLeast(1))
+                    .let { Math.pow(it, 1.45) }
+                val est = (durSec * fps * kbPerFrame * 1024.0 * sideFactor * qScale).toLong()
+                    .coerceIn(24L * 1024L, maxOf(beforeBytes * 3L, 80L * 1024L * 1024L))
+                val saved = beforeBytes - est
+                val pct = (saved.toFloat() / beforeBytes.toFloat()) * 100f
+                return ConversionSizeEstimate(beforeBytes, est, saved, pct)
+            }
+
+            // 1. 将源格式归一到等效 JPEG 基准系数，再映射到目标格式
+            val isUncompressedLike = ext in setOf("png", "bmp", "tif", "tiff")
+            val isAlreadyHighEff = ext in setOf("jxl", "avif", "heic", "heif")
+            val isWebp = ext == "webp"
+
+            val baseRatio = when {
+                lossless && resolved.supportsLossless -> when (resolved) {
+                    TargetImageFormat.JXL -> if (isUncompressedLike) 0.56f else if (ext == "jpg" || ext == "jpeg") 0.80f else 0.92f
+                    TargetImageFormat.PNG -> if (isUncompressedLike) 0.96f else if (isAlreadyHighEff) 3.4f else 2.2f
+                    TargetImageFormat.WEBP -> if (isUncompressedLike) 0.70f else 1.45f
+                    TargetImageFormat.AVIF, TargetImageFormat.HEIC -> if (isUncompressedLike) 0.65f else 1.25f
+                    else -> 1.0f
+                }
+                isUncompressedLike -> resolved.estimatedRatioVsPng
+                isAlreadyHighEff -> (resolved.estimatedRatioVsJpg / 0.54f).coerceIn(0.45f, 3.8f)
+                isWebp -> (resolved.estimatedRatioVsJpg / 0.72f).coerceIn(0.42f, 3.2f)
+                else -> resolved.estimatedRatioVsJpg
+            }
+
+            // 2. 画质滑块非线性曲线（无损与 PNG/GIF 不受画质滑块缩放）
+            val qualityMultiplier = if (lossless || resolved == TargetImageFormat.PNG || resolved == TargetImageFormat.GIF) {
+                1.0f
+            } else {
+                val qNorm = (quality.coerceIn(40, 100).toFloat() / resolved.defaultQuality.coerceAtLeast(1).toFloat())
+                Math.pow(qNorm.toDouble(), 2.15).toFloat().coerceIn(0.32f, 2.35f)
+            }
+
+            // 3. 分辨率 / 裁剪面积缩放系数（采用像素面积的 0.82 次幂，更贴合真实压缩率）
+            val areaMultiplier = if (sourceWidth > 0 && sourceHeight > 0 && outputWidth > 0 && outputHeight > 0) {
+                val srcArea = sourceWidth.toDouble() * sourceHeight.toDouble()
+                val dstArea = outputWidth.toDouble() * outputHeight.toDouble()
+                val ratio = (dstArea / srcArea).coerceIn(0.03, 1.0)
+                Math.pow(ratio, 0.82).toFloat()
+            } else 1.0f
+
+            val rawEst = (beforeBytes.toDouble() * baseRatio * qualityMultiplier * areaMultiplier).toLong()
+            val est = rawEst.coerceAtLeast(4L * 1024L)
+            val saved = beforeBytes - est
+            val pct = (saved.toFloat() / beforeBytes.toFloat()) * 100f
+            return ConversionSizeEstimate(beforeBytes, est, saved, pct)
         }
 
         fun formatBytesShort(bytes: Long): String {

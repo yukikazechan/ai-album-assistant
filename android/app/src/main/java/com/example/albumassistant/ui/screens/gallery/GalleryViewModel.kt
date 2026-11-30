@@ -171,7 +171,9 @@ class GalleryViewModel @Inject constructor(
                     }
                     is com.example.albumassistant.data.repository.MediaMutationEvent.Moved,
                     is com.example.albumassistant.data.repository.MediaMutationEvent.BatchChanged -> {
-                        refresh(silent = true)
+                        if (!isBatchDeleting.get()) {
+                            refresh(silent = true)
+                        }
                     }
                 }
             }
@@ -1047,7 +1049,16 @@ class GalleryViewModel @Inject constructor(
     fun quarantineSelectedImages() {
         val localPaths = _uiState.value.selectedIds.filterNot { it.startsWith("alist://") }
         if (localPaths.isEmpty()) return
+        val localPathSet = localPaths.toSet()
         val scoreMap = _uiState.value.images.associate { it.path to (it.label?.nsfw ?: 0f) }
+        // 乐观即时移除并退出多选，避免闪烁加载圈
+        _uiState.update { state ->
+            state.copy(
+                images = state.images.filterNot { it.path in localPathSet || it.id in localPathSet },
+                selectedIds = emptySet(),
+                selectedFolderPaths = emptySet()
+            )
+        }
         viewModelScope.launch {
             var moved = 0
             for (path in localPaths) {
@@ -1056,8 +1067,9 @@ class GalleryViewModel @Inject constructor(
             }
             if (moved > 0) {
                 fileRepository.notifyBatchChanged()
-                clearSelection()
-                refresh()
+            }
+            if (moved < localPaths.size) {
+                refresh(silent = true)
             }
             _uiState.update {
                 it.copy(
@@ -1067,56 +1079,73 @@ class GalleryViewModel @Inject constructor(
         }
     }
 
+    private val isBatchDeleting = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /**
-     * 删除选中项（同时支持本地存储与 AList 网盘文件/文件夹删除）
+     * 删除选中项（同时支持本地存储与 AList 网盘文件/文件夹删除）：
+     * - 乐观即时移除选中项，绝不切 `isLoading = true` 或误走 `listFolder("")` 导致照片模式先闪出文件夹；
+     * - 后台静默完成批量删除后仅针对当前视图模式（时间轴/瀑布流扁平流或目录）做一次静默同步。
      */
     fun deleteSelectedItems() {
         val selectedImages = _uiState.value.selectedIds.toList()
         val selectedFolders = _uiState.value.selectedFolderPaths.toList()
         val allSelected = selectedImages + selectedFolders
         if (allSelected.isEmpty()) return
-        
+
+        val selectedImageSet = selectedImages.toSet()
+        val selectedFolderSet = selectedFolders.toSet()
+
+        // 1. 立即乐观移除 UI 条目并退出多选态（0 闪屏、0 切文件夹）
+        _uiState.update { state ->
+            state.copy(
+                images = state.images.filterNot { it.id in selectedImageSet || it.path in selectedImageSet },
+                folders = state.folders.filterNot { it.path in selectedFolderSet },
+                selectedIds = emptySet(),
+                selectedFolderPaths = emptySet(),
+                error = null
+            )
+        }
+
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, error = null) }
+            isBatchDeleting.set(true)
             try {
                 val deletedPaths = mutableListOf<String>()
                 val failReasons = mutableListOf<String>()
-                allSelected.forEach { path ->
-                    val ok = try {
-                        fileRepository.deleteFile(path)
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        failReasons.add("${path.substringAfterLast('/')}：${e.message}")
-                        false
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    allSelected.forEach { path ->
+                        val ok = try {
+                            fileRepository.deleteFile(path)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            failReasons.add("${path.substringAfterLast('/')}：${e.message}")
+                            false
+                        }
+                        if (ok) deletedPaths.add(path)
                     }
-                    if (ok) deletedPaths.add(path)
                 }
 
-                // Refresh list
-                val currentPath = _uiState.value.currentPath
-                val shouldLoadAll = shouldLoadAllForSort(_uiState.value.sortBy, _uiState.value.sortOrder)
-                val contents = fileRepository.listFolder(currentPath, page = 1, pageSize = if (shouldLoadAll) 0 else 60)
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        folders = contents.folders,
-                        images = sortImages(contents.images, it.sortBy, it.sortOrder),
-                        page = 1,
-                        hasMore = if (contents.pageSize <= 0) false else contents.images.size < contents.totalCount,
-                        selectedIds = selectedImages.filterNot { it in deletedPaths }.toSet(),
-                        selectedFolderPaths = selectedFolders.filterNot { it in deletedPaths }.toSet(),
+                val failedCount = allSelected.size - deletedPaths.size
+                _uiState.update { state ->
+                    state.copy(
                         message = if (deletedPaths.isNotEmpty()) "已删除 ${deletedPaths.size} 项" else null,
-                        error = if (deletedPaths.size == allSelected.size) null else {
+                        error = if (failedCount <= 0) null else {
                             val detail = failReasons.take(2).joinToString("；")
-                            "${allSelected.size - deletedPaths.size} 项删除失败${if (detail.isNotBlank()) "（$detail）" else "，请检查权限"}"
+                            "$failedCount 项删除失败${if (detail.isNotBlank()) "（$detail）" else "，请检查权限"}"
                         }
                     )
                 }
-            } catch (e: Exception) {
-                _uiState.update { 
-                     it.copy(isLoading = false, error = "删除失败: ${e.message}") 
+                // 仅在有失败项或删除了文件夹时需要静默校对列表（严格沿用 shouldUseFlatLocalStream，绝不闪出文件夹）
+                if (failedCount > 0 || selectedFolders.isNotEmpty()) {
+                    refresh(silent = true)
                 }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(error = "删除失败: ${e.message}")
+                }
+                refresh(silent = true)
+            } finally {
+                isBatchDeleting.set(false)
             }
         }
     }

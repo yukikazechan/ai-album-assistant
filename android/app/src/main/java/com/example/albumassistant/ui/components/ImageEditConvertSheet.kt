@@ -38,6 +38,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.Flip
@@ -221,10 +222,20 @@ fun ImageEditConvertSheet(
     var contrast by remember { mutableFloatStateOf(1f) }
     var saturation by remember { mutableFloatStateOf(1f) }
 
+    // 涂鸦 / 荧光笔 / 箭头 / 方框 / 文字 / 马赛克进阶标注状态
+    var markups by remember { mutableStateOf<List<com.example.albumassistant.data.service.ImageMarkupOp>>(emptyList()) }
+    var redoStack by remember { mutableStateOf<List<com.example.albumassistant.data.service.ImageMarkupOp>>(emptyList()) }
+    var activeMarkupTool by remember { mutableStateOf(com.example.albumassistant.data.service.MarkupTool.PEN) }
+    var activeMarkupColor by remember { mutableIntStateOf(MARKUP_COLOR_PALETTE.first()) }
+    var activeStrokeFraction by remember { mutableFloatStateOf(0.012f) }
+    var activeTextScale by remember { mutableFloatStateOf(1.0f) }
+    var activeTextBg by remember { mutableStateOf(true) }
+    var showFullscreenMarkup by remember { mutableStateOf(false) }
+
     val editSpec = remember(
         rotateDegrees, flipH, flipV, cropAspect,
         cropLeft, cropTop, cropRight, cropBottom,
-        maxSide, brightness, contrast, saturation, filterPreset
+        maxSide, brightness, contrast, saturation, filterPreset, markups
     ) {
         ImageEditSpec(
             rotateDegrees = rotateDegrees,
@@ -239,7 +250,8 @@ fun ImageEditConvertSheet(
             brightness = brightness,
             contrast = contrast,
             saturation = saturation,
-            filterPreset = filterPreset
+            filterPreset = filterPreset,
+            markups = markups
         )
     }
 
@@ -378,10 +390,36 @@ fun ImageEditConvertSheet(
     }
 
     val stageHeight by animateDpAsState(
-        targetValue = if (activeTab == 1) 244.dp else 196.dp,
+        targetValue = when (activeTab) {
+            1 -> 244.dp
+            3 -> 276.dp
+            else -> 196.dp
+        },
         animationSpec = tween(180),
         label = "previewStageHeight"
     )
+
+    // 转换前实时预计输出体积（随格式、画质、无损、裁剪与缩放实时联动）
+    val liveSizeEstimate = remember(
+        sourceSizeBytes, sourceExt, targetFormat, quality, lossless,
+        rotatedSrcDims, finalOutputDims, isVideoSource, videoMeta, videoFps, videoMaxSide
+    ) {
+        ImageTransformService.estimateConvertedSize(
+            beforeBytes = sourceSizeBytes,
+            sourceExt = sourceExt,
+            targetFormat = targetFormat,
+            quality = quality.roundToInt(),
+            lossless = lossless,
+            sourceWidth = rotatedSrcDims.first,
+            sourceHeight = rotatedSrcDims.second,
+            outputWidth = finalOutputDims.first,
+            outputHeight = finalOutputDims.second,
+            isVideoSource = isVideoSource,
+            videoDurationMs = if (videoMaxSec > 0) videoMaxSec * 1000L else (videoMeta?.durationMs ?: 0L),
+            videoFps = if (videoFps > 0) videoFps else (videoMeta?.sourceFps ?: 15),
+            videoMaxSide = videoMaxSide
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = { if (!isProcessing) onDismiss() },
@@ -447,6 +485,8 @@ fun ImageEditConvertSheet(
                             brightness = 0f
                             contrast = 1f
                             saturation = 1f
+                            markups = emptyList()
+                            redoStack = emptyList()
                         }
                     },
                     enabled = canReset,
@@ -511,6 +551,21 @@ fun ImageEditConvertSheet(
                                 cropBottom = b
                             }
                         )
+                    } else if (activeTab == 3 && !isVideoSource) {
+                        InteractiveMarkupPreviewStage(
+                            bitmap = displayBmp,
+                            activeTool = activeMarkupTool,
+                            activeColorArgb = activeMarkupColor,
+                            strokeFraction = activeStrokeFraction,
+                            textScale = activeTextScale,
+                            textHasBackground = activeTextBg,
+                            isEn = isEn,
+                            onCommitMarkup = { op ->
+                                markups = markups + op
+                                redoStack = emptyList()
+                            },
+                            modifier = Modifier.padding(4.dp)
+                        )
                     } else {
                         Image(
                             bitmap = displayBmp.asImageBitmap(),
@@ -573,7 +628,7 @@ fun ImageEditConvertSheet(
                 }
             }
 
-            // 3 项分段切换：格式转换 / 裁剪旋转 / 滤镜调色
+            // 4 项分段切换：格式 / 裁剪 / 滤镜 / 涂鸦标注（视频源隐藏涂鸦标注）
             Surface(
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -585,11 +640,15 @@ fun ImageEditConvertSheet(
                         .padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    listOf(
-                        Triple(0, Icons.Default.Transform, if (isEn) "Format" else "格式转换"),
-                        Triple(1, Icons.Default.Crop, if (isEn) "Crop/Rotate" else "裁剪旋转"),
-                        Triple(2, Icons.Default.Tune, if (isEn) "Filters" else "滤镜调色")
-                    ).forEach { (idx, icon, title) ->
+                    val tabs = buildList {
+                        add(Triple(0, Icons.Default.Transform, if (isEn) "Format" else "格式"))
+                        add(Triple(1, Icons.Default.Crop, if (isEn) "Crop" else "裁剪"))
+                        add(Triple(2, Icons.Default.Tune, if (isEn) "Filter" else "滤镜"))
+                        if (!isVideoSource) {
+                            add(Triple(3, Icons.Default.Brush, if (isEn) "Markup" else "标注"))
+                        }
+                    }
+                    tabs.forEach { (idx, icon, title) ->
                         val selected = activeTab == idx
                         Surface(
                             onClick = { activeTab = idx },
@@ -1071,7 +1130,7 @@ fun ImageEditConvertSheet(
                         }
                     }
 
-                    else -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    2 -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(if (isEn) "Filters" else "滤镜", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         Row(
                             modifier = Modifier
@@ -1104,8 +1163,49 @@ fun ImageEditConvertSheet(
                         AdjustSliderRow(if (isEn) "Contrast" else "对比度", contrast, 0.6f..1.45f, "${(contrast * 100).roundToInt()}%") { contrast = it }
                         AdjustSliderRow(if (isEn) "Saturation" else "饱和度", saturation, 0f..1.8f, "${(saturation * 100).roundToInt()}%") { saturation = it }
                     }
+
+                    else -> MarkupToolControlsPanel(
+                        activeTool = activeMarkupTool,
+                        onSelectTool = { activeMarkupTool = it },
+                        activeColorArgb = activeMarkupColor,
+                        onSelectColor = { activeMarkupColor = it },
+                        strokeFraction = activeStrokeFraction,
+                        onStrokeFractionChange = { activeStrokeFraction = it },
+                        textScale = activeTextScale,
+                        onTextScaleChange = { activeTextScale = it },
+                        textHasBackground = activeTextBg,
+                        onTextHasBackgroundChange = { activeTextBg = it },
+                        canUndo = markups.isNotEmpty(),
+                        canRedo = redoStack.isNotEmpty(),
+                        hasAnyMarkup = markups.isNotEmpty(),
+                        onUndo = {
+                            if (markups.isNotEmpty()) {
+                                redoStack = redoStack + markups.last()
+                                markups = markups.dropLast(1)
+                            }
+                        },
+                        onRedo = {
+                            if (redoStack.isNotEmpty()) {
+                                markups = markups + redoStack.last()
+                                redoStack = redoStack.dropLast(1)
+                            }
+                        },
+                        onClearAll = {
+                            markups = emptyList()
+                            redoStack = emptyList()
+                        },
+                        onOpenFullscreen = { showFullscreenMarkup = true },
+                        isEn = isEn
+                    )
                 }
             }
+
+            // 转换前预计输出体积卡片（实时随格式/画质/无损/裁剪/缩放更新）
+            ConversionSizeEstimateCard(
+                estimate = liveSizeEstimate,
+                isEn = isEn,
+                isBatch = false
+            )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
@@ -1158,6 +1258,49 @@ fun ImageEditConvertSheet(
                 }
             }
         }
+    }
+
+    // 全屏涂鸦 / 文字 / 马赛克大画布
+    val fsBmp = renderedPreviewBitmap ?: basePreviewBitmap
+    if (showFullscreenMarkup && fsBmp != null && !fsBmp.isRecycled && !isVideoSource) {
+        FullscreenMarkupEditorDialog(
+            bitmap = fsBmp,
+            activeTool = activeMarkupTool,
+            onSelectTool = { activeMarkupTool = it },
+            activeColorArgb = activeMarkupColor,
+            onSelectColor = { activeMarkupColor = it },
+            strokeFraction = activeStrokeFraction,
+            onStrokeFractionChange = { activeStrokeFraction = it },
+            textScale = activeTextScale,
+            onTextScaleChange = { activeTextScale = it },
+            textHasBackground = activeTextBg,
+            onTextHasBackgroundChange = { activeTextBg = it },
+            canUndo = markups.isNotEmpty(),
+            canRedo = redoStack.isNotEmpty(),
+            hasAnyMarkup = markups.isNotEmpty(),
+            onCommitMarkup = { op ->
+                markups = markups + op
+                redoStack = emptyList()
+            },
+            onUndo = {
+                if (markups.isNotEmpty()) {
+                    redoStack = redoStack + markups.last()
+                    markups = markups.dropLast(1)
+                }
+            },
+            onRedo = {
+                if (redoStack.isNotEmpty()) {
+                    markups = markups + redoStack.last()
+                    redoStack = redoStack.dropLast(1)
+                }
+            },
+            onClearAll = {
+                markups = emptyList()
+                redoStack = emptyList()
+            },
+            onDismiss = { showFullscreenMarkup = false },
+            isEn = isEn
+        )
     }
 }
 
@@ -1758,6 +1901,65 @@ fun FolderBatchConvertSheet(
     var skipIfNotSmaller by remember { mutableStateOf(true) }
     val isSelectedMode = (selectedPathsCount ?: 0) > 0
 
+    // 扫描目标目录内待转换媒体体积与后缀，用于批量转换前实时预估总输出体积
+    var scannedBatchFiles by remember(folderPath, recursive, isSelectedMode) {
+        mutableStateOf<List<Pair<String, Long>>>(emptyList())
+    }
+    LaunchedEffect(folderPath, recursive, isSelectedMode) {
+        if (isSelectedMode || folderPath.isBlank() || folderPath.startsWith("alist://")) {
+            scannedBatchFiles = emptyList()
+            return@LaunchedEffect
+        }
+        scannedBatchFiles = withContext(Dispatchers.IO) {
+            runCatching {
+                val root = File(folderPath)
+                if (!root.exists() || !root.isDirectory) return@runCatching emptyList()
+                val out = ArrayList<Pair<String, Long>>()
+                val seq = if (recursive) root.walkTopDown().maxDepth(8) else (root.listFiles()?.asSequence() ?: emptySequence())
+                for (f in seq) {
+                    if (f.isFile && SupportedImageFormats.isSupportedMediaName(f.name) && f.length() > 0L) {
+                        out.add(f.extension.lowercase() to f.length())
+                    }
+                }
+                out
+            }.getOrDefault(emptyList())
+        }
+    }
+    val batchSizeEstimate = remember(scannedBatchFiles, targetFormat, quality, maxSide, skipIfNotSmaller) {
+        if (scannedBatchFiles.isEmpty()) null
+        else {
+            var totalBefore = 0L
+            var totalEst = 0L
+            val sideDownscale = if (maxSide in 480..2560) (maxSide.toFloat() / 3200f).coerceIn(0.28f, 0.95f) else 1f
+            for ((ext, bytes) in scannedBatchFiles) {
+                totalBefore += bytes
+                val isVid = ext in SupportedImageFormats.VIDEO_EXTENSIONS
+                val single = ImageTransformService.estimateConvertedSize(
+                    beforeBytes = bytes,
+                    sourceExt = ext,
+                    targetFormat = targetFormat,
+                    quality = quality.roundToInt(),
+                    lossless = false,
+                    sourceWidth = 3200,
+                    sourceHeight = 2400,
+                    outputWidth = (3200 * sideDownscale).roundToInt(),
+                    outputHeight = (2400 * sideDownscale).roundToInt(),
+                    isVideoSource = isVid
+                )
+                totalEst += if (skipIfNotSmaller) minOf(bytes, single.estimatedBytes) else single.estimatedBytes
+            }
+            val saved = totalBefore - totalEst
+            val pct = if (totalBefore > 0L) (saved.toFloat() / totalBefore.toFloat()) * 100f else 0f
+            com.example.albumassistant.data.service.ConversionSizeEstimate(
+                beforeBytes = totalBefore,
+                estimatedBytes = totalEst,
+                savedBytes = saved,
+                savedPercent = pct,
+                itemCount = scannedBatchFiles.size
+            )
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = { if (!isRunning) onDismiss() },
         sheetState = sheetState,
@@ -1880,6 +2082,14 @@ fun FolderBatchConvertSheet(
                     )
                 }
                 Switch(checked = replaceOriginal, onCheckedChange = { replaceOriginal = it }, enabled = !isRunning)
+            }
+
+            batchSizeEstimate?.let { est ->
+                ConversionSizeEstimateCard(
+                    estimate = est,
+                    isEn = isEn,
+                    isBatch = true
+                )
             }
 
             if (!progressText.isNullOrBlank()) {

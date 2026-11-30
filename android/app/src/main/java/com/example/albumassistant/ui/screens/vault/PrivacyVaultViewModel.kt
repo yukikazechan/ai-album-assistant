@@ -219,6 +219,16 @@ class PrivacyVaultViewModel @Inject constructor(
 
     fun getVaultFile(entry: VaultEntry): File = privacyVaultService.getVaultFile(entry)
 
+    /** 将当前安全舱有序列表预载入 FileRepository 查看器上下文，无缝复用原生 ImageViewerScreen */
+    fun prepareViewerForEntries(
+        entries: List<VaultEntry> = _uiState.value.entries,
+        labelsByEntryId: Map<String, ImageLabel> = _uiState.value.labelsByEntryId
+    ) {
+        val assets = toAlbumAssets(entries, labelsByEntryId)
+        fileRepository.cacheAssets(assets)
+        fileRepository.setViewerImageList(assets.map { it.path })
+    }
+
     fun toAlbumAssets(
         entries: List<VaultEntry>,
         labelsByEntryId: Map<String, ImageLabel> = _uiState.value.labelsByEntryId

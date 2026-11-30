@@ -29,6 +29,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -37,10 +39,13 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -62,10 +67,13 @@ import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.UnfoldLess
 import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -232,9 +240,84 @@ fun groupImagesByTimelineMonth(
 }
 
 /**
+ * 按「年」将媒体列表分组并按时间倒序排列（供 12 列年度时间流视图使用）。
+ */
+fun groupImagesByTimelineYear(
+    images: List<ImageAsset>,
+    isEnglish: Boolean = false
+): List<TimelineMonthSection> {
+    if (images.isEmpty()) return emptyList()
+    val cal = Calendar.getInstance()
+    val keyed = images.map { img ->
+        val epoch = parseTimelineEpochMs(img.modified)
+        if (epoch > 0L) {
+            cal.timeInMillis = epoch
+            Triple(cal.get(Calendar.YEAR), epoch, img)
+        } else {
+            Triple(0, 0L, img)
+        }
+    }
+    return keyed
+        .groupBy { it.first }
+        .entries
+        .sortedByDescending { it.key }
+        .map { (y, group) ->
+            val sortedImgs = group.sortedByDescending { it.second }.map { it.third }
+            if (y <= 0) {
+                TimelineMonthSection(
+                    monthKey = "0000",
+                    displayTitle = if (isEnglish) "Earlier" else "更早 / 未知时间",
+                    year = 0,
+                    month = 0,
+                    images = sortedImgs
+                )
+            } else {
+                TimelineMonthSection(
+                    monthKey = String.format(Locale.US, "%04d", y),
+                    displayTitle = if (isEnglish) "$y" else "${y}年",
+                    year = y,
+                    month = 0,
+                    images = sortedImgs
+                )
+            }
+        }
+}
+
+/**
+ * 时间轴多级捏合缩放档位（对标 vivo 相册体验）：
+ * 2列 ↔ 3列 ↔ 4列 ↔ 5列 ↔ 8列（月度密集概览）↔ 12列（年度时间流概览）
+ */
+val TIMELINE_ZOOM_LADDER: List<Int> = listOf(2, 3, 4, 5, 8, 12)
+
+/**
+ * 时间轴双指捏合多级步进（纯函数，便于单测）：
+ * - 张开（zoom >= 1.22）：放大切更少列数 12 → 8 → 5 → 4 → 3 → 2
+ * - 捏紧（zoom <= 0.82）：缩小米粒更多列数 2 → 3 → 4 → 5 → 8 → 12
+ */
+fun stepTimelineZoomColumns(currentColumns: Int, cumulativeZoom: Float): Int {
+    val curIdx = TIMELINE_ZOOM_LADDER.indices.minByOrNull {
+        kotlin.math.abs(TIMELINE_ZOOM_LADDER[it] - currentColumns)
+    } ?: 2
+    return when {
+        cumulativeZoom >= 1.22f -> TIMELINE_ZOOM_LADDER[(curIdx - 1).coerceAtLeast(0)]
+        cumulativeZoom <= 0.82f -> TIMELINE_ZOOM_LADDER[(curIdx + 1).coerceAtMost(TIMELINE_ZOOM_LADDER.lastIndex)]
+        else -> TIMELINE_ZOOM_LADDER[curIdx]
+    }
+}
+
+/**
+ * 高密度概览态单击逐级放大（对标 vivo 相册：12列年度概览单击 → 8列，8列单击 → 4列；<=5列返回 null 表示正常打开看图器）。
+ */
+fun tapZoomInFromOverview(currentColumns: Int): Int? = when {
+    currentColumns >= 10 -> 8
+    currentColumns in 6..9 -> 4
+    else -> null
+}
+
+/**
  * 构建智能 Hero Mosaic 时间轴网格项：
- * - 当列数 >= 3 且某月份含 >= 3 张媒体时，自动将本月精选图（优先收藏 / 视频 / 首图）提权为 `2 列宽` Hero Tile，
- *   营造高端相册编排节奏感，其余图片紧凑排列零浪费留白。
+ * - 常规密度（3~5 列）且某月份含 >= 3 张媒体时，自动将本月精选图提权为 `2 列宽` Hero Tile；
+ * - 高密度概览（8 列 / 12 列年度视图）取消 Hero 提权，保持极速统一微缩方块阵。
  */
 fun buildTimelineMosaicEntries(
     sections: List<TimelineMonthSection>,
@@ -242,7 +325,8 @@ fun buildTimelineMosaicEntries(
     columns: Int,
     collapsedMonths: Set<String> = emptySet()
 ): List<TimelineGridEntry> {
-    val safeCols = columns.coerceIn(2, 5)
+    val safeCols = columns.coerceIn(2, 16)
+    val allowHero = safeCols in 3..5
     val out = ArrayList<TimelineGridEntry>(sections.sumOf { it.images.size + 1 })
     for (sec in sections) {
         val collapsed = sec.monthKey in collapsedMonths
@@ -256,7 +340,7 @@ fun buildTimelineMosaicEntries(
             )
         )
         if (collapsed) continue
-        val heroIdx = if (safeCols >= 3 && sec.images.size >= 3) {
+        val heroIdx = if (allowHero && sec.images.size >= 3) {
             sec.images.indexOfFirst { it.path in favoritePaths }
                 .takeIf { it >= 0 }
                 ?: sec.images.indexOfFirst { it.isVideo }.takeIf { it >= 0 }
@@ -305,17 +389,23 @@ fun stepPinchGridColumns(currentColumns: Int, cumulativeZoom: Float): Int {
 /**
  * 零冲突双指捏合列数缩放修饰符：
  * - 仅在双指同时按下时介入，单指滑动/点击完全无拦截透传给底层 LazyGrid / StaggeredGrid！
+ * - 当传入 [columnSteps]（如时间轴 `2,3,4,5,8,12`）时按多级档位平滑缩放。
  */
 fun Modifier.pinchGridColumnResizer(
     currentColumns: Int,
     minColumns: Int = 2,
     maxColumns: Int = 5,
+    columnSteps: List<Int>? = null,
     onColumnsChange: (Int) -> Unit
-): Modifier = this.pointerInput(currentColumns, minColumns, maxColumns) {
+): Modifier = this.pointerInput(currentColumns, minColumns, maxColumns, columnSteps) {
     awaitEachGesture {
         awaitFirstDown(requireUnconsumed = false)
         var cumulativeZoom = 1f
-        var colsNow = currentColumns.coerceIn(minColumns, maxColumns)
+        var colsNow = if (columnSteps != null) {
+            columnSteps.minByOrNull { kotlin.math.abs(it - currentColumns) } ?: currentColumns
+        } else {
+            currentColumns.coerceIn(minColumns, maxColumns)
+        }
         do {
             val event = awaitPointerEvent()
             val pressedCount = event.changes.count { it.pressed }
@@ -323,7 +413,11 @@ fun Modifier.pinchGridColumnResizer(
                 val z = event.calculateZoom()
                 if (z != 1f && z.isFinite()) {
                     cumulativeZoom *= z
-                    val stepped = stepPinchGridColumns(colsNow, cumulativeZoom).coerceIn(minColumns, maxColumns)
+                    val stepped = if (columnSteps != null) {
+                        stepTimelineZoomColumns(colsNow, cumulativeZoom)
+                    } else {
+                        stepPinchGridColumns(colsNow, cumulativeZoom).coerceIn(minColumns, maxColumns)
+                    }
                     if (stepped != colsNow) {
                         colsNow = stepped
                         cumulativeZoom = 1f
@@ -375,12 +469,73 @@ fun GalleryTimelineView(
     val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val safeCols = columns.coerceIn(2, 5)
+    val safeCols = TIMELINE_ZOOM_LADDER.minByOrNull { kotlin.math.abs(it - columns) } ?: columns.coerceIn(2, 12)
+    val isYearOverview = safeCols >= 10
+    val isDenseOverview = safeCols >= 6
 
-    val sections = remember(images, isEn) { groupImagesByTimelineMonth(images, isEn) }
-    val allMonthKeys = remember(sections) { sections.map { it.monthKey } }
+    val monthSections = remember(images, isEn) { groupImagesByTimelineMonth(images, isEn) }
+    val sections = remember(images, isEn, isYearOverview, monthSections) {
+        if (isYearOverview) groupImagesByTimelineYear(images, isEn) else monthSections
+    }
+    val allSectionKeys = remember(sections) { sections.map { it.monthKey } }
     val entries = remember(sections, favoriteImages, safeCols, collapsedMonths) {
         buildTimelineMosaicEntries(sections, favoriteImages, safeCols, collapsedMonths)
+    }
+
+    // 单击概览图放大（12列→8列→4列）或捏合后精准锚定到目标图片所在位置
+    var pendingAnchorImageId by remember { mutableStateOf<String?>(null) }
+    var pendingJumpSectionKey by remember { mutableStateOf<String?>(null) }
+    var showJumpPickerSheet by remember { mutableStateOf(false) }
+    var zoomHudText by remember { mutableStateOf<String?>(null) }
+    var zoomHudTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(entries, pendingAnchorImageId) {
+        val anchorId = pendingAnchorImageId ?: return@LaunchedEffect
+        val targetIdx = entries.indexOfFirst { it is TimelineGridEntry.PhotoTile && it.image.id == anchorId }
+        if (targetIdx >= 0) {
+            val offset = if (folders.isNotEmpty()) 1 else 0
+            gridState.scrollToItem((targetIdx + offset - safeCols).coerceAtLeast(0))
+            pendingAnchorImageId = null
+        }
+    }
+
+    LaunchedEffect(entries, pendingJumpSectionKey) {
+        val secKey = pendingJumpSectionKey ?: return@LaunchedEffect
+        val targetIdx = entries.indexOfFirst {
+            it is TimelineGridEntry.MonthHeader && (it.monthKey == secKey || it.monthKey.startsWith(secKey))
+        }
+        if (targetIdx >= 0) {
+            val offset = if (folders.isNotEmpty()) 1 else 0
+            gridState.scrollToItem((targetIdx + offset).coerceAtLeast(0))
+            pendingJumpSectionKey = null
+        }
+    }
+
+    LaunchedEffect(zoomHudTick) {
+        if (zoomHudTick > 0 && zoomHudText != null) {
+            kotlinx.coroutines.delay(1350L)
+            zoomHudText = null
+        }
+    }
+
+    fun triggerZoomColumns(nextCols: Int, anchorImageId: String? = null) {
+        val clamped = TIMELINE_ZOOM_LADDER.minByOrNull { kotlin.math.abs(it - nextCols) } ?: 4
+        if (clamped == safeCols) return
+        if (anchorImageId != null) {
+            pendingAnchorImageId = anchorImageId
+        } else {
+            val firstPhoto = entries.drop(gridState.firstVisibleItemIndex.coerceAtLeast(0))
+                .firstOrNull { it is TimelineGridEntry.PhotoTile } as? TimelineGridEntry.PhotoTile
+            if (firstPhoto != null) pendingAnchorImageId = firstPhoto.image.id
+        }
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        zoomHudText = when {
+            clamped >= 10 -> if (isEn) "Year View · ${clamped} cols · Tap to zoom" else "年度时间流 · ${clamped}列 · 单击放大"
+            clamped >= 6 -> if (isEn) "Overview · ${clamped} cols · Tap to zoom" else "密集概览 · ${clamped}列 · 单击放大"
+            else -> if (isEn) "$clamped cols" else "${clamped}列"
+        }
+        zoomHudTick++
+        onColumnsChange(clamped)
     }
 
     val currentStickyInfo by remember(entries, sections) {
@@ -395,7 +550,7 @@ fun GalleryTimelineView(
     }
     val currentStickyMonthKey = currentStickyInfo.first
     val currentStickyTitle = currentStickyInfo.second
-    val allCollapsed = allMonthKeys.isNotEmpty() && allMonthKeys.all { it in collapsedMonths }
+    val allCollapsed = allSectionKeys.isNotEmpty() && allSectionKeys.all { it in collapsedMonths }
 
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
@@ -410,6 +565,11 @@ fun GalleryTimelineView(
 
     // 冻结顶部内边距：绝不因 showStickyControls 显隐增减 32dp，彻底消除进入/退出沉浸瞬间的画面跳动
     val stickyReserveDp = if (images.isNotEmpty() && (onToggleMonthCollapse != null || sections.isNotEmpty())) 36.dp else 4.dp
+    val gridGapDp = when {
+        isYearOverview -> 1.dp
+        isDenseOverview -> 1.5.dp
+        else -> 2.dp
+    }
 
     Box(
         modifier = Modifier
@@ -417,10 +577,10 @@ fun GalleryTimelineView(
             .pinchGridColumnResizer(
                 currentColumns = safeCols,
                 minColumns = 2,
-                maxColumns = 5,
+                maxColumns = 12,
+                columnSteps = TIMELINE_ZOOM_LADDER,
                 onColumnsChange = { next ->
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    onColumnsChange(next)
+                    triggerZoomColumns(next)
                 }
             )
     ) {
@@ -428,13 +588,13 @@ fun GalleryTimelineView(
             state = gridState,
             columns = GridCells.Fixed(safeCols),
             contentPadding = PaddingValues(
-                start = 2.dp,
-                end = 2.dp,
+                start = gridGapDp,
+                end = gridGapDp,
                 top = topContentPadding + stickyReserveDp,
                 bottom = 148.dp
             ),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(gridGapDp),
+            verticalArrangement = Arrangement.spacedBy(gridGapDp),
             modifier = Modifier.fillMaxSize()
         ) {
             if (folders.isNotEmpty()) {
@@ -626,6 +786,7 @@ fun GalleryTimelineView(
                     }
 
                     is TimelineGridEntry.PhotoTile -> {
+                        val tapZoomTarget = tapZoomInFromOverview(safeCols)
                         TimelinePhotoTileCard(
                             image = entry.image,
                             isHero = entry.isHero,
@@ -635,14 +796,24 @@ fun GalleryTimelineView(
                             isFavorite = entry.image.path in favoriteImages,
                             blurNsfw = blurNsfw,
                             nsfwThreshold = nsfwThreshold,
-                            showAnalysis = showAnalysis,
+                            showAnalysis = showAnalysis && !isDenseOverview,
                             viewerBackground = viewerBackground,
                             alistUrl = alistUrl,
                             alistToken = alistToken,
-                            cornerRadiusDp = 3,
-                            overlayBadgeText = itemOverlayBadge?.invoke(entry.image),
+                            cornerRadiusDp = when {
+                                isYearOverview -> 0
+                                isDenseOverview -> 1
+                                else -> 3
+                            },
+                            overlayBadgeText = if (isDenseOverview) null else itemOverlayBadge?.invoke(entry.image),
                             modifier = placementModifier,
-                            onClick = { onImageClick(entry.image) },
+                            onClick = {
+                                if (selectedIds.isEmpty() && tapZoomTarget != null) {
+                                    triggerZoomColumns(tapZoomTarget, anchorImageId = entry.image.id)
+                                } else {
+                                    onImageClick(entry.image)
+                                }
+                            },
                             onLongClick = { onImageSelect(entry.image) }
                         )
                     }
@@ -663,7 +834,7 @@ fun GalleryTimelineView(
             }
         }
 
-        // 顶部悬浮年/月吸顶胶囊 + 折叠定位快捷按钮（沉浸态丝滑淡出，网格几何位移严格为 0）
+        // 顶部悬浮年/月快速跳转胶囊 + 一键折叠 + 年度缩放快捷切换（沉浸态丝滑淡出，网格几何位移严格为 0）
         AnimatedVisibility(
             visible = showStickyControls && currentStickyTitle.isNotEmpty() && images.isNotEmpty(),
             enter = slideInVertically(tween(220, easing = FastOutSlowInEasing)) { -it / 2 } + fadeIn(tween(200)),
@@ -676,14 +847,10 @@ fun GalleryTimelineView(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                val curCollapsed = currentStickyMonthKey in collapsedMonths
+                // 点击顶部年/月胶囊 → 打开「年月快速跳转面板」，不再与下方月份折叠重复
                 Surface(
-                    onClick = {
-                        if (currentStickyMonthKey.isNotEmpty()) {
-                            onToggleMonthCollapse?.invoke(currentStickyMonthKey)
-                        }
-                    },
-                    enabled = onToggleMonthCollapse != null && currentStickyMonthKey.isNotEmpty(),
+                    onClick = { showJumpPickerSheet = true },
+                    enabled = monthSections.isNotEmpty(),
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
                     border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
@@ -702,20 +869,18 @@ fun GalleryTimelineView(
                             maxLines = 1,
                             softWrap = false
                         )
-                        if (onToggleMonthCollapse != null) {
-                            Icon(
-                                imageVector = if (curCollapsed) Icons.Default.KeyboardArrowRight else Icons.Default.KeyboardArrowDown,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(15.dp)
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = if (isEn) "Jump to month" else "跳转年月",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(15.dp)
+                        )
                     }
                 }
 
                 if (onToggleCollapseAll != null && sections.size >= 2) {
                     Surface(
-                        onClick = { onToggleCollapseAll.invoke(allMonthKeys) },
+                        onClick = { onToggleCollapseAll.invoke(allSectionKeys) },
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.86f),
                         border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
@@ -746,7 +911,96 @@ fun GalleryTimelineView(
                         }
                     }
                 }
+
+                // 单手快捷缩放档位切换胶囊（常规 ↔ 8列 ↔ 12列年视图）
+                Surface(
+                    onClick = {
+                        val nextQuickCols = when {
+                            safeCols >= 10 -> 8
+                            safeCols >= 6 -> 4
+                            else -> 12
+                        }
+                        triggerZoomColumns(nextQuickCols)
+                    },
+                    shape = CircleShape,
+                    color = if (isDenseOverview) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.90f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.86f)
+                    },
+                    border = BorderStroke(
+                        0.6.dp,
+                        if (isDenseOverview) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                    ),
+                    shadowElevation = 2.dp
+                ) {
+                    Text(
+                        text = when {
+                            isYearOverview -> if (isEn) "Year · 12" else "年 · 12列"
+                            isDenseOverview -> if (isEn) "8 cols" else "8列"
+                            else -> if (isEn) "Year" else "年视图"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = if (isDenseOverview) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (isDenseOverview) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
             }
+        }
+
+        // 双指缩放 / 单击放大时的瞬时缩放提示胶囊
+        AnimatedVisibility(
+            visible = zoomHudText != null,
+            enter = fadeIn(tween(140)),
+            exit = fadeOut(tween(240)),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 112.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.94f),
+                border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+                shadowElevation = 6.dp
+            ) {
+                Text(
+                    text = zoomHudText.orEmpty(),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                )
+            }
+        }
+
+        if (showJumpPickerSheet && monthSections.isNotEmpty()) {
+            TimelineJumpPickerSheet(
+                monthSections = monthSections,
+                currentKey = currentStickyMonthKey,
+                isYearOverview = isYearOverview,
+                isEn = isEn,
+                onDismiss = { showJumpPickerSheet = false },
+                onJumpToKey = { targetKey, switchToMonthlyIfYear ->
+                    showJumpPickerSheet = false
+                    if (switchToMonthlyIfYear && isYearOverview) {
+                        onColumnsChange(4)
+                    }
+                    if (targetKey in collapsedMonths) {
+                        onToggleMonthCollapse?.invoke(targetKey)
+                    }
+                    val yearKey = targetKey.take(4)
+                    if (yearKey in collapsedMonths && isYearOverview) {
+                        onToggleMonthCollapse?.invoke(yearKey)
+                    }
+                    pendingJumpSectionKey = targetKey
+                }
+            )
         }
 
         // 右缘高速时间轴滑块（Fast Scroller + 悬浮年份月份大胶囊）
@@ -1160,13 +1414,18 @@ private fun TimelinePhotoTileCard(
     }
     var candidateIndex by remember(image.path, candidateUrls) { mutableIntStateOf(0) }
     val imageUrl = candidateUrls.getOrElse(candidateIndex) { candidateUrls.last() }
-    val mediaKind = com.example.albumassistant.ui.components.rememberMediaKindBadge(
-        path = image.path,
-        name = image.name,
-        isVideo = image.isVideo,
-        size = image.size,
-        modified = image.modified
-    )
+    val isDenseTile = columns >= 6
+    val mediaKind = if (isDenseTile) {
+        com.example.albumassistant.data.service.MediaKindBadge.STATIC
+    } else {
+        com.example.albumassistant.ui.components.rememberMediaKindBadge(
+            path = image.path,
+            name = image.name,
+            isVideo = image.isVideo,
+            size = image.size,
+            modified = image.modified
+        )
+    }
 
     val targetSizePx = remember(isHero, columns) {
         when {
@@ -1174,7 +1433,9 @@ private fun TimelinePhotoTileCard(
             columns <= 2 -> 720
             columns == 3 -> 560
             columns == 4 -> 440
-            else -> 360
+            columns == 5 -> 360
+            columns <= 9 -> 144
+            else -> 96
         }
     }
 
@@ -1288,7 +1549,7 @@ private fun TimelinePhotoTileCard(
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                 )
             }
-        } else if (isFavorite) {
+        } else if (isFavorite && !isDenseTile) {
             Icon(
                 Icons.Default.Star,
                 contentDescription = null,
@@ -1312,9 +1573,142 @@ private fun TimelinePhotoTileCard(
                 tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(6.dp)
-                    .size(20.dp)
+                    .padding(if (isDenseTile) 2.dp else 6.dp)
+                    .size(if (isDenseTile) 14.dp else 20.dp)
             )
+        }
+    }
+}
+
+/**
+ * 时间轴「年 / 月」快速定位跳转底部面板：
+ * - 点击顶部吸顶胶囊「2026年11月 v」弹出，按年份分组展示全部月份及照片数；
+ * - 点击任意月份自动展开（若曾折叠）并瞬间精准滚动至该月首行；点击年份标题可在年度视图中定位或直达该年首月。
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun TimelineJumpPickerSheet(
+    monthSections: List<TimelineMonthSection>,
+    currentKey: String,
+    isYearOverview: Boolean,
+    isEn: Boolean,
+    onDismiss: () -> Unit,
+    onJumpToKey: (targetKey: String, switchToMonthlyIfYear: Boolean) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val groupedByYear = remember(monthSections) {
+        monthSections.groupBy { it.year }.entries.sortedByDescending { it.key }
+    }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isEn) "Jump to Date" else "快速跳转时间",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = if (isEn) "${monthSections.sumOf { it.images.size }} items" else "共 ${monthSections.sumOf { it.images.size }} 项",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            groupedByYear.forEach { (year, months) ->
+                val yearTotal = months.sumOf { it.images.size }
+                val yearKey = if (year > 0) String.format(Locale.US, "%04d", year) else "0000"
+                val yearTitle = when {
+                    year <= 0 -> if (isEn) "Earlier" else "更早 / 未知时间"
+                    isEn -> "$year"
+                    else -> "${year}年"
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                if (isYearOverview) {
+                                    onJumpToKey(yearKey, false)
+                                } else {
+                                    months.firstOrNull()?.let { onJumpToKey(it.monthKey, false) }
+                                }
+                            }
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = yearTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (currentKey.startsWith(yearKey)) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (isEn) "$yearTotal items" else "$yearTotal 张",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        months.forEach { sec ->
+                            val isCurrent = currentKey == sec.monthKey
+                            val shortMonth = when {
+                                sec.month <= 0 -> if (isEn) "Other" else "其他"
+                                isEn -> String.format(Locale.US, "%02d", sec.month)
+                                else -> "${sec.month}月"
+                            }
+                            Surface(
+                                onClick = { onJumpToKey(sec.monthKey, true) },
+                                shape = CircleShape,
+                                color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(
+                                    0.8.dp,
+                                    if (isCurrent) MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = shortMonth,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "${sec.images.size}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isCurrent) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                                        else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
