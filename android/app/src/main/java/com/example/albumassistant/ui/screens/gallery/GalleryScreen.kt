@@ -7,6 +7,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
@@ -209,7 +211,7 @@ fun GalleryScreen(
     val stableStatusBarTopDp = with(density) { stableStatusBarTopPx.toDp() }
     val floatingOverlayTopPaddingDp = when {
         !isImmersiveEligible -> 0.dp
-        isInSubfolder && !uiState.hasSelection -> stableStatusBarTopDp + 104.dp
+        isInSubfolder && !uiState.hasSelection -> stableStatusBarTopDp + 118.dp
         else -> stableStatusBarTopDp + 64.dp
     }
 
@@ -629,9 +631,12 @@ fun GalleryScreen(
                             }
                         }
                     } else {
+                        val normalizedCurrentPath = uiState.currentPath.trimEnd('/')
                         val titleText = when {
                             uiState.currentPath.startsWith("alist://") -> "AList"
-                            else -> uiState.currentPath.substringAfterLast('/').ifBlank {
+                            normalizedCurrentPath == "/storage/emulated/0" ->
+                                if (isEnTop) "Internal Storage" else "内部存储"
+                            else -> normalizedCurrentPath.substringAfterLast('/').ifBlank {
                                 if (isEnTop) "Local Storage" else "本地存储"
                             }
                         }
@@ -1100,7 +1105,13 @@ fun GalleryScreen(
             val showFab = (uiState.currentPath.isNotEmpty() || uiState.hasSelection) &&
                 !uiState.isLoading && !uiState.isPasteMode &&
                 (!isImmersiveEligible || !isImmersiveChromeHidden || uiState.hasSelection)
-            AnimatedVisibility(visible = showFab) {
+            AnimatedVisibility(
+                visible = showFab,
+                enter = fadeIn(androidx.compose.animation.core.tween(180)) +
+                    scaleIn(androidx.compose.animation.core.tween(180), initialScale = 0.88f),
+                exit = fadeOut(androidx.compose.animation.core.tween(140)) +
+                    scaleOut(androidx.compose.animation.core.tween(140), targetScale = 0.88f)
+            ) {
                 ExtendedFloatingActionButton(
                 modifier = Modifier.padding(bottom = fabBottomOffset),
                 onClick = { 
@@ -1691,7 +1702,7 @@ fun GalleryScreen(
 
     if (showMenu && useBottomSheetMenu) {
         GalleryMoreActionsBottomSheet(
-            isDark = uiState.viewerBackground.equals("black", ignoreCase = true),
+            isDark = com.example.albumassistant.ui.theme.LocalIsDarkCanvas.current,
             viewMode = uiState.viewMode,
             gridColumns = gridColumnCount,
             onSelectViewMode = { mode ->
@@ -3284,7 +3295,7 @@ private fun GalleryPhotoTile(
             .aspectRatio(1f)
             .clip(RoundedCornerShape(6.dp))
             .background(
-                if (viewerBackground.equals("black", ignoreCase = true)) Color.Black else Color.White
+                if (com.example.albumassistant.ui.theme.LocalIsDarkCanvas.current) Color.Black else Color.White
             )
             .then(
                 if (isSelected) Modifier.border(2.2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(6.dp))
@@ -3479,7 +3490,7 @@ private fun ImageCard(
                     .fillMaxWidth()
                     .aspectRatio(1f)
                     .background(
-                        if (viewerBackground.equals("black", ignoreCase = true)) Color.Black else Color.White
+                        if (com.example.albumassistant.ui.theme.LocalIsDarkCanvas.current) Color.Black else Color.White
                     )
             ) {
                 val context = androidx.compose.ui.platform.LocalContext.current
@@ -3856,7 +3867,7 @@ private fun ImageListItem(
                     .aspectRatio(1f)
                     .clip(MaterialTheme.shapes.small)
                     .background(
-                        if (viewerBackground.equals("black", ignoreCase = true)) Color.Black else Color.White
+                        if (com.example.albumassistant.ui.theme.LocalIsDarkCanvas.current) Color.Black else Color.White
                     )
             ) {
                 val context = androidx.compose.ui.platform.LocalContext.current

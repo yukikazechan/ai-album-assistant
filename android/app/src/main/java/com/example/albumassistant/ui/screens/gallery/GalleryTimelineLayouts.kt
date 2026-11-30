@@ -3,6 +3,7 @@ package com.example.albumassistant.ui.screens.gallery
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -444,7 +445,9 @@ fun GalleryTimelineView(
                         favoriteFolders = favoriteFolders,
                         onFolderClick = onFolderClick,
                         onFolderSelect = onFolderSelect,
-                        modifier = Modifier.animateItemPlacement(spring(dampingRatio = 0.86f, stiffness = 360f))
+                        modifier = Modifier.animateItemPlacement(
+                            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
+                        )
                     )
                 }
             }
@@ -465,43 +468,45 @@ fun GalleryTimelineView(
                 }
             ) { entry ->
                 val placementModifier = Modifier.animateItemPlacement(
-                    animationSpec = spring(dampingRatio = 0.86f, stiffness = 360f)
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
                 )
                 when (entry) {
                     is TimelineGridEntry.MonthHeader -> {
                         val canToggle = onToggleMonthCollapse != null
                         val chevronRotation by animateFloatAsState(
                             targetValue = if (entry.isCollapsed) -90f else 0f,
-                            animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+                            animationSpec = tween(200, easing = FastOutSlowInEasing),
                             label = "month_chevron_rot"
                         )
+                        // 严格使用无回弹缓动 + coerceAtLeast(0.dp)，彻底杜绝欠阻尼弹簧向 0.dp 过冲为负值触发 PaddingElement 闪退
+                        val headerAnimSpec = tween<androidx.compose.ui.unit.Dp>(220, easing = FastOutSlowInEasing)
                         val hOuterPad by animateDpAsState(
                             targetValue = if (entry.isCollapsed) 6.dp else 0.dp,
-                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 400f),
+                            animationSpec = headerAnimSpec,
                             label = "month_h_pad"
                         )
                         val tOuterPad by animateDpAsState(
                             targetValue = if (entry.isCollapsed) 5.dp else 10.dp,
-                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 400f),
+                            animationSpec = headerAnimSpec,
                             label = "month_t_pad"
                         )
                         val bOuterPad by animateDpAsState(
                             targetValue = if (entry.isCollapsed) 2.dp else 4.dp,
-                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 400f),
+                            animationSpec = headerAnimSpec,
                             label = "month_b_pad"
                         )
                         val innerVPad by animateDpAsState(
                             targetValue = if (entry.isCollapsed) 10.dp else 6.dp,
-                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 400f),
+                            animationSpec = headerAnimSpec,
                             label = "month_iv_pad"
                         )
                         val cornerDp by animateDpAsState(
                             targetValue = if (entry.isCollapsed) 12.dp else 0.dp,
-                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 400f),
+                            animationSpec = headerAnimSpec,
                             label = "month_corner"
                         )
                         val containerBg by animateColorAsState(
-                            targetValue = if (entry.isCollapsed) MaterialTheme.colorScheme.surfaceContainerLow else Color.Transparent,
+                            targetValue = if (entry.isCollapsed) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.background,
                             animationSpec = tween(220, easing = FastOutSlowInEasing),
                             label = "month_bg"
                         )
@@ -514,12 +519,12 @@ fun GalleryTimelineView(
                             modifier = placementModifier
                                 .fillMaxWidth()
                                 .padding(
-                                    start = hOuterPad,
-                                    end = hOuterPad,
-                                    top = tOuterPad,
-                                    bottom = bOuterPad
+                                    start = hOuterPad.coerceAtLeast(0.dp),
+                                    end = hOuterPad.coerceAtLeast(0.dp),
+                                    top = tOuterPad.coerceAtLeast(0.dp),
+                                    bottom = bOuterPad.coerceAtLeast(0.dp)
                                 ),
-                            shape = RoundedCornerShape(cornerDp),
+                            shape = RoundedCornerShape(cornerDp.coerceAtLeast(0.dp)),
                             color = containerBg,
                             border = if (borderColor.alpha > 0.01f) BorderStroke(0.6.dp, borderColor) else null
                         ) {
@@ -532,7 +537,7 @@ fun GalleryTimelineView(
                                     )
                                     .padding(
                                         horizontal = if (entry.isCollapsed) 12.dp else 10.dp,
-                                        vertical = innerVPad
+                                        vertical = innerVPad.coerceAtLeast(0.dp)
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
@@ -567,8 +572,8 @@ fun GalleryTimelineView(
                                 ) {
                                     AnimatedVisibility(
                                         visible = entry.isCollapsed && entry.previewImages.isNotEmpty() && !blurNsfw,
-                                        enter = fadeIn(tween(200)) + expandHorizontally(spring(stiffness = 420f)),
-                                        exit = fadeOut(tween(130)) + shrinkHorizontally(spring(stiffness = 460f))
+                                        enter = fadeIn(tween(180)) + expandHorizontally(tween(180, easing = FastOutSlowInEasing)),
+                                        exit = fadeOut(tween(120)) + shrinkHorizontally(tween(140, easing = FastOutSlowInEasing))
                                     ) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                                             val ctx = LocalContext.current
@@ -625,7 +630,7 @@ fun GalleryTimelineView(
                             image = entry.image,
                             isHero = entry.isHero,
                             columns = safeCols,
-                            aspectRatio = if (entry.isHero) 1.52f else 1f,
+                            aspectRatio = if (entry.isHero) 2.02f else 1f,
                             isSelected = entry.image.id in selectedIds,
                             isFavorite = entry.image.path in favoriteImages,
                             blurNsfw = blurNsfw,
@@ -1129,12 +1134,13 @@ private fun TimelinePhotoTileCard(
     onLongClick: () -> Unit
 ) {
     val context = LocalContext.current
+    val isDarkCanvas = com.example.albumassistant.ui.theme.LocalIsDarkCanvas.current
     val isAlist = image.path.startsWith("alist://")
-    val nsfwScore = remember(image.label, viewerBackground) {
+    val nsfwScore = remember(image.label, isDarkCanvas) {
         com.example.albumassistant.domain.model.effectiveNsfwScore(
             image.label?.safeTags.orEmpty(),
             image.label?.nsfw,
-            viewerBackground
+            if (isDarkCanvas) "black" else "white"
         ) ?: 0f
     }
     val shouldBlur = blurNsfw && nsfwScore >= nsfwThreshold
@@ -1176,9 +1182,9 @@ private fun TimelinePhotoTileCard(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .aspectRatio(aspectRatio.coerceIn(0.52f, 2.0f))
+            .aspectRatio(aspectRatio.coerceIn(0.52f, 2.05f))
             .clip(shape)
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .background(if (isDarkCanvas) Color.Black else Color.White)
             .then(
                 if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape)
                 else Modifier

@@ -2142,7 +2142,7 @@ private fun SearchResultCard(
                     .fillMaxWidth()
                     .aspectRatio(1f)
                     .background(
-                        if (viewerBackground.equals("black", ignoreCase = true)) androidx.compose.ui.graphics.Color.Black else androidx.compose.ui.graphics.Color.White
+                        if (com.example.albumassistant.ui.theme.LocalIsDarkCanvas.current) androidx.compose.ui.graphics.Color.Black else androidx.compose.ui.graphics.Color.White
                     )
             ) {
                 var searchThumbState by remember(effectiveModel) { mutableStateOf(0) } // 0=loading, 1=loaded, 2=error

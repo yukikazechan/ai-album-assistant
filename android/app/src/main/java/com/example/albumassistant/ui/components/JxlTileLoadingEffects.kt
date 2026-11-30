@@ -531,11 +531,13 @@ fun rememberMediaKindBadge(
 fun MediaKindBadgePill(
     kind: MediaKindBadge,
     modifier: Modifier = Modifier,
-    compact: Boolean = true
+    compact: Boolean = true,
+    shortLabel: Boolean = compact
 ) {
     if (kind == MediaKindBadge.STATIC) return
     val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
-    val label = kind.badgeLabel(isEn)
+    val rawLabel = kind.badgeLabel(isEn)
+    val label = if (shortLabel && rawLabel.contains('·')) rawLabel.substringBefore('·').trim() else rawLabel
     if (label.isBlank()) return
 
     val isVideo = kind.isVideo
