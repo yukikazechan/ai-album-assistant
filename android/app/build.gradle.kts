@@ -22,8 +22,8 @@ android {
         applicationId = "com.example.albumassistant"
         minSdk = 26
         targetSdk = 34
-        versionCode = 36
-        versionName = "3.0.0"
+        versionCode = 37
+        versionName = "3.0.1"
 
         // 仅保留中英文资源，裁剪 80+ 无用系统/Material 语言包缩小体积
         resourceConfigurations += listOf("zh", "zh-rCN", "zh-rTW", "en")

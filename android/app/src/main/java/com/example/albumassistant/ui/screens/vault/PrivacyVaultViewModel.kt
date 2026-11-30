@@ -2,21 +2,33 @@ package com.example.albumassistant.ui.screens.vault
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.albumassistant.data.local.AppDatabase
+import com.example.albumassistant.data.local.entity.ImageResultEntity
 import com.example.albumassistant.data.repository.ConfigRepository
 import com.example.albumassistant.data.repository.FileRepository
+import com.example.albumassistant.data.service.FastScreenLogEntry
+import com.example.albumassistant.data.service.LocalOnnxClassifierService
+import com.example.albumassistant.data.service.OnnxDownloadEvent
+import com.example.albumassistant.data.service.OnnxDownloadProgress
+import com.example.albumassistant.data.service.OnnxModelPackage
 import com.example.albumassistant.data.service.PhantomTankHidePolicy
 import com.example.albumassistant.data.service.PrivacyShieldConfig
 import com.example.albumassistant.data.service.PrivacyVaultService
 import com.example.albumassistant.data.service.VaultEntry
 import com.example.albumassistant.data.service.VaultIsolationMode
 import com.example.albumassistant.domain.model.ImageAsset
+import com.example.albumassistant.domain.model.ImageLabel
 import com.example.albumassistant.domain.model.ImageStatus
+import com.google.gson.Gson
+import com.google.gson.reflect.TypeToken
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
 
@@ -24,24 +36,81 @@ data class PrivacyVaultUiState(
     val config: PrivacyShieldConfig = PrivacyShieldConfig(),
     val galleryNsfwThreshold: Float = 0.75f,
     val entries: List<VaultEntry> = emptyList(),
+    val labelsByEntryId: Map<String, ImageLabel> = emptyMap(),
+    val installedOnnxPackages: List<OnnxModelPackage> = emptyList(),
+    val activeAppOnnxId: String? = null,
+    val onnxDownloadProgress: OnnxDownloadProgress? = null,
+    val recentScreenLogs: List<FastScreenLogEntry> = emptyList(),
     val isBusy: Boolean = false,
     val message: String? = null
 ) {
     val effectiveThreshold: Float
         get() = if (config.followGalleryThreshold) galleryNsfwThreshold else config.nsfwThreshold
+
+    val activeScreenerPackage: OnnxModelPackage?
+        get() = LocalOnnxClassifierService.resolveBestNsfwScreenerPackage(
+            packages = installedOnnxPackages,
+            preferredId = config.preferredScreenerPkgId,
+            activeAppOnnxId = activeAppOnnxId
+        )
+
+    val hasDedicatedFastNsfwModel: Boolean
+        get() = installedOnnxPackages.any { it.isNsfwFast }
 }
 
 @HiltViewModel
 class PrivacyVaultViewModel @Inject constructor(
     private val privacyVaultService: PrivacyVaultService,
     private val fileRepository: FileRepository,
-    private val configRepository: ConfigRepository
+    private val configRepository: ConfigRepository,
+    private val database: AppDatabase,
+    private val localOnnxClassifierService: LocalOnnxClassifierService
 ) : ViewModel() {
+
+    companion object {
+        private val gson = Gson()
+        private val stringListType = object : TypeToken<List<String>>() {}.type
+
+        /**
+         * 纯 Kotlin 元数据回填解析（优先使用 Room 最新记录，缺失时回退安全舱 JSON 快照，便于 JVM 单测）。
+         */
+        internal fun resolveEntryLabel(
+            entry: VaultEntry,
+            roomEntity: ImageResultEntity?
+        ): ImageLabel? {
+            if (roomEntity != null && (!roomEntity.category.isNullOrBlank() || !roomEntity.tagsJson.isNullOrBlank() || !roomEntity.description.isNullOrBlank())) {
+                val parsedTags = runCatching {
+                    if (roomEntity.tagsJson.isNullOrBlank()) emptyList()
+                    else gson.fromJson<List<String>>(roomEntity.tagsJson, stringListType).orEmpty()
+                }.getOrDefault(emptyList())
+                return ImageLabel(
+                    category = roomEntity.category ?: "未分类",
+                    subcategory = roomEntity.subcategory,
+                    tags = parsedTags,
+                    description = roomEntity.description,
+                    confidence = roomEntity.confidence,
+                    nsfw = roomEntity.nsfw ?: entry.nsfwScore
+                )
+            }
+            if (!entry.savedCategory.isNullOrBlank() || entry.savedTags.isNotEmpty() || !entry.savedDescription.isNullOrBlank()) {
+                return ImageLabel(
+                    category = entry.savedCategory ?: "未分类",
+                    subcategory = entry.savedSubcategory,
+                    tags = entry.savedTags,
+                    description = entry.savedDescription,
+                    confidence = 1f,
+                    nsfw = entry.nsfwScore
+                )
+            }
+            return null
+        }
+    }
 
     private val _uiState = MutableStateFlow(
         PrivacyVaultUiState(
             config = privacyVaultService.currentConfig(),
-            entries = privacyVaultService.entriesFlow.value
+            entries = privacyVaultService.entriesFlow.value,
+            recentScreenLogs = privacyVaultService.recentScreenLogsFlow.value
         )
     )
     val uiState: StateFlow<PrivacyVaultUiState> = _uiState.asStateFlow()
@@ -50,8 +119,14 @@ class PrivacyVaultViewModel @Inject constructor(
         viewModelScope.launch {
             val appCfg = runCatching { configRepository.loadConfig() }.getOrNull()
             if (appCfg != null) {
-                _uiState.update { it.copy(galleryNsfwThreshold = appCfg.nsfwThreshold.coerceIn(0.10f, 0.98f)) }
+                _uiState.update {
+                    it.copy(
+                        galleryNsfwThreshold = appCfg.nsfwThreshold.coerceIn(0.10f, 0.98f),
+                        activeAppOnnxId = appCfg.activeOnnxPackageId
+                    )
+                }
             }
+            refreshOnnxPackages()
         }
         viewModelScope.launch {
             privacyVaultService.configFlow.collect { cfg ->
@@ -61,17 +136,91 @@ class PrivacyVaultViewModel @Inject constructor(
         viewModelScope.launch {
             privacyVaultService.entriesFlow.collect { list ->
                 _uiState.update { it.copy(entries = list) }
+                hydrateLabelsForEntries(list)
+            }
+        }
+        viewModelScope.launch {
+            privacyVaultService.recentScreenLogsFlow.collect { logs ->
+                _uiState.update { it.copy(recentScreenLogs = logs) }
+            }
+        }
+        viewModelScope.launch {
+            localOnnxClassifierService.downloadProgressFlow.collect { prog ->
+                _uiState.update { it.copy(onnxDownloadProgress = prog) }
+            }
+        }
+        viewModelScope.launch {
+            localOnnxClassifierService.packagesVersionFlow.collect {
+                refreshOnnxPackages()
+            }
+        }
+        viewModelScope.launch {
+            localOnnxClassifierService.downloadEventFlow.collect { evt ->
+                when (evt) {
+                    is OnnxDownloadEvent.Completed -> {
+                        refreshOnnxPackages()
+                        if (evt.pkg.isNsfwFast) {
+                            privacyVaultService.updateConfig(preferredScreenerPkgId = evt.pkg.id)
+                        }
+                        _uiState.update { it.copy(message = "首筛模型已就绪：${evt.pkg.name}") }
+                    }
+                    is OnnxDownloadEvent.Paused -> {
+                        _uiState.update { it.copy(message = "已暂停下载（保留断点续传缓存）") }
+                    }
+                    is OnnxDownloadEvent.Failed -> {
+                        _uiState.update { it.copy(message = "下载中断：${evt.error}") }
+                    }
+                }
             }
         }
         refresh()
     }
 
+    private suspend fun refreshOnnxPackages() {
+        val pkgs = runCatching { localOnnxClassifierService.listPackages() }.getOrDefault(emptyList())
+        _uiState.update { it.copy(installedOnnxPackages = pkgs) }
+    }
+
+    private fun hydrateLabelsForEntries(entries: List<VaultEntry>) {
+        if (entries.isEmpty()) {
+            _uiState.update { it.copy(labelsByEntryId = emptyMap()) }
+            return
+        }
+        viewModelScope.launch {
+            val resolvedMap = withContext(Dispatchers.IO) {
+                val dao = database.imageResultDao()
+                val byPath = HashMap<String, ImageResultEntity>(entries.size)
+                entries.map { it.originalPath }.distinct().chunked(400).forEach { chunk ->
+                    runCatching { dao.getByPaths(chunk) }.getOrDefault(emptyList()).forEach { row ->
+                        byPath[row.imagePath] = row
+                    }
+                }
+                val out = HashMap<String, ImageLabel>(entries.size)
+                for (entry in entries) {
+                    var roomRow = byPath[entry.originalPath]
+                    if (roomRow == null && !entry.savedMd5.isNullOrBlank()) {
+                        roomRow = runCatching { dao.getResultsByMd5(entry.savedMd5).firstOrNull() }.getOrNull()
+                    }
+                    resolveEntryLabel(entry, roomRow)?.let { label ->
+                        out[entry.id] = label
+                    }
+                }
+                out
+            }
+            _uiState.update { it.copy(labelsByEntryId = resolvedMap) }
+        }
+    }
+
     fun getVaultFile(entry: VaultEntry): File = privacyVaultService.getVaultFile(entry)
 
-    fun toAlbumAssets(entries: List<VaultEntry>): List<ImageAsset> {
+    fun toAlbumAssets(
+        entries: List<VaultEntry>,
+        labelsByEntryId: Map<String, ImageLabel> = _uiState.value.labelsByEntryId
+    ): List<ImageAsset> {
         return entries.map { entry ->
             val vf = privacyVaultService.getVaultFile(entry)
-            val ts = entry.originalModifiedMs.takeIf { it > 0L } ?: entry.quarantinedAtMs
+            val ts = entry.effectiveOriginalTimestampMs()
+            val label = labelsByEntryId[entry.id]
             ImageAsset(
                 id = entry.id,
                 path = vf.absolutePath,
@@ -79,7 +228,9 @@ class PrivacyVaultViewModel @Inject constructor(
                 size = entry.originalSize.takeIf { it > 0L } ?: vf.length(),
                 format = entry.displayName.substringAfterLast('.', "").uppercase(),
                 modified = ts.toString(),
-                status = ImageStatus.NEW
+                status = if (label != null) ImageStatus.LABELED else ImageStatus.NEW,
+                label = label,
+                md5 = entry.savedMd5
             )
         }
     }
@@ -88,9 +239,16 @@ class PrivacyVaultViewModel @Inject constructor(
         viewModelScope.launch {
             val appCfg = runCatching { configRepository.loadConfig() }.getOrNull()
             if (appCfg != null) {
-                _uiState.update { it.copy(galleryNsfwThreshold = appCfg.nsfwThreshold.coerceIn(0.10f, 0.98f)) }
+                _uiState.update {
+                    it.copy(
+                        galleryNsfwThreshold = appCfg.nsfwThreshold.coerceIn(0.10f, 0.98f),
+                        activeAppOnnxId = appCfg.activeOnnxPackageId
+                    )
+                }
             }
-            privacyVaultService.refreshVaultList()
+            refreshOnnxPackages()
+            val latest = privacyVaultService.refreshVaultList()
+            hydrateLabelsForEntries(latest)
         }
     }
 
@@ -99,6 +257,21 @@ class PrivacyVaultViewModel @Inject constructor(
         _uiState.update {
             it.copy(message = if (enabled) "已开启自动隔离" else "已关闭自动隔离")
         }
+    }
+
+    fun setPreferredScreenerPackage(pkgId: String?) {
+        privacyVaultService.updateConfig(preferredScreenerPkgId = pkgId)
+    }
+
+    fun downloadFastNsfwScreener(useMirror: Boolean = true) {
+        val preset = LocalOnnxClassifierService.BUILTIN_PRESETS.firstOrNull {
+            it.id == LocalOnnxClassifierService.PRESET_ID_NSFW_FAST
+        } ?: return
+        localOnnxClassifierService.startPresetDownloadInBackground(preset, useMirror = useMirror)
+    }
+
+    fun pauseFastNsfwDownload() {
+        localOnnxClassifierService.pauseActiveDownload()
     }
 
     fun setIsolationMode(mode: VaultIsolationMode) {
@@ -161,6 +334,31 @@ class PrivacyVaultViewModel @Inject constructor(
 
     fun setPreventScreenshots(prevent: Boolean) {
         privacyVaultService.updateConfig(preventScreenshots = prevent)
+    }
+
+    fun updateEntryMetadata(
+        entry: VaultEntry,
+        category: String,
+        subcategory: String,
+        tags: List<String>,
+        nsfw: Float,
+        description: String
+    ) {
+        viewModelScope.launch {
+            privacyVaultService.updateVaultEntryMetadata(
+                entryId = entry.id,
+                category = category,
+                subcategory = subcategory,
+                tags = tags,
+                nsfw = nsfw,
+                description = description
+            ).onSuccess {
+                hydrateLabelsForEntries(_uiState.value.entries)
+                _uiState.update { it.copy(message = "已保存标签与描述") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(message = "保存失败：${err.message}") }
+            }
+        }
     }
 
     fun quarantineAllDetectedNow() {

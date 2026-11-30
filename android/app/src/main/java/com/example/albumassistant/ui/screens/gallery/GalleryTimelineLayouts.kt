@@ -1,8 +1,19 @@
 package com.example.albumassistant.ui.screens.gallery
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -114,7 +125,8 @@ sealed class TimelineGridEntry {
         val monthKey: String,
         val displayTitle: String,
         val itemCount: Int,
-        val isCollapsed: Boolean = false
+        val isCollapsed: Boolean = false,
+        val previewImages: List<ImageAsset> = emptyList()
     ) : TimelineGridEntry() {
         override val stableKey: String = "tl_hdr_$monthKey"
         override val sectionTitle: String = displayTitle
@@ -233,7 +245,15 @@ fun buildTimelineMosaicEntries(
     val out = ArrayList<TimelineGridEntry>(sections.sumOf { it.images.size + 1 })
     for (sec in sections) {
         val collapsed = sec.monthKey in collapsedMonths
-        out.add(TimelineGridEntry.MonthHeader(sec.monthKey, sec.displayTitle, sec.images.size, collapsed))
+        out.add(
+            TimelineGridEntry.MonthHeader(
+                monthKey = sec.monthKey,
+                displayTitle = sec.displayTitle,
+                itemCount = sec.images.size,
+                isCollapsed = collapsed,
+                previewImages = sec.images.take(3)
+            )
+        )
         if (collapsed) continue
         val heroIdx = if (safeCols >= 3 && sec.images.size >= 3) {
             sec.images.indexOfFirst { it.path in favoritePaths }
@@ -387,6 +407,9 @@ fun GalleryTimelineView(
         }
     }
 
+    // 冻结顶部内边距：绝不因 showStickyControls 显隐增减 32dp，彻底消除进入/退出沉浸瞬间的画面跳动
+    val stickyReserveDp = if (images.isNotEmpty() && (onToggleMonthCollapse != null || sections.isNotEmpty())) 36.dp else 4.dp
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -406,13 +429,25 @@ fun GalleryTimelineView(
             contentPadding = PaddingValues(
                 start = 2.dp,
                 end = 2.dp,
-                top = topContentPadding + if (currentStickyTitle.isNotEmpty() && images.isNotEmpty() && showStickyControls) 36.dp else 4.dp,
+                top = topContentPadding + stickyReserveDp,
                 bottom = 148.dp
             ),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
             modifier = Modifier.fillMaxSize()
         ) {
+            if (folders.isNotEmpty()) {
+                item(key = "tl_subfolder_strip", span = { GridItemSpan(maxLineSpan) }, contentType = "tl_subfolders") {
+                    CompactSubfolderStrip(
+                        folders = folders,
+                        selectedFolderPaths = selectedFolderPaths,
+                        favoriteFolders = favoriteFolders,
+                        onFolderClick = onFolderClick,
+                        onFolderSelect = onFolderSelect,
+                        modifier = Modifier.animateItemPlacement(spring(dampingRatio = 0.86f, stiffness = 360f))
+                    )
+                }
+            }
             items(
                 items = entries,
                 key = { it.stableKey },
@@ -429,21 +464,64 @@ fun GalleryTimelineView(
                     }
                 }
             ) { entry ->
+                val placementModifier = Modifier.animateItemPlacement(
+                    animationSpec = spring(dampingRatio = 0.86f, stiffness = 360f)
+                )
                 when (entry) {
                     is TimelineGridEntry.MonthHeader -> {
                         val canToggle = onToggleMonthCollapse != null
+                        val chevronRotation by animateFloatAsState(
+                            targetValue = if (entry.isCollapsed) -90f else 0f,
+                            animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+                            label = "month_chevron_rot"
+                        )
+                        val hOuterPad by animateDpAsState(
+                            targetValue = if (entry.isCollapsed) 6.dp else 0.dp,
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 400f),
+                            label = "month_h_pad"
+                        )
+                        val tOuterPad by animateDpAsState(
+                            targetValue = if (entry.isCollapsed) 5.dp else 10.dp,
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 400f),
+                            label = "month_t_pad"
+                        )
+                        val bOuterPad by animateDpAsState(
+                            targetValue = if (entry.isCollapsed) 2.dp else 4.dp,
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 400f),
+                            label = "month_b_pad"
+                        )
+                        val innerVPad by animateDpAsState(
+                            targetValue = if (entry.isCollapsed) 10.dp else 6.dp,
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 400f),
+                            label = "month_iv_pad"
+                        )
+                        val cornerDp by animateDpAsState(
+                            targetValue = if (entry.isCollapsed) 12.dp else 0.dp,
+                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 400f),
+                            label = "month_corner"
+                        )
+                        val containerBg by animateColorAsState(
+                            targetValue = if (entry.isCollapsed) MaterialTheme.colorScheme.surfaceContainerLow else Color.Transparent,
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            label = "month_bg"
+                        )
+                        val borderColor by animateColorAsState(
+                            targetValue = if (entry.isCollapsed) MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f) else Color.Transparent,
+                            animationSpec = tween(220, easing = FastOutSlowInEasing),
+                            label = "month_border"
+                        )
                         Surface(
-                            modifier = Modifier
+                            modifier = placementModifier
                                 .fillMaxWidth()
                                 .padding(
-                                    start = if (entry.isCollapsed) 6.dp else 0.dp,
-                                    end = if (entry.isCollapsed) 6.dp else 0.dp,
-                                    top = if (entry.isCollapsed) 5.dp else 10.dp,
-                                    bottom = if (entry.isCollapsed) 2.dp else 4.dp
+                                    start = hOuterPad,
+                                    end = hOuterPad,
+                                    top = tOuterPad,
+                                    bottom = bOuterPad
                                 ),
-                            shape = RoundedCornerShape(if (entry.isCollapsed) 12.dp else 0.dp),
-                            color = if (entry.isCollapsed) MaterialTheme.colorScheme.surfaceContainerLow else Color.Transparent,
-                            border = if (entry.isCollapsed) BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)) else null
+                            shape = RoundedCornerShape(cornerDp),
+                            color = containerBg,
+                            border = if (borderColor.alpha > 0.01f) BorderStroke(0.6.dp, borderColor) else null
                         ) {
                             Row(
                                 modifier = Modifier
@@ -454,7 +532,7 @@ fun GalleryTimelineView(
                                     )
                                     .padding(
                                         horizontal = if (entry.isCollapsed) 12.dp else 10.dp,
-                                        vertical = if (entry.isCollapsed) 11.dp else 6.dp
+                                        vertical = innerVPad
                                     ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
@@ -466,10 +544,12 @@ fun GalleryTimelineView(
                                 ) {
                                     if (canToggle) {
                                         Icon(
-                                            imageVector = if (entry.isCollapsed) Icons.Default.KeyboardArrowRight else Icons.Default.KeyboardArrowDown,
+                                            imageVector = Icons.Default.KeyboardArrowDown,
                                             contentDescription = null,
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier
+                                                .size(18.dp)
+                                                .graphicsLayer { rotationZ = chevronRotation }
                                         )
                                     }
                                     Text(
@@ -481,17 +561,61 @@ fun GalleryTimelineView(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                Text(
-                                    text = if (entry.isCollapsed) {
-                                        if (isEn) "${entry.itemCount} items" else "${entry.itemCount} 张"
-                                    } else {
-                                        "${entry.itemCount}"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    AnimatedVisibility(
+                                        visible = entry.isCollapsed && entry.previewImages.isNotEmpty() && !blurNsfw,
+                                        enter = fadeIn(tween(200)) + expandHorizontally(spring(stiffness = 420f)),
+                                        exit = fadeOut(tween(130)) + shrinkHorizontally(spring(stiffness = 460f))
+                                    ) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            val ctx = LocalContext.current
+                                            entry.previewImages.take(3).forEach { preview ->
+                                                val pUrl = remember(preview.path, preview.thumbUrl, alistUrl) {
+                                                    if (preview.path.startsWith("alist://")) {
+                                                        preview.thumbUrl?.takeIf { it.isNotBlank() }
+                                                            ?: preview.rawUrl?.takeIf { it.isNotBlank() }
+                                                            ?: AlistService.buildDownloadUrl(alistUrl, preview.path, preview.alistSign)
+                                                    } else preview.path
+                                                }
+                                                AsyncImage(
+                                                    model = remember(pUrl, alistToken) {
+                                                        coil.request.ImageRequest.Builder(ctx)
+                                                            .data(pUrl)
+                                                            .size(120)
+                                                            .memoryCacheKey("tl_mini:$pUrl")
+                                                            .apply {
+                                                                if (alistToken.isNotEmpty() && preview.path.startsWith("alist://") && AlistService.isSameHost(alistUrl, pUrl)) {
+                                                                    addHeader("Authorization", alistToken)
+                                                                }
+                                                            }
+                                                            .crossfade(false)
+                                                            .build()
+                                                    },
+                                                    contentDescription = null,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier
+                                                        .size(22.dp)
+                                                        .clip(RoundedCornerShape(4.dp))
+                                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = if (entry.isCollapsed) {
+                                            if (isEn) "${entry.itemCount} items" else "${entry.itemCount} 张"
+                                        } else {
+                                            "${entry.itemCount}"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             }
                         }
                     }
@@ -500,6 +624,7 @@ fun GalleryTimelineView(
                         TimelinePhotoTileCard(
                             image = entry.image,
                             isHero = entry.isHero,
+                            columns = safeCols,
                             aspectRatio = if (entry.isHero) 1.52f else 1f,
                             isSelected = entry.image.id in selectedIds,
                             isFavorite = entry.image.path in favoriteImages,
@@ -511,6 +636,7 @@ fun GalleryTimelineView(
                             alistToken = alistToken,
                             cornerRadiusDp = 3,
                             overlayBadgeText = itemOverlayBadge?.invoke(entry.image),
+                            modifier = placementModifier,
                             onClick = { onImageClick(entry.image) },
                             onLongClick = { onImageSelect(entry.image) }
                         )
@@ -532,11 +658,11 @@ fun GalleryTimelineView(
             }
         }
 
-        // 顶部悬浮年/月吸顶胶囊 + 折叠定位快捷按钮（沉浸态自动隐藏，零遮挡）
+        // 顶部悬浮年/月吸顶胶囊 + 折叠定位快捷按钮（沉浸态丝滑淡出，网格几何位移严格为 0）
         AnimatedVisibility(
             visible = showStickyControls && currentStickyTitle.isNotEmpty() && images.isNotEmpty(),
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = slideInVertically(tween(220, easing = FastOutSlowInEasing)) { -it / 2 } + fadeIn(tween(200)),
+            exit = slideOutVertically(tween(190, easing = FastOutSlowInEasing)) { -it / 2 } + fadeOut(tween(160)),
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(start = 10.dp, top = topContentPadding + 4.dp)
@@ -772,6 +898,17 @@ fun GalleryWaterfallView(
             verticalItemSpacing = 4.dp,
             modifier = Modifier.fillMaxSize()
         ) {
+            if (folders.isNotEmpty()) {
+                item(key = "wf_subfolder_strip", span = StaggeredGridItemSpan.FullLine, contentType = "wf_subfolders") {
+                    CompactSubfolderStrip(
+                        folders = folders,
+                        selectedFolderPaths = selectedFolderPaths,
+                        favoriteFolders = favoriteFolders,
+                        onFolderClick = onFolderClick,
+                        onFolderSelect = onFolderSelect
+                    )
+                }
+            }
             staggeredItems(
                 items = images,
                 key = { "wf_img_${it.id}" },
@@ -794,6 +931,7 @@ fun GalleryWaterfallView(
                 TimelinePhotoTileCard(
                     image = image,
                     isHero = false,
+                    columns = safeCols,
                     aspectRatio = ratio,
                     isSelected = image.id in selectedIds,
                     isFavorite = image.path in favoriteImages,
@@ -892,9 +1030,89 @@ private fun TimelineCompactFolderTile(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+private fun CompactSubfolderStrip(
+    folders: List<FolderNode>,
+    selectedFolderPaths: Set<String>,
+    favoriteFolders: Set<String>,
+    onFolderClick: (FolderNode) -> Unit,
+    onFolderSelect: (FolderNode) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    androidx.compose.foundation.lazy.LazyRow(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        items(folders.size, key = { folders[it].path }) { idx ->
+            val folder = folders[idx]
+            val selected = folder.path in selectedFolderPaths
+            val fav = folder.path in favoriteFolders
+            Surface(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .combinedClickable(
+                        onClick = { onFolderClick(folder) },
+                        onLongClick = { onFolderSelect(folder) }
+                    ),
+                shape = RoundedCornerShape(12.dp),
+                color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
+                else MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(
+                    width = if (selected) 1.4.dp else 0.8.dp,
+                    color = if (selected) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                )
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Folder,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = folder.name,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        softWrap = false
+                    )
+                    if (fav) {
+                        Icon(
+                            imageVector = Icons.Default.Star,
+                            contentDescription = null,
+                            tint = Color(0xFFF59E0B),
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                    folder.imageCount?.let { count ->
+                        Text(
+                            text = "$count",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun TimelinePhotoTileCard(
     image: ImageAsset,
     isHero: Boolean,
+    columns: Int = 3,
     aspectRatio: Float,
     isSelected: Boolean,
     isFavorite: Boolean,
@@ -906,6 +1124,7 @@ private fun TimelinePhotoTileCard(
     alistToken: String,
     cornerRadiusDp: Int = 8,
     overlayBadgeText: String? = null,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
@@ -943,9 +1162,19 @@ private fun TimelinePhotoTileCard(
         modified = image.modified
     )
 
+    val targetSizePx = remember(isHero, columns) {
+        when {
+            isHero -> 960
+            columns <= 2 -> 720
+            columns == 3 -> 560
+            columns == 4 -> 440
+            else -> 360
+        }
+    }
+
     val shape = RoundedCornerShape(cornerRadiusDp.dp)
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .aspectRatio(aspectRatio.coerceIn(0.52f, 2.0f))
             .clip(shape)
@@ -957,11 +1186,11 @@ private fun TimelinePhotoTileCard(
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
         AsyncImage(
-            model = remember(imageUrl, alistUrl, alistToken, isAlist, isHero) {
+            model = remember(imageUrl, alistUrl, alistToken, isAlist, targetSizePx) {
                 coil.request.ImageRequest.Builder(context)
                     .data(imageUrl)
-                    .memoryCacheKey("tl_${if (isHero) "hero" else "tile"}:$imageUrl")
-                    .size(if (isHero) 720 else 420)
+                    .memoryCacheKey("tl_${targetSizePx}:$imageUrl")
+                    .size(targetSizePx)
                     .apply {
                         if (alistToken.isNotEmpty() && isAlist && AlistService.isSameHost(alistUrl, imageUrl)) {
                             addHeader("Authorization", alistToken)

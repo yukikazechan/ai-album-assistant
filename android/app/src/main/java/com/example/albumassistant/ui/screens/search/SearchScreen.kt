@@ -250,13 +250,14 @@ fun SearchScreen(
                             Icon(Icons.Default.Close, contentDescription = "取消选择")
                         }
                     }
+                    val isDarkCanvasNow = com.example.albumassistant.ui.theme.LocalIsDarkCanvas.current
                     SearchHeaderActionPill(
                         showAssistantButton = !hasSelection,
                         onOpenAssistant = onOpenAssistant,
                         showNsfw = uiState.showNsfw,
                         onToggleNsfw = { viewModel.toggleShowNsfw() },
-                        isDark = uiState.viewerBackground == "black",
-                        onToggleTheme = { viewModel.toggleViewerBackground() },
+                        isDark = isDarkCanvasNow,
+                        onToggleTheme = { viewModel.toggleViewerBackground(isCurrentlyDark = isDarkCanvasNow) },
                         searchBarVisible = searchBarVisible,
                         onToggleSearchBar = { searchBarVisible = !searchBarVisible }
                     )
@@ -1232,10 +1233,12 @@ internal fun PosterCard(
     onShuffle: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
-    val presentation = remember(image, viewerBackground) {
-        resolvePosterPresentation(image, viewerBackground)
+    val isDarkCanvas = com.example.albumassistant.ui.theme.LocalIsDarkCanvas.current
+    val effectiveViewerBg = if (isDarkCanvas) "black" else "white"
+    val presentation = remember(image, effectiveViewerBg) {
+        resolvePosterPresentation(image, effectiveViewerBg)
     }
-    val isDark = presentation.isDarkTheme
+    val isDark = isDarkCanvas
     val isPhantomTank = presentation.isPhantomTank
     val nsfwScore = presentation.nsfwScore
     val shouldBlur = blurNsfw && nsfwScore > nsfwThreshold

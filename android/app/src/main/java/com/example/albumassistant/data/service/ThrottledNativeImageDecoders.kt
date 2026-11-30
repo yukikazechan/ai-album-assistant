@@ -70,16 +70,28 @@ object NativeImageDecodeGuard {
     }
 
     /**
+     * 解析文件真实媒体扩展名（自动剥离隐私安全舱 `.vault` 后缀，如 `uuid.avif.vault -> avif`），纯函数便于单测。
+     */
+    fun effectiveMediaExtension(fileNameOrPath: String): String {
+        val base = fileNameOrPath.substringAfterLast('/').substringAfterLast('\\').lowercase()
+        val stripped = if (base.endsWith(".vault")) base.removeSuffix(".vault") else base
+        return if ('.' in stripped) stripped.substringAfterLast('.') else ""
+    }
+
+    /**
      * 计算目标降采样尺寸（纯函数，便于单元测试）：
      * - 仅在原图大于目标容器时等比缩小，绝不放大；
      * - 当 Coil 未传精确尺寸（Size.ORIGINAL / Undefined）时安全封顶在 [maxSideFallback]（2048px），防超大原图炸内存。
+     * - [coverShortSide] 为 true 时（网格 ContentScale.Crop 缩略图），按短边覆盖目标格宽等比缩放并安全封顶在 2× 目标边，
+     *   避免竖长图/超宽 AVIF 按长边 FIT 缩到 140px 后再被 Crop 放大 3 倍导致严重模糊！
      */
     internal fun computeSampledBounds(
         srcWidth: Int,
         srcHeight: Int,
         requestedWidthPx: Int?,
         requestedHeightPx: Int?,
-        maxSideFallback: Int = DEFAULT_UNBOUNDED_MAX_SIDE
+        maxSideFallback: Int = DEFAULT_UNBOUNDED_MAX_SIDE,
+        coverShortSide: Boolean = false
     ): Pair<Int, Int> {
         if (srcWidth <= 0 || srcHeight <= 0) {
             val fallback = (requestedWidthPx ?: requestedHeightPx ?: maxSideFallback)
@@ -90,7 +102,15 @@ object NativeImageDecodeGuard {
         val boundH = requestedHeightPx?.coerceIn(MIN_TARGET_SIDE, MAX_VIEWER_SIDE)
 
         val scale = when {
-            boundW != null && boundH != null -> min(boundW.toFloat() / srcWidth, boundH.toFloat() / srcHeight)
+            boundW != null && boundH != null -> {
+                if (coverShortSide) {
+                    val cover = maxOf(boundW.toFloat() / srcWidth, boundH.toFloat() / srcHeight)
+                    val maxCap = (maxOf(boundW, boundH) * 2.2f) / maxOf(srcWidth, srcHeight).toFloat()
+                    min(cover, maxCap)
+                } else {
+                    min(boundW.toFloat() / srcWidth, boundH.toFloat() / srcHeight)
+                }
+            }
             boundW != null -> boundW.toFloat() / srcWidth
             boundH != null -> boundH.toFloat() / srcHeight
             else -> {
@@ -475,12 +495,14 @@ class ThrottledHeifAvifDecoder(
             suspend fun decodeCore(): DecodeResult = withContext(NativeImageDecodeGuard.nativeDecodeDispatcher) {
                 coroutineContext.ensureActive()
                 NativeImageDecodeGuard.withBlockingNativePermit {
-                    val isThumb = maxSide <= 440
-                    val preferredColor = if (isThumb) PreferredColorConfig.RGB_565 else PreferredColorConfig.RGBA_8888
+                    val isThumb = maxSide <= 760
+                    val useCoverCropSampling = isThumb && options.scale == coil.size.Scale.FILL
+                    // AVIF/HEIC 缩略图统一使用 RGBA_8888 避免 RGB_565 色带与细节糊化
+                    val preferredColor = PreferredColorConfig.RGBA_8888
 
-                    // 1. 本地文件优先走 Android 硬件加速 ImageDecoder（HEIC API 28+ / AVIF API 31+），零 ByteArray 堆拷贝
+                    // 1. 本地文件优先走 Android 硬件加速 ImageDecoder（剥离 .vault 后缀识别真实扩展名，使隐藏相册 AVIF 同享硬件清晰解码）
                     if (localFile != null && localFile.exists() && localFile.canRead() && localFile.length() > 0L) {
-                        val ext = localFile.extension.lowercase()
+                        val ext = NativeImageDecodeGuard.effectiveMediaExtension(localFile.name)
                         val canUseSystemHw = (ext in setOf("heic", "heif") && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) ||
                             (ext == "avif" && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S)
                         if (canUseSystemHw && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
@@ -490,13 +512,16 @@ class ThrottledHeifAvifDecoder(
                                 android.graphics.ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
                                     val sw = info.size.width.coerceAtLeast(1)
                                     val sh = info.size.height.coerceAtLeast(1)
-                                    val (tw, th) = NativeImageDecodeGuard.computeSampledBounds(sw, sh, reqW, reqH)
+                                    val (tw, th) = NativeImageDecodeGuard.computeSampledBounds(
+                                        srcWidth = sw,
+                                        srcHeight = sh,
+                                        requestedWidthPx = reqW,
+                                        requestedHeightPx = reqH,
+                                        coverShortSide = useCoverCropSampling
+                                    )
                                     if (tw < sw || th < sh) {
                                         decoder.setTargetSize(tw, th)
                                         wasSampled = true
-                                    }
-                                    if (isThumb) {
-                                        decoder.memorySizePolicy = android.graphics.ImageDecoder.MEMORY_POLICY_LOW_RAM
                                     }
                                     decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
                                 }
@@ -510,23 +535,36 @@ class ThrottledHeifAvifDecoder(
                             }
                         }
 
-                        // 2. 零拷贝 FileChannel.map (MappedByteBuffer) + HeifCoder.decodeSampled（省去数十 MB ByteArray 堆拷贝）
-                        val (targetW, targetH) = if (probedInfo != null && probedInfo.width > 0 && probedInfo.height > 0) {
-                            NativeImageDecodeGuard.computeSampledBounds(
-                                srcWidth = probedInfo.width,
-                                srcHeight = probedInfo.height,
-                                requestedWidthPx = reqW,
-                                requestedHeightPx = reqH
-                            )
-                        } else {
-                            fallbackSide to fallbackSide
-                        }
-                        val needSample = probedInfo == null || targetW < probedInfo.width || targetH < probedInfo.height
+                        // 2. 零拷贝 FileChannel.map (MappedByteBuffer) + HeifCoder.decodeSampled（先精确探测真实宽高，杜绝盲用 420×420 FIT 缩糊）
                         val mappedBmp = runCatching {
                             val coder = HeifCoder()
                             java.io.RandomAccessFile(localFile, "r").use { raf ->
                                 raf.channel.use { ch ->
                                     val buf = ch.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, 0L, ch.size())
+                                    val realW: Int
+                                    val realH: Int
+                                    if (probedInfo != null && probedInfo.width > 0 && probedInfo.height > 0) {
+                                        realW = probedInfo.width
+                                        realH = probedInfo.height
+                                    } else {
+                                        val headerBytes = ByteArray(minOf(localFile.length(), 256L * 1024L).toInt())
+                                        java.io.FileInputStream(localFile).use { it.read(headerBytes) }
+                                        val sz = runCatching { coder.getSize(headerBytes) }.getOrNull()
+                                        realW = sz?.width ?: 0
+                                        realH = sz?.height ?: 0
+                                    }
+                                    val (targetW, targetH) = if (realW > 0 && realH > 0) {
+                                        NativeImageDecodeGuard.computeSampledBounds(
+                                            srcWidth = realW,
+                                            srcHeight = realH,
+                                            requestedWidthPx = reqW,
+                                            requestedHeightPx = reqH,
+                                            coverShortSide = useCoverCropSampling
+                                        )
+                                    } else {
+                                        val safeMin = maxOf(fallbackSide, 640)
+                                        safeMin to safeMin
+                                    }
                                     coder.decodeSampled(buf, targetW, targetH, preferredColor, ScaleMode.FIT)
                                 }
                             }
@@ -535,7 +573,7 @@ class ThrottledHeifAvifDecoder(
                             NativeThumbDiskCache.putAsync(options.context, localFile, maxSide, mappedBmp)
                             return@withBlockingNativePermit DecodeResult(
                                 drawable = BitmapDrawable(options.context.resources, mappedBmp),
-                                isSampled = needSample
+                                isSampled = true
                             )
                         }
                     }
@@ -691,7 +729,7 @@ class FastStandardLocalThumbDecoder(
             val maxSide = maxOf(reqW ?: 0, reqH ?: 0)
             if (maxSide <= 0 || maxSide > 800) return null
 
-            val ext = file.extension.lowercase()
+            val ext = NativeImageDecodeGuard.effectiveMediaExtension(file.name)
             if (ext !in setOf("jpg", "jpeg", "png", "webp", "bmp")) return null
 
             // 跳过动态 WebP / APNG，交给系统 ImageDecoderDecoder 保持多帧动画

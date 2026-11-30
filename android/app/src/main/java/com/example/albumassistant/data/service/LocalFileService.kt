@@ -100,13 +100,16 @@ class LocalFileService @Inject constructor(
      */
     suspend fun queryAllMediaFlattened(
         scopePrefix: String = "",
-        maxItems: Int = 3500
+        maxItems: Int = 20_000,
+        excludedPaths: Set<String> = emptySet(),
+        extraScanDirs: Set<String> = emptySet()
     ): List<FlatMediaEntry> = withContext(Dispatchers.IO) {
         val normPrefix = scopePrefix.trim().trimEnd('/')
         val results = LinkedHashMap<String, FlatMediaEntry>(1024)
 
         fun isExcludedPath(path: String): Boolean {
             val lower = path.lowercase()
+            if (excludedPaths.isNotEmpty() && lower in excludedPaths) return true
             return lower.contains("/android/data/") ||
                 lower.contains("/android/obb/") ||
                 lower.contains("/.thumbnails/") ||
@@ -132,8 +135,17 @@ class LocalFileService @Inject constructor(
                 if (!isVideo) add(MediaStore.Images.Media.ORIENTATION)
             }.toTypedArray()
 
-            val selection = if (normPrefix.isNotEmpty()) "${MediaStore.MediaColumns.DATA} LIKE ?" else null
-            val selectionArgs = if (normPrefix.isNotEmpty()) arrayOf("$normPrefix/%") else null
+            val selParts = mutableListOf<String>()
+            val selArgs = mutableListOf<String>()
+            if (normPrefix.isNotEmpty()) {
+                selParts.add("${MediaStore.MediaColumns.DATA} LIKE ?")
+                selArgs.add("$normPrefix/%")
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                selParts.add("${MediaStore.MediaColumns.IS_PENDING} = 0")
+            }
+            val selection = selParts.takeIf { it.isNotEmpty() }?.joinToString(" AND ")
+            val selectionArgs = selArgs.takeIf { it.isNotEmpty() }?.toTypedArray()
             runCatching {
                 context.contentResolver.query(
                     uri,
@@ -195,21 +207,30 @@ class LocalFileService @Inject constructor(
         queryMediaUri(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, isVideo = false)
         queryMediaUri(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, isVideo = true)
 
-        // 补充扫描 MediaStore 未收录的 JXL/AVIF 或非索引子目录
+        // 补充扫描 MediaStore 未收录的 JXL/AVIF 或非四大默认目录（含 albumsRoot / 还原目录 / Room 已知目录）
         val scanDirs: List<File> = if (normPrefix.isNotEmpty()) {
             listOf(File(normPrefix))
         } else {
             val primary = Environment.getExternalStorageDirectory()
+            val merged = LinkedHashMap<String, File>()
             listOf("DCIM", "Pictures", "Download", "Movies")
                 .map { File(primary, it) }
                 .filter { it.isDirectory }
+                .forEach { merged[it.absolutePath.lowercase()] = it }
+            extraScanDirs
+                .map { File(it.trim()) }
+                .filter { it.isDirectory }
+                .forEach { merged[it.absolutePath.lowercase()] = it }
+            merged.values.toList()
         }
+        val extraDirSetLower = extraScanDirs.map { it.trim().trimEnd('/').lowercase() }.toSet()
         val extraOnly = normPrefix.isEmpty() && results.isNotEmpty()
         for (dir in scanDirs) {
             if (!dir.isDirectory || results.size >= maxItems) continue
+            val isExplicitRestoredDir = dir.absolutePath.trimEnd('/').lowercase() in extraDirSetLower
             runCatching {
                 dir.walkTopDown()
-                    .maxDepth(if (normPrefix.isNotEmpty()) 6 else 4)
+                    .maxDepth(if (normPrefix.isNotEmpty()) 6 else if (isExplicitRestoredDir) 3 else 4)
                     .onEnter { sub ->
                         val n = sub.name
                         !n.startsWith(".") && n !in EXCLUDED_DIRS && n !in ROOT_ONLY_DIRS
@@ -217,9 +238,9 @@ class LocalFileService @Inject constructor(
                     .forEach { f ->
                         if (results.size >= maxItems || !f.isFile) return@forEach
                         val p = f.absolutePath
-                        if (results.containsKey(p)) return@forEach
+                        if (results.containsKey(p) || isExcludedPath(p)) return@forEach
                         val ext = f.extension.lowercase()
-                        val accept = if (extraOnly) {
+                        val accept = if (extraOnly && !isExplicitRestoredDir) {
                             ext == "jxl" || ext == "avif" || ext == "heic" || ext == "heif"
                         } else {
                             SupportedImageFormats.isSupportedMediaName(f.name)

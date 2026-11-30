@@ -10,7 +10,13 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -179,44 +185,77 @@ fun GalleryScreen(
         }
     }
 
+    var folderImmersiveEnabled by androidx.compose.runtime.saveable.rememberSaveable {
+        mutableStateOf(displayPreferences.getBoolean("folder_immersive_enabled", true))
+    }
+
     // 折叠月份集合（时间轴模式点击月份标题即可折叠/展开，快速跳到早年月份）
     var collapsedMonths by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val isPhotoStreamMode = uiState.viewMode == ViewMode.TIMELINE || uiState.viewMode == ViewMode.WATERFALL
+    val isInSubfolder = uiState.currentPath.isNotEmpty()
+    // 首页照片流 & 文件夹/子文件夹开启专属沉浸模式均使用零抖动悬浮顶栏 + 自动沉浸
+    val isImmersiveEligible = (isPhotoStreamMode && !isInSubfolder) || (isInSubfolder && folderImmersiveEnabled)
     var isImmersiveChromeHidden by remember { mutableStateOf(false) }
     var lastImmersiveWakeMs by remember { androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis()) }
 
-    // 下拉顶部进入隐私空间（橡胶阻尼偏移）
+    // 锁存系统状态栏高度：进入全屏隐藏 systemBars 瞬间顶栏高度不坍塌，彻底消除沉浸动画跳动
     val density = androidx.compose.ui.platform.LocalDensity.current
+    val liveStatusBarTopPx = WindowInsets.statusBars.getTop(density)
+    var stableStatusBarTopPx by remember { androidx.compose.runtime.mutableIntStateOf(liveStatusBarTopPx) }
+    if (liveStatusBarTopPx > 0) {
+        stableStatusBarTopPx = liveStatusBarTopPx
+    }
+    val stableStatusBarTopDp = with(density) { stableStatusBarTopPx.toDp() }
+    val floatingOverlayTopPaddingDp = when {
+        !isImmersiveEligible -> 0.dp
+        isInSubfolder && !uiState.hasSelection -> stableStatusBarTopDp + 104.dp
+        else -> stableStatusBarTopDp + 64.dp
+    }
+
+    // 下拉顶部进入隐私空间（橡胶阻尼偏移）
     val hapticFeedback = androidx.compose.ui.platform.LocalHapticFeedback.current
     val pullVaultTriggerPx = with(density) { 86.dp.toPx() }
     val pullVaultMaxPx = with(density) { 128.dp.toPx() }
     var pullVaultOffsetPx by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     var pullVaultHapticFired by remember { mutableStateOf(false) }
 
-    // 离开照片流模式、进入多选/粘贴模式时自动退出沉浸态
-    androidx.compose.runtime.LaunchedEffect(isPhotoStreamMode, uiState.hasSelection, uiState.isPasteMode) {
-        if (!isPhotoStreamMode || uiState.hasSelection || uiState.isPasteMode) {
+    // 返回前台（如从系统相机拍完照、或从隐私空间收回返回）静默检测并同步最新相册
+    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                viewModel.onScreenResumed()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // 不满足沉浸条件、进入多选/粘贴模式时自动退出沉浸态
+    androidx.compose.runtime.LaunchedEffect(isImmersiveEligible, uiState.hasSelection, uiState.isPasteMode) {
+        if (!isImmersiveEligible || uiState.hasSelection || uiState.isPasteMode) {
             isImmersiveChromeHidden = false
             lastImmersiveWakeMs = System.currentTimeMillis()
         }
     }
 
     // 进入多选、粘贴或全屏沉浸态时隐藏底部悬浮导航胶囊
-    val shouldHideFloatingNavBar = uiState.hasSelection || uiState.isPasteMode || (isPhotoStreamMode && isImmersiveChromeHidden)
+    val shouldHideFloatingNavBar = uiState.hasSelection || uiState.isPasteMode || (isImmersiveEligible && isImmersiveChromeHidden)
     androidx.compose.runtime.LaunchedEffect(shouldHideFloatingNavBar) {
         onHideBottomBar(shouldHideFloatingNavBar)
     }
 
-    // 真正全屏沉浸：同步隐藏/恢复系统状态栏与手势导航栏
+    // 真正全屏沉浸：延迟 70ms 再通知 WindowManager 隐藏系统栏，与手指拖拽首帧解耦防卡顿抖动
     val hostView = androidx.compose.ui.platform.LocalView.current
-    val enableSystemImmersive = isPhotoStreamMode && isImmersiveChromeHidden && !uiState.hasSelection && !uiState.isPasteMode
+    val enableSystemImmersive = isImmersiveEligible && isImmersiveChromeHidden && !uiState.hasSelection && !uiState.isPasteMode
     androidx.compose.runtime.LaunchedEffect(enableSystemImmersive) {
         val window = (context as? android.app.Activity)?.window ?: return@LaunchedEffect
         val controller = androidx.core.view.WindowInsetsControllerCompat(window, hostView)
         controller.systemBarsBehavior =
             androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         if (enableSystemImmersive) {
+            kotlinx.coroutines.delay(70L)
             controller.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
         } else {
             controller.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
@@ -446,13 +485,14 @@ fun GalleryScreen(
         showClearCurrentPathDialog || showClearSelectionDialog ||
         uiState.showCrossFolderSheet || uiState.showCrossFolderTagSheet || uiState.showFolderConvertSheet
 
-    // 照片流（时间轴/瀑布流）无操作 3 秒自动隐藏顶栏、底栏与系统状态栏，进入真正全屏沉浸
+    // 首页照片流或文件夹/子文件夹沉浸态无操作 3 秒自动隐藏顶栏、底栏与系统状态栏
     androidx.compose.runtime.LaunchedEffect(
-        isPhotoStreamMode, isImmersiveChromeHidden, lastImmersiveWakeMs,
-        anyOverlayOpen, uiState.hasSelection, uiState.isPasteMode, uiState.isLoading, uiState.images.isNotEmpty()
+        isImmersiveEligible, isImmersiveChromeHidden, lastImmersiveWakeMs,
+        anyOverlayOpen, uiState.hasSelection, uiState.isPasteMode, uiState.isLoading, uiState.images.isNotEmpty(), uiState.folders.isNotEmpty()
     ) {
-        if (isPhotoStreamMode && !isImmersiveChromeHidden && !anyOverlayOpen &&
-            !uiState.hasSelection && !uiState.isPasteMode && !uiState.isLoading && uiState.images.isNotEmpty()
+        if (isImmersiveEligible && !isImmersiveChromeHidden && !anyOverlayOpen &&
+            !uiState.hasSelection && !uiState.isPasteMode && !uiState.isLoading &&
+            (uiState.images.isNotEmpty() || uiState.folders.isNotEmpty())
         ) {
             kotlinx.coroutines.delay(3000L)
             if (pullVaultOffsetPx <= 4f) {
@@ -463,7 +503,7 @@ fun GalleryScreen(
 
     val canPullDownToVault = !uiState.hasSelection && !uiState.isPasteMode && !uiState.isLoading && !anyOverlayOpen
     val galleryNestedScroll = remember(
-        isPhotoStreamMode, canPullDownToVault, pullVaultTriggerPx, pullVaultMaxPx,
+        isImmersiveEligible, canPullDownToVault, pullVaultTriggerPx, pullVaultMaxPx,
         uiState.hasSelection, uiState.isPasteMode
     ) {
         object : NestedScrollConnection {
@@ -488,7 +528,7 @@ fun GalleryScreen(
                 source: NestedScrollSource
             ): androidx.compose.ui.geometry.Offset {
                 if (source != NestedScrollSource.Drag) return androidx.compose.ui.geometry.Offset.Zero
-                if (isPhotoStreamMode && !uiState.hasSelection && !uiState.isPasteMode) {
+                if (isImmersiveEligible && !uiState.hasSelection && !uiState.isPasteMode) {
                     if (consumed.y < -14f && !isImmersiveChromeHidden) {
                         isImmersiveChromeHidden = true
                     } else if (consumed.y > 14f) {
@@ -530,12 +570,17 @@ fun GalleryScreen(
     val galleryTopBarContent: @Composable () -> Unit = {
         Column(
             modifier = Modifier.background(
-                if (isPhotoStreamMode) MaterialTheme.colorScheme.background.copy(alpha = 0.90f)
+                if (isImmersiveEligible) MaterialTheme.colorScheme.background.copy(alpha = 0.92f)
                 else MaterialTheme.colorScheme.background
             )
         ) {
             val isEnTop = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
             TopAppBar(
+                windowInsets = if (isImmersiveEligible) {
+                    WindowInsets(top = stableStatusBarTopPx)
+                } else {
+                    TopAppBarDefaults.windowInsets
+                },
                 title = {
                     if (uiState.hasSelection) {
                         Text(if (isEnTop) "${uiState.selectedCount} Selected" else "${uiState.selectedCount} 已选择")
@@ -691,14 +736,49 @@ fun GalleryScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
-                                        // 单击直接切换视图（无下拉框、无多余弹窗提示）：照片流下 时间轴 ↔ 瀑布流；文件夹下 网格 → 图墙 → 列表
+                                        // 文件夹/子文件夹内：专属沉浸模式开关（开启后在当前目录与全部子目录持续保持专一沉浸）
+                                        if (isInSubfolder) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        if (folderImmersiveEnabled) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+                                                        else Color.Transparent
+                                                    )
+                                                    .clickable {
+                                                        val next = !folderImmersiveEnabled
+                                                        folderImmersiveEnabled = next
+                                                        displayPreferences.edit().putBoolean("folder_immersive_enabled", next).apply()
+                                                        isImmersiveChromeHidden = next
+                                                        lastImmersiveWakeMs = System.currentTimeMillis()
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (folderImmersiveEnabled) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                                                    contentDescription = if (isEnTop) "Folder Immersion" else "目录沉浸",
+                                                    tint = if (folderImmersiveEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(17.dp)
+                                                )
+                                            }
+                                        }
+                                        // 单击直接切换视图：根目录照片流 时间轴↔瀑布流；根目录文件夹 网格→图墙→列表；目录内 网格→图墙→瀑布流→时间轴→列表
                                         Box(
                                             modifier = Modifier
                                                 .size(34.dp)
                                                 .clip(CircleShape)
                                                 .clickable {
-                                                    val next = if (isPhotoStream) {
+                                                    val next = if (!isInSubfolder && isPhotoStream) {
                                                         if (uiState.viewMode == ViewMode.TIMELINE) ViewMode.WATERFALL else ViewMode.TIMELINE
+                                                    } else if (isInSubfolder) {
+                                                        when (uiState.viewMode) {
+                                                            ViewMode.GRID -> ViewMode.GALLERY
+                                                            ViewMode.GALLERY -> ViewMode.WATERFALL
+                                                            ViewMode.WATERFALL -> ViewMode.TIMELINE
+                                                            ViewMode.TIMELINE -> ViewMode.LIST
+                                                            ViewMode.LIST -> ViewMode.GRID
+                                                        }
                                                     } else {
                                                         when (uiState.viewMode) {
                                                             ViewMode.GRID -> ViewMode.GALLERY
@@ -906,43 +986,91 @@ fun GalleryScreen(
 
                 if (!uiState.hasSelection && uiState.currentPath.isNotEmpty()) {
                     val breadcrumbs = remember(uiState.currentPath) { buildBreadcrumbs(uiState.currentPath) }
+                    val canFlattenSubfolders = !uiState.currentPath.startsWith("alist://") &&
+                        uiState.currentPath != GalleryViewModel.FAVORITE_IMAGES_PATH
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        color = MaterialTheme.colorScheme.background
+                        color = if (isImmersiveEligible) Color.Transparent else MaterialTheme.colorScheme.background
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 14.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(horizontal = 14.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            breadcrumbs.forEachIndexed { index, segment ->
-                                val isLast = index == breadcrumbs.lastIndex
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                breadcrumbs.forEachIndexed { index, segment ->
+                                    val isLast = index == breadcrumbs.lastIndex
+                                    Surface(
+                                        onClick = {
+                                            if (!isLast) viewModel.navigateTo(segment.path)
+                                        },
+                                        shape = CircleShape,
+                                        color = if (isLast) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
+                                        else MaterialTheme.colorScheme.surfaceContainerLow
+                                    ) {
+                                        Text(
+                                            text = segment.label,
+                                            maxLines = 1,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (isLast) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                    if (!isLast) {
+                                        Text(
+                                            text = "›",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (canFlattenSubfolders) {
                                 Surface(
                                     onClick = {
-                                        if (!isLast) viewModel.navigateTo(segment.path)
+                                        viewModel.toggleIncludeSubfoldersInFolder()
+                                        lastImmersiveWakeMs = System.currentTimeMillis()
                                     },
                                     shape = CircleShape,
-                                    color = if (isLast) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
-                                    else MaterialTheme.colorScheme.surfaceContainerLow
+                                    color = if (uiState.includeSubfoldersInFolder) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.90f)
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerLow
+                                    },
+                                    border = BorderStroke(
+                                        0.8.dp,
+                                        if (uiState.includeSubfoldersInFolder) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                                    )
                                 ) {
-                                    Text(
-                                        text = segment.label,
-                                        maxLines = 1,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = if (isLast) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                    )
-                                }
-                                if (!isLast) {
-                                    Text(
-                                        text = "›",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 2.dp)
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Layers,
+                                            contentDescription = null,
+                                            tint = if (uiState.includeSubfoldersInFolder) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = if (isEnTop) "Subdirs" else "含子目录",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (uiState.includeSubfoldersInFolder) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -953,26 +1081,26 @@ fun GalleryScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = if (isPhotoStreamMode) {
+        contentWindowInsets = if (isImmersiveEligible) {
             androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0)
         } else {
             androidx.compose.material3.ScaffoldDefaults.contentWindowInsets
         },
         topBar = {
-            if (!isPhotoStreamMode) {
+            if (!isImmersiveEligible) {
                 galleryTopBarContent()
             }
         },
         floatingActionButton = {
-            // 当进入了某个文件夹或选中了文件夹/图片时显示开始分类按钮
-            // 常规态悬浮底部导航胶囊可见（占 ~72dp），FAB 向上避让 76dp 杜绝相互遮挡；
-            // 多选态底部导航胶囊已自动退场，Scaffold 自动将 FAB 置于多选操作栏上方 16dp，无需额外底部留白。
             val fabBottomOffset by androidx.compose.animation.core.animateDpAsState(
                 targetValue = if (shouldHideFloatingNavBar) 0.dp else 76.dp,
-                animationSpec = androidx.compose.animation.core.tween(170),
+                animationSpec = androidx.compose.animation.core.tween(200),
                 label = "gallery_fab_bottom_offset"
             )
-            AnimatedVisibility(visible = (uiState.currentPath.isNotEmpty() || uiState.hasSelection) && !uiState.isLoading && !uiState.isPasteMode) {
+            val showFab = (uiState.currentPath.isNotEmpty() || uiState.hasSelection) &&
+                !uiState.isLoading && !uiState.isPasteMode &&
+                (!isImmersiveEligible || !isImmersiveChromeHidden || uiState.hasSelection)
+            AnimatedVisibility(visible = showFab) {
                 ExtendedFloatingActionButton(
                 modifier = Modifier.padding(bottom = fabBottomOffset),
                 onClick = { 
@@ -1365,7 +1493,7 @@ fun GalleryScreen(
                                 }
                                 lastImmersiveWakeMs = System.currentTimeMillis()
                             },
-                            photoStreamTopPadding = if (isPhotoStreamMode) 88.dp else 0.dp,
+                            photoStreamTopPadding = floatingOverlayTopPaddingDp,
                             showTimelineStickyControls = !isImmersiveChromeHidden || uiState.hasSelection
                         )
                     }
@@ -1375,17 +1503,21 @@ fun GalleryScreen(
             com.example.albumassistant.ui.components.CompactToastSnackbarHost(
                 hostState = snackbarHostState,
                 modifier = Modifier.align(Alignment.TopCenter),
-                topPadding = if (isPhotoStreamMode) 76.dp else 8.dp
+                topPadding = if (isImmersiveEligible) (floatingOverlayTopPaddingDp - 12.dp).coerceAtLeast(64.dp) else 8.dp
             )
         }
         }
 
-        // 照片流全屏沉浸模式下的可自动隐藏悬浮顶栏（零布局跳动）
-        if (isPhotoStreamMode) {
+        // 首页照片流 & 文件夹/子文件夹沉浸模式共用的零抖动悬浮顶栏
+        if (isImmersiveEligible) {
             AnimatedVisibility(
                 visible = !isImmersiveChromeHidden || uiState.hasSelection || uiState.isPasteMode,
-                enter = slideInVertically(androidx.compose.animation.core.tween(210)) { -it } + fadeIn(androidx.compose.animation.core.tween(180)),
-                exit = slideOutVertically(androidx.compose.animation.core.tween(190)) { -it } + fadeOut(androidx.compose.animation.core.tween(150)),
+                enter = slideInVertically(
+                    androidx.compose.animation.core.tween(230, easing = androidx.compose.animation.core.FastOutSlowInEasing)
+                ) { -it } + fadeIn(androidx.compose.animation.core.tween(200)),
+                exit = slideOutVertically(
+                    androidx.compose.animation.core.tween(210, easing = androidx.compose.animation.core.FastOutSlowInEasing)
+                ) { -it } + fadeOut(androidx.compose.animation.core.tween(170)),
                 modifier = Modifier.align(Alignment.TopCenter)
             ) {
                 galleryTopBarContent()
@@ -1396,7 +1528,7 @@ fun GalleryScreen(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .height(28.dp)
+                        .height(30.dp)
                         .clickable(
                             interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
                             indication = null
@@ -2308,9 +2440,9 @@ private fun GalleryContent(
                         onGridColumnsChange(next)
                     }
                 ),
-                contentPadding = PaddingValues(bottom = 156.dp, start = 10.dp, end = 10.dp, top = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                contentPadding = PaddingValues(bottom = 156.dp, start = 10.dp, end = 10.dp, top = photoStreamTopPadding + 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (effectiveGridCols >= 4) 6.dp else 10.dp),
+                verticalArrangement = Arrangement.spacedBy(if (effectiveGridCols >= 4) 6.dp else 10.dp)
             ) {
 
 
@@ -2332,6 +2464,7 @@ private fun GalleryContent(
                                 path = "favorites://images",
                                 imageCount = favoriteImages.size
                             ),
+                            columns = effectiveGridCols,
                             isSelected = false,
                             isFavorite = true,
                             onClick = { onFolderClick(FolderNode("所有收藏图片", "favorites://images", favoriteImages.size)) },
@@ -2359,6 +2492,7 @@ private fun GalleryContent(
                                  path = path,
                                  imageCount = null
                              ),
+                             columns = effectiveGridCols,
                              isSelected = selectedFolderPaths.contains(path),
                              isFavorite = true,
                              onClick = { onFolderClick(FolderNode(path.substringAfterLast('/'), path, null)) },
@@ -2384,6 +2518,7 @@ private fun GalleryContent(
                 items(folders, key = { it.path }, contentType = { "folder_card" }) { folder ->
                     FolderCard(
                         folder = folder,
+                        columns = effectiveGridCols,
                         isSelected = selectedFolderPaths.contains(folder.path),
                         isFavorite = favoriteFolders.contains(folder.path),
                         onClick = { onFolderClick(folder) },
@@ -2475,7 +2610,7 @@ private fun GalleryContent(
             
             LazyColumn(
                 state = listState,
-                contentPadding = PaddingValues(bottom = 156.dp, start = 10.dp, end = 10.dp, top = 8.dp),
+                contentPadding = PaddingValues(bottom = 156.dp, start = 10.dp, end = 10.dp, top = photoStreamTopPadding + 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 // 收藏图片入口
@@ -2617,7 +2752,7 @@ private fun GalleryContent(
                         onGridColumnsChange(next)
                     }
                 ),
-                contentPadding = PaddingValues(bottom = 156.dp, start = 4.dp, end = 4.dp, top = 6.dp),
+                contentPadding = PaddingValues(bottom = 156.dp, start = 4.dp, end = 4.dp, top = photoStreamTopPadding + 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
@@ -2629,6 +2764,7 @@ private fun GalleryContent(
                                 path = "favorites://images",
                                 imageCount = favoriteImages.size
                             ),
+                            columns = effectiveWallCols,
                             isSelected = false,
                             isFavorite = true,
                             onClick = { onFolderClick(FolderNode("所有收藏图片", "favorites://images", favoriteImages.size)) },
@@ -2644,6 +2780,7 @@ private fun GalleryContent(
                                 path = path,
                                 imageCount = null
                             ),
+                            columns = effectiveWallCols,
                             isSelected = selectedFolderPaths.contains(path),
                             isFavorite = true,
                             onClick = { onFolderClick(FolderNode(path.substringAfterLast('/'), path, null)) },
@@ -2654,6 +2791,7 @@ private fun GalleryContent(
                 items(folders, key = { it.path }, contentType = { "compact_folder" }) { folder ->
                     CompactFolderTile(
                         folder = folder,
+                        columns = effectiveWallCols,
                         isSelected = selectedFolderPaths.contains(folder.path),
                         isFavorite = favoriteFolders.contains(folder.path),
                         onClick = { onFolderClick(folder) },
@@ -2715,28 +2853,144 @@ private fun GalleryContent(
 }
 
 /**
- * 文件夹卡片
+ * 列数自适应文件夹卡片尺寸指标（纯函数，保证 2~5 列均不截断文件夹名）。
+ */
+internal data class FolderTileLayoutMetrics(
+    val aspectRatio: Float,
+    val iconBoxDp: Int,
+    val iconDp: Int,
+    val horizontalPadDp: Int,
+    val verticalPadDp: Int,
+    val spacerDp: Int,
+    val titleFontSp: Float,
+    val titleLineHeightSp: Float,
+    val titleMaxLines: Int,
+    val showBottomCount: Boolean,
+    val showTopRightCountBadge: Boolean,
+    val compactFavIconOnly: Boolean
+)
+
+internal fun computeFolderTileMetrics(columns: Int, isCompactWall: Boolean): FolderTileLayoutMetrics {
+    val cols = columns.coerceIn(2, 5)
+    return if (isCompactWall) {
+        when {
+            cols >= 5 -> FolderTileLayoutMetrics(
+                aspectRatio = 0.86f,
+                iconBoxDp = 24,
+                iconDp = 15,
+                horizontalPadDp = 3,
+                verticalPadDp = 4,
+                spacerDp = 3,
+                titleFontSp = 10f,
+                titleLineHeightSp = 12f,
+                titleMaxLines = 2,
+                showBottomCount = false,
+                showTopRightCountBadge = true,
+                compactFavIconOnly = true
+            )
+            cols == 4 -> FolderTileLayoutMetrics(
+                aspectRatio = 0.92f,
+                iconBoxDp = 28,
+                iconDp = 17,
+                horizontalPadDp = 4,
+                verticalPadDp = 5,
+                spacerDp = 4,
+                titleFontSp = 11f,
+                titleLineHeightSp = 13f,
+                titleMaxLines = 2,
+                showBottomCount = false,
+                showTopRightCountBadge = true,
+                compactFavIconOnly = true
+            )
+            else -> FolderTileLayoutMetrics(
+                aspectRatio = 1f,
+                iconBoxDp = 34,
+                iconDp = 20,
+                horizontalPadDp = 6,
+                verticalPadDp = 7,
+                spacerDp = 5,
+                titleFontSp = 12f,
+                titleLineHeightSp = 15f,
+                titleMaxLines = 1,
+                showBottomCount = true,
+                showTopRightCountBadge = false,
+                compactFavIconOnly = true
+            )
+        }
+    } else {
+        when {
+            cols >= 4 -> FolderTileLayoutMetrics(
+                aspectRatio = 0.95f,
+                iconBoxDp = 30,
+                iconDp = 18,
+                horizontalPadDp = 5,
+                verticalPadDp = 6,
+                spacerDp = 4,
+                titleFontSp = 11.5f,
+                titleLineHeightSp = 14f,
+                titleMaxLines = 2,
+                showBottomCount = false,
+                showTopRightCountBadge = true,
+                compactFavIconOnly = true
+            )
+            cols == 3 -> FolderTileLayoutMetrics(
+                aspectRatio = 1.06f,
+                iconBoxDp = 38,
+                iconDp = 22,
+                horizontalPadDp = 8,
+                verticalPadDp = 8,
+                spacerDp = 6,
+                titleFontSp = 12.5f,
+                titleLineHeightSp = 15.5f,
+                titleMaxLines = 2,
+                showBottomCount = true,
+                showTopRightCountBadge = false,
+                compactFavIconOnly = true
+            )
+            else -> FolderTileLayoutMetrics(
+                aspectRatio = 1.25f,
+                iconBoxDp = 46,
+                iconDp = 26,
+                horizontalPadDp = 12,
+                verticalPadDp = 12,
+                spacerDp = 10,
+                titleFontSp = 14f,
+                titleLineHeightSp = 18f,
+                titleMaxLines = 2,
+                showBottomCount = true,
+                showTopRightCountBadge = false,
+                compactFavIconOnly = false
+            )
+        }
+    }
+}
+
+/**
+ * 文件夹卡片（支持 2~4 列自适应尺寸，避免多列下名称与角标互相遮挡）
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FolderCard(
     folder: FolderNode,
+    columns: Int = 2,
     isSelected: Boolean = false,
     isFavorite: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit = {},
     onToggleFavorite: () -> Unit = {}
 ) {
+    val metrics = remember(columns) { computeFolderTileMetrics(columns, isCompactWall = false) }
+    val cornerRadius = if (columns >= 4) 12.dp else 16.dp
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .aspectRatio(1.25f)
-            .clip(RoundedCornerShape(16.dp))
+            .aspectRatio(metrics.aspectRatio)
+            .clip(RoundedCornerShape(cornerRadius))
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick
             ),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(cornerRadius),
         color = if (isSelected) {
             MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
         } else {
@@ -2752,71 +3006,88 @@ private fun FolderCard(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                    .padding(horizontal = metrics.horizontalPadDp.dp, vertical = metrics.verticalPadDp.dp),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Box(
                     modifier = Modifier
-                        .size(46.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .size(metrics.iconBoxDp.dp)
+                        .clip(RoundedCornerShape((metrics.iconBoxDp / 3).coerceAtLeast(8).dp))
                         .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.Folder,
                         contentDescription = null,
-                        modifier = Modifier.size(26.dp),
+                        modifier = Modifier.size(metrics.iconDp.dp),
                         tint = MaterialTheme.colorScheme.primary
                     )
                 }
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(metrics.spacerDp.dp))
                 Text(
                     text = folder.name,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = metrics.titleFontSp.sp,
+                        lineHeight = metrics.titleLineHeightSp.sp
+                    ),
                     fontWeight = FontWeight.Medium,
                     textAlign = TextAlign.Center,
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
+                    maxLines = metrics.titleMaxLines,
                     overflow = TextOverflow.Ellipsis
                 )
-                folder.imageCount?.let { count ->
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "$count 张",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1
-                    )
+                if (metrics.showBottomCount) {
+                    folder.imageCount?.let { count ->
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "$count 张",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
 
             if (isFavorite) {
-                Surface(
-                    onClick = onToggleFavorite,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(7.dp),
-                    shape = CircleShape,
-                    color = Color(0xFFFFB300).copy(alpha = 0.16f)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                if (metrics.compactFavIconOnly) {
+                    Icon(
+                        imageVector = Icons.Default.Star,
+                        contentDescription = "已收藏",
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(5.dp)
+                            .size(13.dp),
+                        tint = Color(0xFFF59E0B)
+                    )
+                } else {
+                    Surface(
+                        onClick = onToggleFavorite,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(7.dp),
+                        shape = CircleShape,
+                        color = Color(0xFFFFB300).copy(alpha = 0.16f)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Star,
-                            contentDescription = "已收藏",
-                            modifier = Modifier.size(13.dp),
-                            tint = Color(0xFFF59E0B)
-                        )
-                        Text(
-                            text = "收藏",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFFD97706),
-                            maxLines = 1
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Star,
+                                contentDescription = "已收藏",
+                                modifier = Modifier.size(13.dp),
+                                tint = Color(0xFFF59E0B)
+                            )
+                            Text(
+                                text = "收藏",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFD97706),
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
@@ -2827,31 +3098,46 @@ private fun FolderCard(
                     contentDescription = "已选中",
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(9.dp)
-                        .size(20.dp),
+                        .padding(if (columns >= 4) 5.dp else 9.dp)
+                        .size(if (columns >= 4) 17.dp else 20.dp),
                     tint = MaterialTheme.colorScheme.primary
                 )
+            } else if (metrics.showTopRightCountBadge) {
+                folder.imageCount?.let { count ->
+                    Text(
+                        text = "$count",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, lineHeight = 10.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 4.dp, end = 5.dp)
+                    )
+                }
             }
         }
     }
 }
 
 /**
- * 3列「图片」模式下的紧凑正方形文件夹块（与3列纯图墙严格对齐）
+ * 图墙模式下的紧凑文件夹块（支持 2~5 列自适应尺寸，确保 5 列下文件夹名清晰完整无截断）
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CompactFolderTile(
     folder: FolderNode,
+    columns: Int = 3,
     isSelected: Boolean = false,
     isFavorite: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit = {}
 ) {
+    val metrics = remember(columns) { computeFolderTileMetrics(columns, isCompactWall = true) }
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .aspectRatio(1f)
+            .aspectRatio(metrics.aspectRatio)
             .clip(RoundedCornerShape(8.dp))
             .combinedClickable(
                 onClick = onClick,
@@ -2870,41 +3156,46 @@ private fun CompactFolderTile(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 6.dp, vertical = 8.dp),
+                    .padding(horizontal = metrics.horizontalPadDp.dp, vertical = metrics.verticalPadDp.dp),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .size(metrics.iconBoxDp.dp)
+                        .clip(RoundedCornerShape((metrics.iconBoxDp / 3).coerceAtLeast(6).dp))
                         .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.Folder,
                         contentDescription = null,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(metrics.iconDp.dp),
                         tint = MaterialTheme.colorScheme.primary
                     )
                 }
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(metrics.spacerDp.dp))
                 Text(
                     text = folder.name,
-                    style = MaterialTheme.typography.labelMedium,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontSize = metrics.titleFontSp.sp,
+                        lineHeight = metrics.titleLineHeightSp.sp
+                    ),
                     fontWeight = FontWeight.Medium,
                     textAlign = TextAlign.Center,
-                    maxLines = 1,
+                    maxLines = metrics.titleMaxLines,
                     overflow = TextOverflow.Ellipsis,
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                folder.imageCount?.let { count ->
-                    Text(
-                        text = "$count 张",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1
-                    )
+                if (metrics.showBottomCount) {
+                    folder.imageCount?.let { count ->
+                        Text(
+                            text = "$count 张",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
             if (isFavorite) {
@@ -2913,8 +3204,8 @@ private fun CompactFolderTile(
                     contentDescription = "已收藏",
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(5.dp)
-                        .size(13.dp),
+                        .padding(if (columns >= 5) 3.dp else 5.dp)
+                        .size(if (columns >= 5) 11.dp else 13.dp),
                     tint = Color(0xFFFFB300)
                 )
             }
@@ -2924,10 +3215,23 @@ private fun CompactFolderTile(
                     contentDescription = "已选中",
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(5.dp)
-                        .size(18.dp),
+                        .padding(if (columns >= 5) 3.dp else 5.dp)
+                        .size(if (columns >= 5) 15.dp else 18.dp),
                     tint = MaterialTheme.colorScheme.primary
                 )
+            } else if (metrics.showTopRightCountBadge) {
+                folder.imageCount?.let { count ->
+                    Text(
+                        text = "$count",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.5.sp, lineHeight = 10.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 3.dp, end = 4.dp)
+                    )
+                }
             }
         }
     }

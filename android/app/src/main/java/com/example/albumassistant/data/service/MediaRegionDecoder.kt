@@ -140,8 +140,8 @@ object MediaDimensionProber {
     }
 
     private fun probeImage(file: File): MediaResolutionInfo? {
-        val ext = file.extension.lowercase()
-        // 1. JXL / AVIF / HEIC 优先使用 Rust 零拷贝读头（含 HEIF Grid 分块元数据）
+        val ext = NativeImageDecodeGuard.effectiveMediaExtension(file.name)
+        // 1. JXL / AVIF / HEIC 优先使用 Rust 零拷贝读头（含 HEIF Grid 分块元数据与隐私空间 .vault 文件）
         if (ext in setOf("jxl", "avif", "heic", "heif") && RustAlbumCore.isAvailable()) {
             RustAlbumCore.probeDimensions(file.absolutePath)?.let { p ->
                 if (p.width > 0 && p.height > 0) {

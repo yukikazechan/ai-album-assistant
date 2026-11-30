@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -349,8 +350,8 @@ fun AlbumAssistantNavHost(
 
         AnimatedVisibility(
             visible = showBottomBar && !isViewerRoute && !isAssistantRoute && !isPrivacyVaultRoute,
-            enter = slideInVertically(tween(200)) { it } + fadeIn(tween(180)),
-            exit = slideOutVertically(tween(170)) { it } + fadeOut(tween(140)),
+            enter = slideInVertically(tween(240, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { it } + fadeIn(tween(200)),
+            exit = slideOutVertically(tween(220, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { it } + fadeOut(tween(180)),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             FloatingCapsuleBottomBar(
@@ -392,10 +393,19 @@ private fun FloatingCapsuleBottomBar(
     isSelected: (BottomNavDestination) -> Boolean,
     onSelect: (BottomNavDestination, Boolean) -> Unit
 ) {
+    // 锁存系统导航栏高度：沉浸隐藏 systemBars 时防止底栏退场动画中途高度坍塌跳动
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val liveNavBottomPx = androidx.compose.foundation.layout.WindowInsets.navigationBars.getBottom(density)
+    var stableNavBottomPx by remember { androidx.compose.runtime.mutableIntStateOf(liveNavBottomPx) }
+    if (liveNavBottomPx > 0) {
+        stableNavBottomPx = liveNavBottomPx
+    }
+    val stableNavBottomDp = with(density) { stableNavBottomPx.toDp() }
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
+            .padding(bottom = stableNavBottomDp)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {

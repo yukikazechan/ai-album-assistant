@@ -103,7 +103,8 @@ class StorageMaintenanceService @Inject constructor(
     private val localFileService: LocalFileService,
     private val localOnnxClassifierService: LocalOnnxClassifierService,
     private val localMnnVlmService: LocalMnnVlmService,
-    private val skillStore: AlbumSkillStore
+    private val skillStore: AlbumSkillStore,
+    private val privacyVaultService: PrivacyVaultService
 ) {
     private val gson = Gson()
 
@@ -265,10 +266,14 @@ class StorageMaintenanceService @Inject constructor(
         val failedCount = allImages.count { it.status == "error" }
 
         var invalidLocal = 0
+        val protectedVaultPaths = privacyVaultService.allVaultOriginalPaths()
         val existingPathSet = HashSet<String>(allImages.size)
         allImages.forEach { entity ->
             existingPathSet.add(entity.imagePath)
-            if (!entity.imagePath.startsWith("alist://") && !localFileService.fileExists(entity.imagePath)) {
+            if (!entity.imagePath.startsWith("alist://") &&
+                entity.imagePath.lowercase() !in protectedVaultPaths &&
+                !localFileService.fileExists(entity.imagePath)
+            ) {
                 invalidLocal++
             }
         }
@@ -369,12 +374,15 @@ class StorageMaintenanceService @Inject constructor(
         val imageDao = database.imageResultDao()
         val taskDao = database.taskDao()
 
-        // 3. 清理本地路径已失效的记录（同图其他有效路径的独立记录不受影响）
+        // 3. 清理本地路径已失效的记录（严格保护隐私空间安全舱中的原路径记录不被误删）
         if (options.cleanInvalidLocalRecords) {
+            val protectedVaultPaths = privacyVaultService.allVaultOriginalPaths()
             val allImages = imageDao.getAllImages()
             val invalidPaths = allImages
                 .filter { entity ->
-                    !entity.imagePath.startsWith("alist://") && !localFileService.fileExists(entity.imagePath)
+                    !entity.imagePath.startsWith("alist://") &&
+                        entity.imagePath.lowercase() !in protectedVaultPaths &&
+                        !localFileService.fileExists(entity.imagePath)
                 }
                 .map { it.imagePath }
             if (invalidPaths.isNotEmpty()) {

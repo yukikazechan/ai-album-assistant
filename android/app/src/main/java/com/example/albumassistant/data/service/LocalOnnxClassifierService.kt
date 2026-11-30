@@ -67,6 +67,9 @@ data class OnnxModelPreset(
     val isSiglip2: Boolean
         get() = modelKind.equals(LocalOnnxClassifierService.KIND_SIGLIP2, ignoreCase = true)
 
+    val isNsfwFast: Boolean
+        get() = modelKind.equals(LocalOnnxClassifierService.KIND_NSFW_FAST, ignoreCase = true)
+
     val localModelFileName: String
         get() = modelFile.substringAfterLast('/')
 
@@ -137,11 +140,14 @@ data class OnnxModelPackage(
     val isSiglip2: Boolean
         get() = modelKind.equals(LocalOnnxClassifierService.KIND_SIGLIP2, ignoreCase = true)
 
+    val isNsfwFast: Boolean
+        get() = modelKind.equals(LocalOnnxClassifierService.KIND_NSFW_FAST, ignoreCase = true)
+
     val shapeSummary: String
-        get() = if (isSiglip2) {
-            "${inputWidth}×${inputHeight} · SigLIP 2 零样本"
-        } else {
-            "${inputWidth}×${inputHeight} · ${if (isNchw) "NCHW-RGB" else "NHWC-BGR"}"
+        get() = when {
+            isSiglip2 -> "${inputWidth}×${inputHeight} · SigLIP 2 零样本"
+            isNsfwFast -> "${inputWidth}×${inputHeight} · 隐私极速 NSFW"
+            else -> "${inputWidth}×${inputHeight} · ${if (isNchw) "NCHW-RGB" else "NHWC-BGR"}"
         }
 
     val sizeMbText: String
@@ -165,8 +171,21 @@ class LocalOnnxClassifierService @Inject constructor(
 
         const val KIND_TAGGER = "tagger"
         const val KIND_SIGLIP2 = "siglip2"
+        const val KIND_NSFW_FAST = "nsfw_fast"
+        const val PRESET_ID_NSFW_FAST = "nsfw_vit_224_fast"
 
         val BUILTIN_PRESETS: List<OnnxModelPreset> = listOf(
+            OnnxModelPreset(
+                id = PRESET_ID_NSFW_FAST,
+                name = "Falconsai NSFW 极速首筛",
+                repoId = "onnx-community/nsfw_image_detection-ONNX",
+                modelFile = "onnx/model_uint8.onnx",
+                labelFile = "",
+                approxSizeText = "~83 MB",
+                badge = "隐私首筛专职 · 实拍+二次元",
+                description = "Apache-2.0 开源 ViT-224 uint8 量化专职 NSFW 分类器，同时兼容真实实拍与二次元图，端侧单张约 40~80ms 快速判别是否移入隐私空间。",
+                modelKind = KIND_NSFW_FAST
+            ),
             OnnxModelPreset(
                 id = "siglip2_base_224",
                 name = "SigLIP 2 Base 224",
@@ -250,6 +269,47 @@ class LocalOnnxClassifierService @Inject constructor(
             return List(batchCount) { idx ->
                 flatOutput.copyOfRange(idx * stride, (idx + 1) * stride)
             }
+        }
+
+        /**
+         * Falconsai 2 类 NSFW 分类器输出（[normalLogit, nsfwLogit]）数值稳定 Softmax 概率计算（纯函数，便于单测）。
+         */
+        fun computeBinaryNsfwProbability(logits: FloatArray): Float {
+            if (logits.isEmpty()) return 0f
+            if (logits.size == 1) {
+                val x = logits[0].coerceIn(-30f, 30f)
+                return (1.0 / (1.0 + kotlin.math.exp(-x.toDouble()))).toFloat().coerceIn(0f, 1f)
+            }
+            val a = logits[0].toDouble()
+            val b = logits[1].toDouble()
+            if (!a.isFinite() || !b.isFinite()) return 0f
+            val m = maxOf(a, b)
+            val ea = kotlin.math.exp(a - m)
+            val eb = kotlin.math.exp(b - m)
+            return (eb / (ea + eb)).toFloat().coerceIn(0f, 1f)
+        }
+
+        /**
+         * 隐私新图首筛模型显式解析顺序（纯函数，便于单测）：
+         * 1. 用户在隐私工作台显式选定的模型包；
+         * 2. 已安装的专职 NSFW 极速首筛模型（KIND_NSFW_FAST）；
+         * 3. 设置页当前激活的 ONNX 模型包；
+         * 4. 任意其他已安装 ONNX 模型包。
+         */
+        fun resolveBestNsfwScreenerPackage(
+            packages: List<OnnxModelPackage>,
+            preferredId: String?,
+            activeAppOnnxId: String?
+        ): OnnxModelPackage? {
+            if (packages.isEmpty()) return null
+            if (!preferredId.isNullOrBlank()) {
+                packages.firstOrNull { it.id == preferredId }?.let { return it }
+            }
+            packages.firstOrNull { it.isNsfwFast }?.let { return it }
+            if (!activeAppOnnxId.isNullOrBlank()) {
+                packages.firstOrNull { it.id == activeAppOnnxId }?.let { return it }
+            }
+            return packages.firstOrNull()
         }
     }
 
@@ -506,6 +566,52 @@ class LocalOnnxClassifierService @Inject constructor(
                     }.onFailure {
                         Log.w(TAG, "预编码 SigLIP 2 文本缓存跳过（将在首次识图时自动构建）: ${it.message}")
                     }
+                    notifyPackagesChanged(completedPkgId = pkg.id)
+                    _downloadProgressFlow.value = null
+                    _downloadEventFlow.tryEmit(OnnxDownloadEvent.Completed(pkg))
+                    return@launch
+                }
+
+                if (preset.isNsfwFast) {
+                    val modelReadyFile = downloadPresetArtifactToStaging(
+                        preset = preset,
+                        stagingDir = stagingDir,
+                        remotePath = preset.modelFile,
+                        localName = preset.localModelFileName,
+                        useMirror = useMirror,
+                        stagePrefix = "下载 ${preset.name}"
+                    )
+                    _downloadProgressFlow.value = OnnxDownloadProgress(
+                        presetId = preset.id,
+                        stageText = "正在校验 NSFW 首筛模型规格...",
+                        downloadedBytes = modelReadyFile.length(),
+                        totalBytes = modelReadyFile.length()
+                    )
+                    val spec = inspectOnnxModelSpec(
+                        pkgId = preset.id,
+                        onnxFile = modelReadyFile,
+                        isSiglip2 = true // 224x224 NCHW RGB mean=0.5 std=0.5 规格一致
+                    )
+                    val existingSame = listPackages().filter { it.name == preset.name || it.id.startsWith("${preset.id}_") }
+                    val pkgId = "${preset.id}_${System.currentTimeMillis().toString().takeLast(5)}"
+                    val finalDir = File(modelsRootDir, pkgId).apply { mkdirs() }
+                    val pkg = try {
+                        val finalModel = moveOrCopy(modelReadyFile, File(finalDir, modelReadyFile.name))
+                        writeManifestFromSpec(
+                            pkgId = pkgId,
+                            pkgName = preset.name,
+                            targetDir = finalDir,
+                            onnxFile = finalModel,
+                            labelFile = null,
+                            spec = spec,
+                            modelKind = KIND_NSFW_FAST
+                        )
+                    } catch (moveErr: Exception) {
+                        runCatching { finalDir.deleteRecursively() }
+                        throw moveErr
+                    }
+                    existingSame.forEach { old -> runCatching { deletePackageInternal(old.id) } }
+                    stagingDir.deleteRecursively()
                     notifyPackagesChanged(completedPkgId = pkg.id)
                     _downloadProgressFlow.value = null
                     _downloadEventFlow.tryEmit(OnnxDownloadEvent.Completed(pkg))
@@ -968,10 +1074,10 @@ class LocalOnnxClassifierService @Inject constructor(
                 effectiveProvider = ApiProfile.PROVIDER_LOCAL_ONNX,
                 endpointUrl = "local://${pkg.name} (${pkg.shapeSummary})",
                 latencyMs = elapsed,
-                summary = if (pkg.isSiglip2) {
-                    "SigLIP 2 零样本推理正常 · ${elapsed}ms · 向量 ${scores.size} 维 · 概念 $textCacheCount 项"
-                } else {
-                    "本地推理正常 · ${elapsed}ms · 输出 ${scores.size} 维 · 标签 ${pkg.tagCount} 项"
+                summary = when {
+                    pkg.isSiglip2 -> "SigLIP 2 零样本推理正常 · ${elapsed}ms · 向量 ${scores.size} 维 · 概念 $textCacheCount 项"
+                    pkg.isNsfwFast -> "NSFW 极速首筛推理正常 · ${elapsed}ms · 输出 ${scores.size} 类"
+                    else -> "本地推理正常 · ${elapsed}ms · 输出 ${scores.size} 维 · 标签 ${pkg.tagCount} 项"
                 }
             )
         } catch (e: Exception) {
@@ -1120,7 +1226,23 @@ class LocalOnnxClassifierService @Inject constructor(
                 }
                 val res = scoresById[id]
                 if (res != null && res.isSuccess) {
-                    val prediction = if (pkg.isSiglip2 && siglip2TextCache != null) {
+                    val prediction = if (pkg.isNsfwFast) {
+                        val nsfwProb = computeBinaryNsfwProbability(res.getOrThrow())
+                        OnnxTagParser.OnnxParsedPrediction(
+                            result = ClassificationResult(
+                                id = id,
+                                category = if (nsfwProb >= 0.5f) "敏感内容" else "常规图片",
+                                subcategory = null,
+                                tags = if (nsfwProb >= 0.5f) listOf("NSFW") else emptyList(),
+                                description = null,
+                                confidence = maxOf(nsfwProb, 1f - nsfwProb),
+                                nsfw = nsfwProb,
+                                error = null
+                            ),
+                            needsCloudRefinement = false,
+                            topScore = maxOf(nsfwProb, 1f - nsfwProb)
+                        )
+                    } else if (pkg.isSiglip2 && siglip2TextCache != null) {
                         Siglip2ZeroShotEngine.scoreImageEmbedding(
                             imageId = id,
                             rawImageEmbedding = res.getOrThrow(),
@@ -1258,10 +1380,11 @@ class LocalOnnxClassifierService @Inject constructor(
         logitBias: Float = Siglip2ZeroShotEngine.DEFAULT_LOGIT_BIAS
     ): OnnxModelPackage {
         val isSiglip2 = modelKind.equals(KIND_SIGLIP2, ignoreCase = true)
-        val tagCount = if (isSiglip2) {
-            Siglip2ZeroShotEngine.BUILTIN_CONCEPTS.count { !it.isNsfwProbeOnly }
-        } else {
-            labelFile?.let {
+        val isNsfwFast = modelKind.equals(KIND_NSFW_FAST, ignoreCase = true)
+        val tagCount = when {
+            isSiglip2 -> Siglip2ZeroShotEngine.BUILTIN_CONCEPTS.count { !it.isNsfwProbeOnly }
+            isNsfwFast -> 2
+            else -> labelFile?.let {
                 runCatching { OnnxTagParser.parseLabelFile(it.name, it.readText()).size }.getOrDefault(0)
             } ?: 0
         }
@@ -1284,7 +1407,7 @@ class LocalOnnxClassifierService @Inject constructor(
             modelKind = modelKind,
             textModelFileName = textModelFile?.name,
             tokenizerFileName = tokenizerFile?.name,
-            normalizeMeanHalf = isSiglip2,
+            normalizeMeanHalf = isSiglip2 || isNsfwFast,
             logitScaleExp = logitScaleExp,
             logitBias = logitBias
         )

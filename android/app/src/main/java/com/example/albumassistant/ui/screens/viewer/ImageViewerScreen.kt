@@ -425,7 +425,7 @@ fun ImageViewerScreen(
                     modifier = Modifier.size(40.dp),
                     onClick = {
                         controlsInteractionTick++
-                        viewModel.toggleViewerBackground()
+                        viewModel.toggleViewerBackground(isCurrentlyDark = isDarkCanvas)
                     }
                 ) {
                     Icon(Icons.Default.InvertColors, "切换背景", tint = Color.White, modifier = Modifier.size(20.dp))
@@ -674,7 +674,7 @@ fun ImageViewerScreen(
                                     modifier = Modifier
                                         .size(34.dp)
                                         .clip(CircleShape)
-                                        .clickable { viewModel.toggleViewerBackground() },
+                                        .clickable { viewModel.toggleViewerBackground(isCurrentlyDark = isDarkCanvas) },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(

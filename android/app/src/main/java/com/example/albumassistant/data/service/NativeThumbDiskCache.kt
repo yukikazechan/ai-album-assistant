@@ -87,7 +87,7 @@ object NativeThumbDiskCache {
         if (!cached.isFile || cached.length() < 64L) return null
 
         val opts = BitmapFactory.Options().apply {
-            inPreferredConfig = if (bucket <= 440) Bitmap.Config.RGB_565 else Bitmap.Config.ARGB_8888
+            inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val bmp = runCatching { BitmapFactory.decodeFile(cached.absolutePath, opts) }.getOrNull()
         if (bmp != null) {
@@ -117,7 +117,7 @@ object NativeThumbDiskCache {
 
         val jpegBytes = runCatching {
             val baos = ByteArrayOutputStream(16 * 1024)
-            val quality = if (bucket <= 360) 82 else 86
+            val quality = if (bucket <= 360) 88 else 92
             if (bitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos)) {
                 baos.toByteArray()
             } else {

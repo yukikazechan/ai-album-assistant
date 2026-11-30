@@ -73,6 +73,8 @@ data class GalleryUiState(
     val pasteOp: String = "copy", // copy or move
     // 视图模式
     val viewMode: ViewMode = ViewMode.GRID,
+    // 文件夹内是否递归展平全部子目录（仅本地文件夹生效）
+    val includeSubfoldersInFolder: Boolean = false,
     // 任务模式 (用于提示)
     val taskMode: String = "full",
     val moveMode: String = "copy",
@@ -169,17 +171,36 @@ class GalleryViewModel @Inject constructor(
                     }
                     is com.example.albumassistant.data.repository.MediaMutationEvent.Moved,
                     is com.example.albumassistant.data.repository.MediaMutationEvent.BatchChanged -> {
-                        refresh()
+                        refresh(silent = true)
                     }
                 }
             }
         }
     }
     
-    private fun isFlatStreamMode(mode: ViewMode): Boolean =
-        mode == ViewMode.TIMELINE || mode == ViewMode.WATERFALL
-
     private var lastLoadedFlatMode: Boolean? = null
+    private var hasCompletedInitialLoad: Boolean = false
+
+    fun toggleIncludeSubfoldersInFolder() {
+        val next = !_uiState.value.includeSubfoldersInFolder
+        _uiState.update { it.copy(includeSubfoldersInFolder = next) }
+        navigateTo(_uiState.value.currentPath, addToStack = false)
+    }
+
+    /**
+     * App 返回前台（相机拍完照、或从隐私空间收回返回）时调用：
+     * 1. 触发隐私盾增量补扫（防止退后台期间拍的新图漏检）；
+     * 2. 若当前位于本机相册或根目录照片流，静默无感刷新（绝不闪 Loading 转圈）。
+     */
+    fun onScreenResumed() {
+        viewModelScope.launch {
+            runCatching { privacyVaultService.screenPendingNewImagesOnResume() }
+        }
+        val state = _uiState.value
+        if (hasCompletedInitialLoad && !state.isLoading && !state.currentPath.startsWith("alist://")) {
+            refresh(silent = true)
+        }
+    }
 
     private fun loadConfig() {
         viewModelScope.launch {
@@ -203,7 +224,11 @@ class GalleryViewModel @Inject constructor(
                     "gallery" -> ViewMode.GALLERY
                     else -> ViewMode.GRID
                 }
-                val wantFlat = isFlatStreamMode(resolvedViewMode)
+                val wantFlat = shouldUseFlatLocalStream(
+                    path = _uiState.value.currentPath,
+                    viewMode = resolvedViewMode,
+                    includeSubfolders = _uiState.value.includeSubfoldersInFolder
+                )
                 val needModeReload = lastLoadedFlatMode != null && lastLoadedFlatMode != wantFlat
 
                 _uiState.update {
@@ -253,6 +278,22 @@ class GalleryViewModel @Inject constructor(
      */
     companion object {
         const val FAVORITE_IMAGES_PATH = "favorites://images"
+
+        /**
+         * 统一判定当前路径与视图是否应走扁平媒体流（navigateTo / loadNextPage / refresh 三处严格共用，彻底根除刷新走错分支）：
+         * - 根目录 (`""`) + 时间轴/瀑布流 → 拉平全机本地照片流；
+         * - 本地文件夹 (`currentPath.isNotEmpty()`) + 开启「含子目录」→ 拉平该目录及子目录；
+         * - 本地文件夹 + 关闭「含子目录」→ 严格按当前目录加载（保留子文件夹入口 + 当前目录照片，可自由切网格/图墙/瀑布流/时间轴/列表）。
+         */
+        fun shouldUseFlatLocalStream(
+            path: String,
+            viewMode: ViewMode,
+            includeSubfolders: Boolean
+        ): Boolean {
+            if (path.startsWith("alist://") || path == FAVORITE_IMAGES_PATH) return false
+            if (path.isEmpty()) return viewMode == ViewMode.TIMELINE || viewMode == ViewMode.WATERFALL
+            return includeSubfolders
+        }
 
         // Helper to handle legacy paths (assume local) and prefixed paths
         private fun getSourceModeFromPath(path: String): String {
@@ -329,14 +370,15 @@ class GalleryViewModel @Inject constructor(
             
             try {
                 val activeMode = _uiState.value.viewMode
-                val flatLocalStream = isFlatStreamMode(activeMode) &&
-                    !path.startsWith("alist://") &&
-                    path != FAVORITE_IMAGES_PATH
-                lastLoadedFlatMode = isFlatStreamMode(activeMode)
+                val flatLocalStream = shouldUseFlatLocalStream(
+                    path = path,
+                    viewMode = activeMode,
+                    includeSubfolders = _uiState.value.includeSubfoldersInFolder
+                )
+                lastLoadedFlatMode = flatLocalStream
 
                 val shouldLoadAll = shouldLoadAllForSort(_uiState.value.sortBy, _uiState.value.sortOrder)
                 val firstPageSize = if (shouldLoadAll) 0 else 60
-                // 时间轴 / 瀑布流在本地与根目录直接拉平跨目录全部图片视频，呈现真正沉浸流
                 val contents = when {
                     path == FAVORITE_IMAGES_PATH -> fileRepository.listFavoriteImages(
                         favoritePaths = _uiState.value.favoriteImages,
@@ -354,6 +396,7 @@ class GalleryViewModel @Inject constructor(
 
                 // 防止慢速 AList 异步返回覆盖用户已经切走的新路径
                 if (requestToken != navigationGeneration.get()) return@launch
+                hasCompletedInitialLoad = true
                 
                 _uiState.update {
                     val orderedImages = if (flatLocalStream) {
@@ -404,9 +447,11 @@ class GalleryViewModel @Inject constructor(
             _uiState.update { it.copy(isLoadingMore = true) }
 
             try {
-                val flatLocalStream = isFlatStreamMode(currentState.viewMode) &&
-                    !currentState.currentPath.startsWith("alist://") &&
-                    currentState.currentPath != FAVORITE_IMAGES_PATH
+                val flatLocalStream = shouldUseFlatLocalStream(
+                    path = currentState.currentPath,
+                    viewMode = currentState.viewMode,
+                    includeSubfolders = currentState.includeSubfoldersInFolder
+                )
                 val shouldLoadAll = !flatLocalStream && shouldLoadAllForSort(currentState.sortBy, currentState.sortOrder)
                 if (shouldLoadAll) {
                     _uiState.update { it.copy(isLoadingMore = false, hasMore = false) }
@@ -492,40 +537,66 @@ class GalleryViewModel @Inject constructor(
     */
     
     /**
-     * 刷新当前目录
+     * 刷新当前视图（严格与 navigateTo 共用扁平流判定，修复照片流下点刷新/收回临时显示失效的核心 Bug）。
+     * @param silent 为 true 时后台无感刷新并原位替换数据，绝不清空画面闪 Loading 转圈。
      */
-    /**
-     * 刷新当前目录
-     */
-    fun refresh() {
-        val currentPath = _uiState.value.currentPath
+    fun refresh(silent: Boolean = false) {
+        val snapshot = _uiState.value
+        val currentPath = snapshot.currentPath
+        val flatLocalStream = shouldUseFlatLocalStream(
+            path = currentPath,
+            viewMode = snapshot.viewMode,
+            includeSubfolders = snapshot.includeSubfoldersInFolder
+        )
+        lastLoadedFlatMode = flatLocalStream
+
         val requestToken = navigationGeneration.incrementAndGet()
         directoryLoadJob?.cancel()
         loadMoreJob?.cancel()
         directoryLoadJob = viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, isLoadingMore = false, error = null, page = 1, images = emptyList()) }
+            if (!silent) {
+                _uiState.update { it.copy(isLoading = true, isLoadingMore = false, error = null) }
+            }
 
             try {
-                val shouldLoadAll = shouldLoadAllForSort(_uiState.value.sortBy, _uiState.value.sortOrder)
-                val contents = if (currentPath == FAVORITE_IMAGES_PATH) {
-                    fileRepository.listFavoriteImages(
-                        favoritePaths = _uiState.value.favoriteImages,
+                val shouldLoadAll = !flatLocalStream && shouldLoadAllForSort(snapshot.sortBy, snapshot.sortOrder)
+                val targetFlatSize = maxOf(240, snapshot.images.size)
+                val targetFolderSize = if (shouldLoadAll) 0 else maxOf(60, snapshot.images.size)
+                val contents = when {
+                    currentPath == FAVORITE_IMAGES_PATH -> fileRepository.listFavoriteImages(
+                        favoritePaths = snapshot.favoriteImages,
                         page = 1,
-                        pageSize = if (shouldLoadAll) 0 else 50
+                        pageSize = if (shouldLoadAll) 0 else maxOf(50, snapshot.images.size)
                     )
-                } else {
-                    fileRepository.listFolder(currentPath, page = 1, pageSize = if (shouldLoadAll) 0 else 60)
+                    flatLocalStream -> fileRepository.listFlattenedMedia(
+                        scopePath = currentPath,
+                        page = 1,
+                        pageSize = targetFlatSize,
+                        forceRefresh = true
+                    )
+                    else -> fileRepository.listFolder(currentPath, page = 1, pageSize = targetFolderSize)
                 }
 
                 if (requestToken != navigationGeneration.get()) return@launch
+                hasCompletedInitialLoad = true
 
-                _uiState.update {
-                    it.copy(
+                _uiState.update { state ->
+                    val orderedImages = if (flatLocalStream) {
+                        contents.images
+                    } else {
+                        sortImages(contents.images, state.sortBy, state.sortOrder)
+                    }
+                    val computedPage = if (flatLocalStream) {
+                        ((orderedImages.size + 239) / 240).coerceAtLeast(1)
+                    } else 1
+                    state.copy(
                         isLoading = false,
-                        folders = contents.folders,
-                        images = sortImages(contents.images, it.sortBy, it.sortOrder),
-                        page = 1,
-                        hasMore = if (contents.pageSize <= 0) false else contents.images.size < contents.totalCount
+                        isLoadingMore = false,
+                        error = null,
+                        folders = if (flatLocalStream) emptyList() else contents.folders,
+                        images = orderedImages,
+                        page = computedPage,
+                        hasMore = if (contents.pageSize <= 0) false else orderedImages.size < contents.totalCount
                     )
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -533,7 +604,7 @@ class GalleryViewModel @Inject constructor(
             } catch (e: Exception) {
                 if (requestToken != navigationGeneration.get()) return@launch
                 _uiState.update {
-                    it.copy(isLoading = false, error = e.message)
+                    it.copy(isLoading = false, error = if (silent) it.error else e.message)
                 }
             }
         }
@@ -1414,11 +1485,12 @@ class GalleryViewModel @Inject constructor(
      * 设置视图模式
      */
     fun setViewMode(mode: ViewMode) {
-        val prevFlat = isFlatStreamMode(_uiState.value.viewMode)
-        val nextFlat = isFlatStreamMode(mode)
+        val state = _uiState.value
+        val prevFlat = shouldUseFlatLocalStream(state.currentPath, state.viewMode, state.includeSubfoldersInFolder)
+        val nextFlat = shouldUseFlatLocalStream(state.currentPath, mode, state.includeSubfoldersInFolder)
         _uiState.update { it.copy(viewMode = mode) }
         if (prevFlat != nextFlat) {
-            navigateTo(_uiState.value.currentPath, addToStack = false)
+            navigateTo(state.currentPath, addToStack = false)
         }
         viewModelScope.launch {
             try {

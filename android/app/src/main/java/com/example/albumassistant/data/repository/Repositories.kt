@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
@@ -39,24 +40,105 @@ sealed class MediaMutationEvent {
  */
 @Singleton
 class FileRepository @Inject constructor(
+    @dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context,
     private val localFileService: LocalFileService,
     private val alistService: AlistService,
     private val configRepository: ConfigRepository,
-    private val database: AppDatabase
+    private val database: AppDatabase,
+    private val privacyVaultService: PrivacyVaultService
 ) {
     private val resultDao = database.imageResultDao()
     private val gson = Gson()
+    private val repoScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private var mediaStoreDebounceJob: kotlinx.coroutines.Job? = null
+    private var globalMediaObserver: android.database.ContentObserver? = null
 
     private val _mediaEvents = MutableSharedFlow<MediaMutationEvent>(extraBufferCapacity = 64)
     val mediaEvents: SharedFlow<MediaMutationEvent> = _mediaEvents.asSharedFlow()
 
+    init {
+        // 1. 监听隐私空间所有变动（入舱 / 移出 / 临时显示 / 手动或倒计时收回 / 切换隔离模式），立即清缓存并广播刷新
+        repoScope.launch {
+            privacyVaultService.mutatedPathsFlow.collect { paths ->
+                evictImageCachesForPaths(paths)
+                notifyBatchChanged()
+            }
+        }
+        // 2. 注册全局防抖 MediaStore 监听器：相机拍照/截图/外部存图落盘后自动刷新相册，无需手动切换标签
+        registerGlobalMediaStoreObserver()
+    }
+
+    private fun registerGlobalMediaStoreObserver() {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            if (globalMediaObserver != null) return@post
+            val observer = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean, uri: android.net.Uri?) {
+                    super.onChange(selfChange, uri)
+                    mediaStoreDebounceJob?.cancel()
+                    mediaStoreDebounceJob = repoScope.launch {
+                        kotlinx.coroutines.delay(380L)
+                        cachedFlatScope = null
+                        cachedFlatEntries = emptyList()
+                        _mediaEvents.tryEmit(MediaMutationEvent.BatchChanged)
+                    }
+                }
+            }
+            runCatching {
+                context.contentResolver.registerContentObserver(
+                    android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    true,
+                    observer
+                )
+                context.contentResolver.registerContentObserver(
+                    android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    true,
+                    observer
+                )
+                globalMediaObserver = observer
+            }
+        }
+    }
+
+    private fun evictImageCachesForPaths(paths: Set<String>) {
+        if (paths.isEmpty()) return
+        runCatching {
+            val memCache = coil.Coil.imageLoader(context).memoryCache ?: return@runCatching
+            for (p in paths) {
+                assetCache.remove(p)
+                listOf(
+                    "grid_thumb:$p",
+                    "list_thumb:$p",
+                    "poster_full:$p",
+                    "poster_thumb:$p",
+                    "search_thumb:$p",
+                    "viewer_hd:$p",
+                    "viewer_thumb:$p",
+                    "tl_hero:$p",
+                    "tl_tile:$p",
+                    "tl_mini:$p",
+                    "tl_360:$p",
+                    "tl_440:$p",
+                    "tl_560:$p",
+                    "tl_720:$p",
+                    "tl_960:$p"
+                ).forEach { key ->
+                    memCache.remove(coil.memory.MemoryCache.Key(key))
+                }
+            }
+        }
+    }
+
     fun notifyMediaUpdated(path: String) {
         assetCache.remove(path)
+        cachedFlatScope = null
+        cachedFlatEntries = emptyList()
         _mediaEvents.tryEmit(MediaMutationEvent.Updated(path))
     }
 
     fun notifyBatchChanged() {
         assetCache.clear()
+        cachedFlatScope = null
+        cachedFlatEntries = emptyList()
         _mediaEvents.tryEmit(MediaMutationEvent.BatchChanged)
     }
     
@@ -171,10 +253,30 @@ class FileRepository @Inject constructor(
         forceRefresh: Boolean = false
     ): FolderContents = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val normScope = scopePath.trim().trimEnd('/')
+        val lockedPaths = privacyVaultService.activeLockedPaths()
         val allEntries = if (!forceRefresh && page > 1 && cachedFlatScope == normScope && cachedFlatEntries.isNotEmpty()) {
             cachedFlatEntries
         } else {
-            localFileService.queryAllMediaFlattened(scopePrefix = normScope).also {
+            val extraDirs = LinkedHashSet<String>()
+            runCatching {
+                val cfgRoot = configRepository.loadConfig().albumsRoot.trim()
+                if (cfgRoot.isNotEmpty() && !cfgRoot.startsWith("alist://")) extraDirs.add(cfgRoot)
+            }
+            extraDirs.addAll(privacyVaultService.restoredDirectories())
+            runCatching {
+                resultDao.getAllPaths().asSequence()
+                    .filter { !it.startsWith("alist://") }
+                    .map { it.substringBeforeLast('/', "") }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                    .take(64)
+                    .forEach { extraDirs.add(it) }
+            }
+            localFileService.queryAllMediaFlattened(
+                scopePrefix = normScope,
+                excludedPaths = lockedPaths,
+                extraScanDirs = extraDirs
+            ).also {
                 cachedFlatScope = normScope
                 cachedFlatEntries = it
             }
@@ -346,7 +448,8 @@ class FileRepository @Inject constructor(
             )
         }
         
-        val allImages = files.filter { !it.isDirectory && isImage(it.name) }
+        val lockedPaths = privacyVaultService.activeLockedPaths()
+        val allImages = files.filter { !it.isDirectory && isImage(it.name) && it.path.lowercase() !in lockedPaths }
         val totalImages = allImages.size
         
         // 如果指定了目标图片，计算它所在的页码，并加载之前的所有内容
@@ -477,7 +580,8 @@ class FileRepository @Inject constructor(
             )
         }
         
-        val allImages = files.filter { !it.isDirectory && isImage(it.name) }
+        val lockedPaths = privacyVaultService.activeLockedPaths()
+        val allImages = files.filter { !it.isDirectory && isImage(it.name) && it.path.lowercase() !in lockedPaths }
         val totalImages = allImages.size
         
         // 如果指定了目标图片，计算它所在的页码
@@ -1176,14 +1280,12 @@ class FileRepository @Inject constructor(
  */
 @Singleton
 class SearchRepository @Inject constructor(
-    private val database: AppDatabase
+    private val database: AppDatabase,
+    private val privacyVaultService: PrivacyVaultService
 ) {
     private val resultDao = database.imageResultDao()
     private val gson = Gson()
     
-    /**
-     * 搜索图片
-     */
     /**
      * 搜索图片
      */
@@ -1196,9 +1298,11 @@ class SearchRepository @Inject constructor(
         nsfwThreshold: Float = 0.7f,
         viewerBackground: String = "white"
     ): SearchResult = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val lockedPaths = privacyVaultService.activeLockedPaths()
         fun parseRawTags(entity: ImageResultEntity): List<String> = parseTagsJsonFast(entity.tagsJson)
         fun passesQuickFilter(entity: ImageResultEntity, rawTags: List<String>): Boolean {
             if (entity.status == "cleared") return false
+            if (entity.imagePath.lowercase() in lockedPaths) return false
             return matchesQuickFilter(
                 mode = filterMode,
                 path = entity.imagePath,
@@ -1359,10 +1463,20 @@ class SearchRepository @Inject constructor(
     }
     
     /**
-     * 获取随机图片 (用于搜索页空闲轮播)
+     * 获取随机图片 (用于搜索页空闲轮播，自动排除隐私空间已锁定条目与失效本地路径)
      */
     suspend fun getRandomImages(limit: Int = 20): List<ImageAsset> {
-        return resultDao.getRandomImages(limit).map { it.toImageAsset() }
+        val lockedPaths = privacyVaultService.activeLockedPaths()
+        val fetchLimit = (limit * 2).coerceAtLeast(limit + 12)
+        return resultDao.getRandomImages(fetchLimit)
+            .asSequence()
+            .filter { entity ->
+                entity.imagePath.lowercase() !in lockedPaths &&
+                    (entity.imagePath.startsWith("alist://") || java.io.File(entity.imagePath).isFile)
+            }
+            .take(limit)
+            .map { it.toImageAsset() }
+            .toList()
     }
     
     /**

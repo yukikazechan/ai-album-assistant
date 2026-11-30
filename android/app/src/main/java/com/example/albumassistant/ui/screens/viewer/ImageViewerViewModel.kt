@@ -348,9 +348,9 @@ class ImageViewerViewModel @Inject constructor(
         }
     }
 
-    fun toggleViewerBackground() {
-        val currentBg = _uiState.value.viewerBackground
-        val newBg = if (currentBg == "white") "black" else "white"
+    fun toggleViewerBackground(isCurrentlyDark: Boolean? = null) {
+        val currentIsDark = isCurrentlyDark ?: _uiState.value.viewerBackground.equals("black", ignoreCase = true)
+        val newBg = if (currentIsDark) "white" else "black"
         setViewerBackground(newBg)
     }
 

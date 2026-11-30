@@ -313,9 +313,9 @@ class SearchViewModel @Inject constructor(
         _uiState.update { it.copy(showNsfw = !it.showNsfw) }
     }
 
-    fun toggleViewerBackground() {
-        val current = _uiState.value.viewerBackground
-        val next = if (current.equals("black", ignoreCase = true)) "white" else "black"
+    fun toggleViewerBackground(isCurrentlyDark: Boolean? = null) {
+        val currentIsDark = isCurrentlyDark ?: _uiState.value.viewerBackground.equals("black", ignoreCase = true)
+        val next = if (currentIsDark) "white" else "black"
         configRepository.updateThemeOptimistically(viewerBackground = next)
         _uiState.update { it.copy(viewerBackground = next) }
         viewModelScope.launch {
