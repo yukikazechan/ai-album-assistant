@@ -188,4 +188,51 @@ class V301FixesTest {
         // 4. 空列表返回 null
         assertNull(LocalOnnxClassifierService.resolveBestNsfwScreenerPackage(emptyList(), preferredId = null, activeAppOnnxId = null))
     }
+
+    @Test
+    fun legacyR8ObfuscatedVaultIndexWithoutSavedTagsParsesWithoutNpe() {
+        // 模拟 v3.0.0 Release 版 R8 混淆后写入的 vault_index.json（键名 a..j，无 savedTags / n）
+        val legacyJson = """
+            [
+              {
+                "a": "entry-legacy-1",
+                "b": "/storage/emulated/0/Download/s3.png",
+                "c": "entry-legacy-1.png.vault",
+                "d": "s3.png",
+                "e": 0.96,
+                "f": 1795900000000,
+                "g": "isolate",
+                "h": 0,
+                "i": 204800,
+                "j": 1795800000000
+              },
+              {
+                "id": "entry-new-missing-tags",
+                "originalPath": "/storage/emulated/0/DCIM/Camera/p.avif",
+                "vaultFileName": "p.avif.vault",
+                "displayName": "p.avif",
+                "nsfwScore": 0.88,
+                "quarantinedAtMs": 1795950000000
+              }
+            ]
+        """.trimIndent()
+
+        val parsed = PrivacyVaultService.parseEntries(legacyJson)
+        assertEquals(2, parsed.size)
+
+        val first = parsed[0]
+        assertEquals("entry-legacy-1", first.id)
+        assertEquals("/storage/emulated/0/Download/s3.png", first.originalPath)
+        assertEquals("entry-legacy-1.png.vault", first.vaultFileName)
+        assertEquals("s3.png", first.displayName)
+        assertTrue(first.savedTags.isEmpty())
+        assertTrue(first.safeSavedTags.isEmpty())
+        assertNull(PrivacyVaultViewModel.resolveEntryLabel(first, null))
+
+        val second = parsed[1]
+        assertEquals("entry-new-missing-tags", second.id)
+        assertEquals(VaultIsolationMode.SEAMLESS_ISOLATION.key, second.isolationMode)
+        assertTrue(second.safeSavedTags.isEmpty())
+        assertNull(PrivacyVaultViewModel.resolveEntryLabel(second, null))
+    }
 }

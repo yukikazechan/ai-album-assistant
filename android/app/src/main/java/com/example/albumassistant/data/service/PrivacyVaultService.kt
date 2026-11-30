@@ -19,6 +19,7 @@ import com.example.albumassistant.data.local.AppDatabase
 import com.example.albumassistant.data.local.entity.ImageResultEntity
 import com.example.albumassistant.data.repository.ConfigRepository
 import com.google.gson.Gson
+import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -83,24 +84,64 @@ enum class PhantomTankHidePolicy(val key: String) {
 }
 
 data class VaultEntry(
+    @SerializedName(value = "id", alternate = ["a"])
     val id: String,
+    @SerializedName(value = "originalPath", alternate = ["b"])
     val originalPath: String,
+    @SerializedName(value = "vaultFileName", alternate = ["c"])
     val vaultFileName: String,
+    @SerializedName(value = "displayName", alternate = ["d"])
     val displayName: String,
+    @SerializedName(value = "nsfwScore", alternate = ["e"])
     val nsfwScore: Float,
+    @SerializedName(value = "quarantinedAtMs", alternate = ["f"])
     val quarantinedAtMs: Long,
+    @SerializedName(value = "isolationMode", alternate = ["g"])
     val isolationMode: String = VaultIsolationMode.SEAMLESS_ISOLATION.key,
+    @SerializedName(value = "tempUnfrozenUntilMs", alternate = ["h"])
     val tempUnfrozenUntilMs: Long = 0L,
+    @SerializedName(value = "originalSize", alternate = ["i"])
     val originalSize: Long = 0L,
+    @SerializedName(value = "originalModifiedMs", alternate = ["j"])
     val originalModifiedMs: Long = 0L,
-    // v3.0.1 增量兼容字段：真实拍摄/创建时间 + AI 分析元数据快照（旧 JSON 缺失时安全取默认值）
+    // v3.0.1 增量兼容字段：真实拍摄/创建时间 + AI 分析元数据快照（alternate 兼容历史 R8 混淆键名 a..p）
+    @SerializedName(value = "originalDateTakenMs", alternate = ["k"])
     val originalDateTakenMs: Long = 0L,
+    @SerializedName(value = "savedCategory", alternate = ["l"])
     val savedCategory: String? = null,
+    @SerializedName(value = "savedSubcategory", alternate = ["m"])
     val savedSubcategory: String? = null,
+    @SerializedName(value = "savedTags", alternate = ["n"])
     val savedTags: List<String> = emptyList(),
+    @SerializedName(value = "savedDescription", alternate = ["o"])
     val savedDescription: String? = null,
+    @SerializedName(value = "savedMd5", alternate = ["p"])
     val savedMd5: String? = null
 ) {
+    /** Gson 反射反序列化旧 JSON 缺失字段时会绕过默认参数写入 null，统一用此安全视图防 NPE */
+    val safeSavedTags: List<String>
+        get() = @Suppress("USELESS_ELVIS") ((savedTags as List<String>?)?.filterNotNull().orEmpty())
+
+    /** 反序列化后清洗所有非空字段，彻底杜绝历史 JSON 缺字段引起的运行时 NPE */
+    fun sanitized(): VaultEntry? {
+        val safeId = @Suppress("USELESS_ELVIS") (id as String?)?.trim().orEmpty()
+        val safeOriginalPath = @Suppress("USELESS_ELVIS") (originalPath as String?)?.trim().orEmpty()
+        val safeVaultFileName = @Suppress("USELESS_ELVIS") (vaultFileName as String?)?.trim().orEmpty()
+        if (safeId.isEmpty() || safeOriginalPath.isEmpty() || safeVaultFileName.isEmpty()) return null
+        val safeDisplayName = @Suppress("USELESS_ELVIS") (displayName as String?)?.takeIf { it.isNotBlank() }
+            ?: safeOriginalPath.substringAfterLast('/')
+        val safeIsolation = @Suppress("USELESS_ELVIS") (isolationMode as String?)?.takeIf { it.isNotBlank() }
+            ?: VaultIsolationMode.SEAMLESS_ISOLATION.key
+        return copy(
+            id = safeId,
+            originalPath = safeOriginalPath,
+            vaultFileName = safeVaultFileName,
+            displayName = safeDisplayName,
+            isolationMode = safeIsolation,
+            savedTags = safeSavedTags
+        )
+    }
+
     fun isTemporarilyUnfrozen(nowMs: Long = System.currentTimeMillis()): Boolean =
         tempUnfrozenUntilMs > nowMs
 
@@ -172,13 +213,16 @@ class PrivacyVaultService @Inject constructor(
         private val stringListType = object : TypeToken<List<String>>() {}.type
 
         /** 纯 Kotlin 清单序列化（便于 JVM 单测） */
-        fun serializeEntries(entries: List<VaultEntry>): String = gson.toJson(entries, entryListType)
+        fun serializeEntries(entries: List<VaultEntry>): String =
+            gson.toJson(entries.mapNotNull { it.sanitized() })
 
-        /** 纯 Kotlin 清单反序列化（便于 JVM 单测） */
+        /** 纯 Kotlin 清单反序列化（Array 类型防 R8 泛型擦除 + 全字段空安全自愈清洗，兼容 v3.0.0 历史索引） */
         fun parseEntries(json: String?): List<VaultEntry> {
             if (json.isNullOrBlank()) return emptyList()
             return runCatching {
-                gson.fromJson<List<VaultEntry>>(json, entryListType).orEmpty()
+                gson.fromJson(json, Array<VaultEntry>::class.java)
+                    ?.mapNotNull { it?.sanitized() }
+                    .orEmpty()
             }.getOrDefault(emptyList())
         }
 
@@ -884,7 +928,7 @@ class PrivacyVaultService @Inject constructor(
     private fun parseTagsJson(tagsJson: String?): List<String> {
         if (tagsJson.isNullOrBlank()) return emptyList()
         return runCatching {
-            gson.fromJson<List<String>>(tagsJson, stringListType).orEmpty()
+            gson.fromJson(tagsJson, Array<String>::class.java)?.filterNotNull().orEmpty()
         }.getOrDefault(emptyList())
     }
 
@@ -931,8 +975,9 @@ class PrivacyVaultService @Inject constructor(
     }
 
     private suspend fun restoreMetadataSnapshotIfMissingLocked(entry: VaultEntry) {
+        val safeTags = entry.safeSavedTags
         val hasSnapshot = !entry.savedCategory.isNullOrBlank() ||
-            entry.savedTags.isNotEmpty() ||
+            safeTags.isNotEmpty() ||
             !entry.savedDescription.isNullOrBlank()
         if (!hasSnapshot) return
         val dao = database.imageResultDao()
@@ -948,7 +993,7 @@ class PrivacyVaultService @Inject constructor(
                     processedAt = System.currentTimeMillis().toString(),
                     category = entry.savedCategory ?: "未分类",
                     subcategory = entry.savedSubcategory,
-                    tagsJson = gson.toJson(entry.savedTags),
+                    tagsJson = gson.toJson(safeTags),
                     description = entry.savedDescription,
                     confidence = 1f,
                     nsfw = entry.nsfwScore,

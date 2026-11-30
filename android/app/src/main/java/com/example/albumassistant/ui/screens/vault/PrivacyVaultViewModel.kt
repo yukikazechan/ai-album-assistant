@@ -81,7 +81,7 @@ class PrivacyVaultViewModel @Inject constructor(
             if (roomEntity != null && (!roomEntity.category.isNullOrBlank() || !roomEntity.tagsJson.isNullOrBlank() || !roomEntity.description.isNullOrBlank())) {
                 val parsedTags = runCatching {
                     if (roomEntity.tagsJson.isNullOrBlank()) emptyList()
-                    else gson.fromJson<List<String>>(roomEntity.tagsJson, stringListType).orEmpty()
+                    else gson.fromJson(roomEntity.tagsJson, Array<String>::class.java)?.filterNotNull().orEmpty()
                 }.getOrDefault(emptyList())
                 return ImageLabel(
                     category = roomEntity.category ?: "未分类",
@@ -92,11 +92,12 @@ class PrivacyVaultViewModel @Inject constructor(
                     nsfw = roomEntity.nsfw ?: entry.nsfwScore
                 )
             }
-            if (!entry.savedCategory.isNullOrBlank() || entry.savedTags.isNotEmpty() || !entry.savedDescription.isNullOrBlank()) {
+            val safeTags = entry.safeSavedTags
+            if (!entry.savedCategory.isNullOrBlank() || safeTags.isNotEmpty() || !entry.savedDescription.isNullOrBlank()) {
                 return ImageLabel(
                     category = entry.savedCategory ?: "未分类",
                     subcategory = entry.savedSubcategory,
-                    tags = entry.savedTags,
+                    tags = safeTags,
                     description = entry.savedDescription,
                     confidence = 1f,
                     nsfw = entry.nsfwScore
@@ -188,24 +189,29 @@ class PrivacyVaultViewModel @Inject constructor(
         }
         viewModelScope.launch {
             val resolvedMap = withContext(Dispatchers.IO) {
-                val dao = database.imageResultDao()
-                val byPath = HashMap<String, ImageResultEntity>(entries.size)
-                entries.map { it.originalPath }.distinct().chunked(400).forEach { chunk ->
-                    runCatching { dao.getByPaths(chunk) }.getOrDefault(emptyList()).forEach { row ->
-                        byPath[row.imagePath] = row
+                runCatching {
+                    val dao = database.imageResultDao()
+                    val byPath = HashMap<String, ImageResultEntity>(entries.size)
+                    entries.mapNotNull { it.originalPath.takeIf { p -> p.isNotBlank() } }
+                        .distinct()
+                        .chunked(400)
+                        .forEach { chunk ->
+                            runCatching { dao.getByPaths(chunk) }.getOrDefault(emptyList()).forEach { row ->
+                                byPath[row.imagePath] = row
+                            }
+                        }
+                    val out = HashMap<String, ImageLabel>(entries.size)
+                    for (entry in entries) {
+                        var roomRow = byPath[entry.originalPath]
+                        if (roomRow == null && !entry.savedMd5.isNullOrBlank()) {
+                            roomRow = runCatching { dao.getResultsByMd5(entry.savedMd5).firstOrNull() }.getOrNull()
+                        }
+                        runCatching { resolveEntryLabel(entry, roomRow) }.getOrNull()?.let { label ->
+                            out[entry.id] = label
+                        }
                     }
-                }
-                val out = HashMap<String, ImageLabel>(entries.size)
-                for (entry in entries) {
-                    var roomRow = byPath[entry.originalPath]
-                    if (roomRow == null && !entry.savedMd5.isNullOrBlank()) {
-                        roomRow = runCatching { dao.getResultsByMd5(entry.savedMd5).firstOrNull() }.getOrNull()
-                    }
-                    resolveEntryLabel(entry, roomRow)?.let { label ->
-                        out[entry.id] = label
-                    }
-                }
-                out
+                    out
+                }.getOrDefault(emptyMap())
             }
             _uiState.update { it.copy(labelsByEntryId = resolvedMap) }
         }

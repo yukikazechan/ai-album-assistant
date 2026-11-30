@@ -77,6 +77,11 @@
 -keep class com.example.albumassistant.data.service.BatchConvertSummary { *; }
 -keep class com.example.albumassistant.data.service.AnimatedImageTranscoder { *; }
 -keep class com.example.albumassistant.data.service.TwoStageFusionHelper { *; }
+-keep class com.example.albumassistant.data.service.VaultEntry { *; }
+-keep class com.example.albumassistant.data.service.VaultIsolationMode { *; }
+-keep class com.example.albumassistant.data.service.PhantomTankHidePolicy { *; }
+-keep class com.example.albumassistant.data.service.PrivacyShieldConfig { *; }
+-keep class com.example.albumassistant.data.service.FastScreenLogEntry { *; }
 -keep class com.example.albumassistant.data.local.entity.** { *; }
 
 # Native JPEG XL & AVIF/HEIF (JNI bindings & custom exceptions)

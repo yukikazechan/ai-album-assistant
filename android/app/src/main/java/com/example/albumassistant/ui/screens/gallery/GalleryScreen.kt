@@ -178,14 +178,29 @@ fun GalleryScreen(
         )
     }
     var lastPhotoStreamMode by remember { mutableStateOf(ViewMode.TIMELINE) }
-    var lastFolderBrowseMode by remember { mutableStateOf(ViewMode.GRID) }
-    androidx.compose.runtime.LaunchedEffect(uiState.viewMode) {
-        if (uiState.viewMode == ViewMode.TIMELINE || uiState.viewMode == ViewMode.WATERFALL) {
-            lastPhotoStreamMode = uiState.viewMode
+    var lastFolderBrowseMode by remember { mutableStateOf(ViewMode.GALLERY) }
+    var prevGalleryPath by remember { mutableStateOf(uiState.currentPath) }
+    androidx.compose.runtime.LaunchedEffect(uiState.viewMode, uiState.currentPath) {
+        if (uiState.currentPath.isEmpty()) {
+            // 从子目录返回根目录时，若此前在子目录切过时间轴/瀑布流，自动回到「文件夹」Tab，不意外跳去「照片」全库流
+            if (prevGalleryPath.isNotEmpty() &&
+                (uiState.viewMode == ViewMode.TIMELINE || uiState.viewMode == ViewMode.WATERFALL)
+            ) {
+                viewModel.setViewMode(lastFolderBrowseMode)
+            } else if (uiState.viewMode == ViewMode.TIMELINE || uiState.viewMode == ViewMode.WATERFALL) {
+                lastPhotoStreamMode = uiState.viewMode
+            } else {
+                lastFolderBrowseMode = if (uiState.viewMode == ViewMode.LIST) ViewMode.LIST else ViewMode.GALLERY
+            }
         } else {
-            lastFolderBrowseMode = uiState.viewMode
+            if (uiState.viewMode == ViewMode.LIST || uiState.viewMode == ViewMode.GALLERY || uiState.viewMode == ViewMode.GRID) {
+                lastFolderBrowseMode = if (uiState.viewMode == ViewMode.LIST) ViewMode.LIST else ViewMode.GALLERY
+            }
         }
+        prevGalleryPath = uiState.currentPath
     }
+
+    var showViewModeMenu by remember { mutableStateOf(false) }
 
     var folderImmersiveEnabled by androidx.compose.runtime.saveable.rememberSaveable {
         mutableStateOf(displayPreferences.getBoolean("folder_immersive_enabled", true))
@@ -483,7 +498,7 @@ fun GalleryScreen(
         }
     }
 
-    val anyOverlayOpen = showMenu || showJumpDialog || showClassifyDialog || showDeleteDialog ||
+    val anyOverlayOpen = showMenu || showViewModeMenu || showJumpDialog || showClassifyDialog || showDeleteDialog ||
         showClearCurrentPathDialog || showClearSelectionDialog ||
         uiState.showCrossFolderSheet || uiState.showCrossFolderTagSheet || uiState.showFolderConvertSheet
 
@@ -715,19 +730,23 @@ fun GalleryScreen(
                                 }
                             } else {
                                 val isPhotoStream = uiState.viewMode == ViewMode.TIMELINE || uiState.viewMode == ViewMode.WATERFALL
-                                val viewIcon = when (uiState.viewMode) {
+                                val isPureFolderDir = isInSubfolder && uiState.images.isEmpty() && uiState.folders.isNotEmpty()
+                                val normalizedMode = when {
+                                    isPureFolderDir && isPhotoStream -> ViewMode.GALLERY
+                                    uiState.viewMode == ViewMode.GRID -> ViewMode.GALLERY
+                                    else -> uiState.viewMode
+                                }
+                                val viewIcon = when (normalizedMode) {
                                     ViewMode.TIMELINE -> Icons.Default.DateRange
                                     ViewMode.WATERFALL -> Icons.Default.Dashboard
-                                    ViewMode.GRID -> Icons.Default.GridView
-                                    ViewMode.GALLERY -> Icons.Default.Image
                                     ViewMode.LIST -> Icons.AutoMirrored.Filled.ViewList
+                                    ViewMode.GRID, ViewMode.GALLERY -> Icons.Default.GridView
                                 }
-                                val viewDesc = when (uiState.viewMode) {
+                                val viewDesc = when (normalizedMode) {
                                     ViewMode.TIMELINE -> if (isEnTop) "Timeline" else "时间轴"
                                     ViewMode.WATERFALL -> if (isEnTop) "Waterfall" else "瀑布流"
-                                    ViewMode.GRID -> if (isEnTop) "Grid" else "网格"
-                                    ViewMode.GALLERY -> if (isEnTop) "Wall" else "图墙"
                                     ViewMode.LIST -> if (isEnTop) "List" else "列表"
+                                    ViewMode.GRID, ViewMode.GALLERY -> if (isEnTop) "Grid" else "宫格"
                                 }
 
                                 Surface(
@@ -768,40 +787,83 @@ fun GalleryScreen(
                                                 )
                                             }
                                         }
-                                        // 单击直接切换视图：根目录照片流 时间轴↔瀑布流；根目录文件夹 网格→图墙→列表；目录内 网格→图墙→瀑布流→时间轴→列表
-                                        Box(
-                                            modifier = Modifier
-                                                .size(34.dp)
-                                                .clip(CircleShape)
-                                                .clickable {
-                                                    val next = if (!isInSubfolder && isPhotoStream) {
-                                                        if (uiState.viewMode == ViewMode.TIMELINE) ViewMode.WATERFALL else ViewMode.TIMELINE
-                                                    } else if (isInSubfolder) {
-                                                        when (uiState.viewMode) {
-                                                            ViewMode.GRID -> ViewMode.GALLERY
-                                                            ViewMode.GALLERY -> ViewMode.WATERFALL
-                                                            ViewMode.WATERFALL -> ViewMode.TIMELINE
-                                                            ViewMode.TIMELINE -> ViewMode.LIST
-                                                            ViewMode.LIST -> ViewMode.GRID
+                                        // 精简视图切换：
+                                        // - 根目录「照片」：时间轴 ↔ 瀑布流（2 选 1 秒切）
+                                        // - 根目录「文件夹」或纯目录层：宫格 ↔ 列表（2 选 1 秒切）
+                                        // - 含图片的子目录：弹出带文字的小菜单一步直选（宫格 / 瀑布流 / 时间轴 / 列表），告别 5 组盲切
+                                        Box {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .clip(CircleShape)
+                                                    .clickable {
+                                                        if (!isInSubfolder && isPhotoStream) {
+                                                            viewModel.setViewMode(
+                                                                if (normalizedMode == ViewMode.TIMELINE) ViewMode.WATERFALL else ViewMode.TIMELINE
+                                                            )
+                                                        } else if (!isInSubfolder || isPureFolderDir) {
+                                                            viewModel.setViewMode(
+                                                                if (normalizedMode == ViewMode.LIST) ViewMode.GALLERY else ViewMode.LIST
+                                                            )
+                                                        } else {
+                                                            showViewModeMenu = true
                                                         }
-                                                    } else {
-                                                        when (uiState.viewMode) {
-                                                            ViewMode.GRID -> ViewMode.GALLERY
-                                                            ViewMode.GALLERY -> ViewMode.LIST
-                                                            else -> ViewMode.GRID
+                                                        lastImmersiveWakeMs = System.currentTimeMillis()
+                                                    },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    viewIcon,
+                                                    contentDescription = viewDesc,
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(17.dp)
+                                                )
+                                            }
+                                            androidx.compose.material3.DropdownMenu(
+                                                expanded = showViewModeMenu,
+                                                onDismissRequest = { showViewModeMenu = false }
+                                            ) {
+                                                listOf(
+                                                    Triple(ViewMode.GALLERY, Icons.Default.GridView, if (isEnTop) "Grid" else "宫格"),
+                                                    Triple(ViewMode.WATERFALL, Icons.Default.Dashboard, if (isEnTop) "Waterfall" else "瀑布流"),
+                                                    Triple(ViewMode.TIMELINE, Icons.Default.DateRange, if (isEnTop) "Timeline" else "时间轴"),
+                                                    Triple(ViewMode.LIST, Icons.AutoMirrored.Filled.ViewList, if (isEnTop) "List" else "列表")
+                                                ).forEach { (mode, icon, label) ->
+                                                    val active = normalizedMode == mode
+                                                    androidx.compose.material3.DropdownMenuItem(
+                                                        text = {
+                                                            Text(
+                                                                text = label,
+                                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                                                color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                                            )
+                                                        },
+                                                        leadingIcon = {
+                                                            Icon(
+                                                                imageVector = icon,
+                                                                contentDescription = null,
+                                                                tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                                modifier = Modifier.size(18.dp)
+                                                            )
+                                                        },
+                                                        trailingIcon = if (active) {
+                                                            {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.CheckCircle,
+                                                                    contentDescription = null,
+                                                                    tint = MaterialTheme.colorScheme.primary,
+                                                                    modifier = Modifier.size(16.dp)
+                                                                )
+                                                            }
+                                                        } else null,
+                                                        onClick = {
+                                                            showViewModeMenu = false
+                                                            viewModel.setViewMode(mode)
+                                                            lastImmersiveWakeMs = System.currentTimeMillis()
                                                         }
-                                                    }
-                                                    viewModel.setViewMode(next)
-                                                    lastImmersiveWakeMs = System.currentTimeMillis()
-                                                },
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                viewIcon,
-                                                contentDescription = viewDesc,
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(17.dp)
-                                            )
+                                                    )
+                                                }
+                                            }
                                         }
                                         Box {
                                             Box(
@@ -1701,9 +1763,13 @@ fun GalleryScreen(
     }
 
     if (showMenu && useBottomSheetMenu) {
+        val isPureFolderMenuDir = isInSubfolder && uiState.images.isEmpty() && uiState.folders.isNotEmpty()
         GalleryMoreActionsBottomSheet(
             isDark = com.example.albumassistant.ui.theme.LocalIsDarkCanvas.current,
             viewMode = uiState.viewMode,
+            isInSubfolder = isInSubfolder,
+            isPhotoStreamRoot = !isInSubfolder && isPhotoStreamMode,
+            isPureFolderDir = isPureFolderMenuDir,
             gridColumns = gridColumnCount,
             onSelectViewMode = { mode ->
                 showMenu = false
@@ -1825,6 +1891,9 @@ fun GalleryScreen(
 private fun GalleryMoreActionsBottomSheet(
     isDark: Boolean,
     viewMode: ViewMode,
+    isInSubfolder: Boolean,
+    isPhotoStreamRoot: Boolean,
+    isPureFolderDir: Boolean,
     gridColumns: Int,
     onSelectViewMode: (ViewMode) -> Unit,
     onSelectColumns: (Int) -> Unit,
@@ -1927,7 +1996,28 @@ private fun GalleryMoreActionsBottomSheet(
                 )
             }
 
-            // 视图切换（单行 5 枚紧凑芯片，无下拉菜单）
+            // 视图切换（按当前页面场景只展示有意义的精简视图，彻底告别 5 组混排）
+            val normalizedSheetMode = when {
+                isPureFolderDir && (viewMode == ViewMode.TIMELINE || viewMode == ViewMode.WATERFALL) -> ViewMode.GALLERY
+                viewMode == ViewMode.GRID -> ViewMode.GALLERY
+                else -> viewMode
+            }
+            val viewOptions = when {
+                isPhotoStreamRoot -> listOf(
+                    ViewMode.TIMELINE to (if (isEnSheet) "Timeline" else "时间轴"),
+                    ViewMode.WATERFALL to (if (isEnSheet) "Waterfall" else "瀑布流")
+                )
+                !isInSubfolder || isPureFolderDir -> listOf(
+                    ViewMode.GALLERY to (if (isEnSheet) "Grid" else "宫格"),
+                    ViewMode.LIST to (if (isEnSheet) "List" else "列表")
+                )
+                else -> listOf(
+                    ViewMode.GALLERY to (if (isEnSheet) "Grid" else "宫格"),
+                    ViewMode.WATERFALL to (if (isEnSheet) "Waterfall" else "瀑布流"),
+                    ViewMode.TIMELINE to (if (isEnSheet) "Timeline" else "时间轴"),
+                    ViewMode.LIST to (if (isEnSheet) "List" else "列表")
+                )
+            }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     text = if (isEnSheet) "View" else "视图",
@@ -1938,14 +2028,8 @@ private fun GalleryMoreActionsBottomSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf(
-                        ViewMode.TIMELINE to (if (isEnSheet) "Timeline" else "时间轴"),
-                        ViewMode.WATERFALL to (if (isEnSheet) "Flow" else "瀑布流"),
-                        ViewMode.GRID to (if (isEnSheet) "Grid" else "网格"),
-                        ViewMode.GALLERY to (if (isEnSheet) "Wall" else "图墙"),
-                        ViewMode.LIST to (if (isEnSheet) "List" else "列表")
-                    ).forEach { (mode, label) ->
-                        val active = viewMode == mode
+                    viewOptions.forEach { (mode, label) ->
+                        val active = normalizedSheetMode == mode
                         Surface(
                             onClick = { onSelectViewMode(mode) },
                             modifier = Modifier.weight(1f),
@@ -1970,7 +2054,7 @@ private fun GalleryMoreActionsBottomSheet(
                         }
                     }
                 }
-                if (viewMode != ViewMode.LIST) {
+                if (normalizedSheetMode != ViewMode.LIST) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2333,7 +2417,13 @@ private fun GalleryContent(
             if (targetIndex >= 0) {
                 // 等待布局稳定后再滚动
                 kotlinx.coroutines.delay(300)
-                when (viewMode) {
+                val scrollViewMode = when {
+                    folders.isNotEmpty() && images.isEmpty() &&
+                        (viewMode == ViewMode.TIMELINE || viewMode == ViewMode.WATERFALL) -> ViewMode.GALLERY
+                    viewMode == ViewMode.GRID -> ViewMode.GALLERY
+                    else -> viewMode
+                }
+                when (scrollViewMode) {
                     ViewMode.TIMELINE -> {
                         val gridIndex = folders.size + targetIndex
                         gridState.animateScrollToItem(gridIndex)
@@ -2376,7 +2466,17 @@ private fun GalleryContent(
         // 只能依靠 key。
     }
 
-    when (viewMode) {
+    // 视图模式统一规整：
+    // 1. 纯文件夹目录（无直属图片）遇到时间轴/瀑布流自动以标准多列宫格渲染，彻底避免空屏横条；
+    // 2. 历史残留的 GRID 统一收敛到高密度现代「宫格 (GALLERY)」，消除「网格 vs 图墙」重复。
+    val effectiveViewMode = when {
+        folders.isNotEmpty() && images.isEmpty() &&
+            (viewMode == ViewMode.TIMELINE || viewMode == ViewMode.WATERFALL) -> ViewMode.GALLERY
+        viewMode == ViewMode.GRID -> ViewMode.GALLERY
+        else -> viewMode
+    }
+
+    when (effectiveViewMode) {
         ViewMode.TIMELINE -> {
             GalleryTimelineView(
                 folders = folders,
