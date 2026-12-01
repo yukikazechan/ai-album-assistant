@@ -12,10 +12,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -25,13 +27,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Tune
@@ -40,6 +45,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -363,12 +369,14 @@ fun AlistAutoSyncBottomSheet(
     onSyncNow: () -> Unit,
     onStopSync: () -> Unit,
     onMeasureRemoteUsage: () -> Unit,
+    onSyncBackFromCloud: (downloadMissingMedia: Boolean) -> Unit,
     onClearLedger: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var remoteRootInput by remember(config.remoteRootPath) { mutableStateOf(config.remoteRootPath) }
     var deviceNameInput by remember(config.deviceFolderName) { mutableStateOf(config.deviceFolderName) }
     var showClearLedgerConfirm by remember { mutableStateOf(false) }
+    var showFolderPickerDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         onRefreshMetadata()
@@ -715,54 +723,132 @@ fun AlistAutoSyncBottomSheet(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-            // 3. 选择要同步的本机相册目录
+            // 3. 紧凑型本机相册同步范围卡片（点选弹出独立搜索多选窗，避免页面被几十个目录撑得过长）
             Text(
-                text = if (isEnglish) "Local Folders to Sync" else "要同步的本机相册目录",
+                text = if (isEnglish) "Local Folders to Sync" else "要同步的本机相册范围",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
 
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+            val selectedFolderInfos = remember(config.selectedLocalDirs, localFolders) {
+                if (config.selectedLocalDirs.isEmpty()) emptyList()
+                else localFolders.filter { folder ->
+                    config.selectedLocalDirs.any { it.equals(folder.path, ignoreCase = true) }
+                }
+            }
+            val selectedItemsCount = selectedFolderInfos.sumOf { it.itemCount }
+            val selectedTotalBytes = selectedFolderInfos.sumOf { it.totalBytes }
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showFolderPickerDialog = true }
             ) {
-                FilterChip(
-                    selected = config.selectedLocalDirs.isEmpty(),
-                    onClick = { onUpdateConfig { it.copy(selectedLocalDirs = emptyList()) } },
-                    label = { Text(if (isEnglish) "All Standard Albums" else "全部标准相册 (DCIM/Pictures/Movies)") }
-                )
-                localFolders.forEach { folder ->
-                    val isSelected = config.selectedLocalDirs.any { it.equals(folder.path, ignoreCase = true) }
-                    FilterChip(
-                        selected = isSelected,
-                        onClick = {
-                            onUpdateConfig { cur ->
-                                val next = cur.selectedLocalDirs.toMutableList()
-                                val existingIdx = next.indexOfFirst { it.equals(folder.path, ignoreCase = true) }
-                                if (existingIdx >= 0) {
-                                    next.removeAt(existingIdx)
-                                } else {
-                                    next.add(folder.path)
-                                }
-                                cur.copy(selectedLocalDirs = next)
-                            }
-                        },
-                        label = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "${folder.displayName} (${folder.itemCount} · ${AlistAutoSyncService.formatStorageBytes(folder.totalBytes)})",
+                                text = if (config.selectedLocalDirs.isEmpty()) {
+                                    if (isEnglish) "All Standard Albums" else "全部标准相册 (DCIM / Pictures / Movies)"
+                                } else {
+                                    if (isEnglish) {
+                                        "${config.selectedLocalDirs.size} folder(s) selected"
+                                    } else {
+                                        "已指定 ${config.selectedLocalDirs.size} 个相册目录"
+                                    }
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (config.selectedLocalDirs.isEmpty()) {
+                                    if (isEnglish) {
+                                        "${localFolders.size} albums discovered · ${runtimeState.localScopeTotalCount} items"
+                                    } else {
+                                        "已扫描 ${localFolders.size} 个本地目录 · 共 ${runtimeState.localScopeTotalCount} 项"
+                                    }
+                                } else {
+                                    if (isEnglish) {
+                                        "$selectedItemsCount items · ${AlistAutoSyncService.formatStorageBytes(selectedTotalBytes)}"
+                                    } else {
+                                        "共 $selectedItemsCount 项 · ${AlistAutoSyncService.formatStorageBytes(selectedTotalBytes)}"
+                                    }
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                    )
+                        OutlinedButton(
+                            onClick = { showFolderPickerDialog = true },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = if (isEnglish) "Choose" else "选择相册",
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    if (config.selectedLocalDirs.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val previewList = if (selectedFolderInfos.isNotEmpty()) {
+                                selectedFolderInfos.take(3).map { it.displayName }
+                            } else {
+                                config.selectedLocalDirs.take(3).map { it.substringAfterLast('/') }
+                            }
+                            previewList.forEach { name ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                                ) {
+                                    Text(
+                                        text = name,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            if (config.selectedLocalDirs.size > 3) {
+                                Text(
+                                    text = "+${config.selectedLocalDirs.size - 3}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-            // 4. 自动同步策略开关
+            // 4. 自动同步策略与标签双向同步
             Text(
-                text = if (isEnglish) "Auto-Sync Rules" else "自动同步策略",
+                text = if (isEnglish) "Auto-Sync & Tag Rules" else "自动同步策略与标签联动",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
@@ -772,6 +858,12 @@ fun AlistAutoSyncBottomSheet(
                 subtitle = if (isEnglish) "Master switch for automatic background photo backup" else "开启后可自动检测新拍照片与截图并增量备份到云端",
                 checked = config.enabled,
                 onCheckedChange = { checked -> onUpdateConfig { it.copy(enabled = checked) } }
+            )
+            SyncToggleRow(
+                title = if (isEnglish) "Sync AI Tags & Descriptions" else "同步 AI 分类标签与描述（无感互通）",
+                subtitle = if (isEnglish) "Upload & restore AI metadata via cloud manifest" else "上传时附带云端标签索引，启动或回传时自动无感恢复到相册数据库",
+                checked = config.syncTags,
+                onCheckedChange = { checked -> onUpdateConfig { it.copy(syncTags = checked) } }
             )
             SyncToggleRow(
                 title = if (isEnglish) "Watch New Photos & Videos" else "新增媒体自动静默上传",
@@ -803,6 +895,61 @@ fun AlistAutoSyncBottomSheet(
                 checked = config.skipHiddenVaultFiles,
                 onCheckedChange = { checked -> onUpdateConfig { it.copy(skipHiddenVaultFiles = checked) } }
             )
+
+            // 4.5 从云端无感同步回手机（换机/清缓存/补全标签）
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.25f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (isEnglish) "Restore & Sync Back to Phone" else "从云端无感同步回手机",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = if (isEnglish) {
+                            "Pull missing backed-up photos and AI tags from this device folder back into local gallery without duplicate re-uploads."
+                        } else {
+                            "可将本机在 AList 的备份照片与 AI 标签同步回本地相册（自动保留原始文件夹与拍摄时间，登记账本不重复回传）。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onSyncBackFromCloud(false) },
+                            enabled = alistConfigured && !runtimeState.isSyncing,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Default.Label, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(if (isEnglish) "Tags Only" else "仅同步标签", maxLines = 1, softWrap = false)
+                        }
+                        Button(
+                            onClick = { onSyncBackFromCloud(true) },
+                            enabled = alistConfigured && !runtimeState.isSyncing,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text(if (isEnglish) "Photos + Tags" else "拉回照片与标签", maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
+            }
 
             // 5. 最近同步记录
             if (runtimeState.recentLogs.isNotEmpty()) {
@@ -895,6 +1042,171 @@ fun AlistAutoSyncBottomSheet(
             }
         )
     }
+
+    if (showFolderPickerDialog) {
+        LocalAlbumFolderPickerDialog(
+            localFolders = localFolders,
+            selectedDirs = config.selectedLocalDirs,
+            isEnglish = isEnglish,
+            onUpdateSelectedDirs = { nextDirs ->
+                onUpdateConfig { it.copy(selectedLocalDirs = nextDirs) }
+            },
+            onDismiss = { showFolderPickerDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun LocalAlbumFolderPickerDialog(
+    localFolders: List<LocalAlbumSyncFolder>,
+    selectedDirs: List<String>,
+    isEnglish: Boolean,
+    onUpdateSelectedDirs: (List<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(localFolders, query) {
+        val q = query.trim().lowercase(Locale.ROOT)
+        if (q.isEmpty()) localFolders
+        else localFolders.filter {
+            it.displayName.lowercase(Locale.ROOT).contains(q) ||
+                it.path.lowercase(Locale.ROOT).contains(q)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (isEnglish) "Select Sync Albums" else "选择要同步的相册目录",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (selectedDirs.isEmpty()) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerLow
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onUpdateSelectedDirs(emptyList()) }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Checkbox(
+                            checked = selectedDirs.isEmpty(),
+                            onCheckedChange = { checked ->
+                                if (checked) onUpdateSelectedDirs(emptyList())
+                            }
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isEnglish) "All Standard Albums" else "全部标准相册",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = "DCIM / Pictures / Movies",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text(if (isEnglish) "Search folders..." else "搜索相册目录名...") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    items(filtered, key = { it.path }) { folder ->
+                        val isSelected = selectedDirs.any { it.equals(folder.path, ignoreCase = true) }
+                        fun toggle() {
+                            val next = selectedDirs.toMutableList()
+                            val idx = next.indexOfFirst { it.equals(folder.path, ignoreCase = true) }
+                            if (idx >= 0) next.removeAt(idx) else next.add(folder.path)
+                            onUpdateSelectedDirs(next)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLowest
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { toggle() }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Checkbox(
+                                    checked = isSelected,
+                                    onCheckedChange = { toggle() }
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = folder.displayName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${folder.itemCount} 项 · ${AlistAutoSyncService.formatStorageBytes(folder.totalBytes)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) {
+                Text(if (isEnglish) "Done" else "完成")
+            }
+        },
+        dismissButton = {
+            if (selectedDirs.isNotEmpty()) {
+                TextButton(onClick = { onUpdateSelectedDirs(emptyList()) }) {
+                    Text(if (isEnglish) "Reset to All" else "恢复全部")
+                }
+            }
+        }
+    )
 }
 
 @Composable

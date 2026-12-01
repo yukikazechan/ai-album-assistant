@@ -1946,6 +1946,7 @@ fun SettingsScreen(
             onSyncNow = { viewModel.triggerAlistSyncNow() },
             onStopSync = { viewModel.stopAlistSync() },
             onMeasureRemoteUsage = { viewModel.measureAlistRemoteUsage() },
+            onSyncBackFromCloud = { downloadMissing -> viewModel.triggerAlistSyncBack(downloadMissing) },
             onClearLedger = { viewModel.clearAlistSyncLedger() }
         )
     }

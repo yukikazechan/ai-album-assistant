@@ -79,16 +79,16 @@ class V302FeaturesTest {
 
     @Test
     fun timelineZoomLadder_pinchAndTapZoomBehaveLikeVivoGallery() {
-        assertEquals(listOf(2, 3, 4, 5, 8, 12), TIMELINE_ZOOM_LADDER)
+        assertEquals(listOf(2, 3, 4, 5, 8, 16), TIMELINE_ZOOM_LADDER)
 
-        // Pinch in (zoom out to more columns): 4 -> 5 -> 8 -> 12 -> stays 12
+        // Pinch in (zoom out to more columns): 4 -> 5 -> 8 -> 16 -> stays 16
         assertEquals(5, stepTimelineZoomColumns(4, 0.78f))
         assertEquals(8, stepTimelineZoomColumns(5, 0.78f))
-        assertEquals(12, stepTimelineZoomColumns(8, 0.78f))
-        assertEquals(12, stepTimelineZoomColumns(12, 0.78f))
+        assertEquals(16, stepTimelineZoomColumns(8, 0.78f))
+        assertEquals(16, stepTimelineZoomColumns(16, 0.78f))
 
-        // Pinch out (zoom in to fewer columns): 12 -> 8 -> 5 -> 4 -> 3 -> 2 -> stays 2
-        assertEquals(8, stepTimelineZoomColumns(12, 1.28f))
+        // Pinch out (zoom in to fewer columns): 16 -> 8 -> 5 -> 4 -> 3 -> 2 -> stays 2
+        assertEquals(8, stepTimelineZoomColumns(16, 1.28f))
         assertEquals(5, stepTimelineZoomColumns(8, 1.28f))
         assertEquals(4, stepTimelineZoomColumns(5, 1.28f))
         assertEquals(3, stepTimelineZoomColumns(4, 1.28f))
@@ -98,8 +98,8 @@ class V302FeaturesTest {
         // Deadzone stays unchanged
         assertEquals(4, stepTimelineZoomColumns(4, 1.05f))
 
-        // Single-tap progressive zoom-in from high-density overview: 12 -> 8 -> 4 -> null (open viewer)
-        assertEquals(8, tapZoomInFromOverview(12))
+        // Single-tap progressive zoom-in from high-density overview: 16 -> 8 -> 4 -> null (open viewer)
+        assertEquals(8, tapZoomInFromOverview(16))
         assertEquals(4, tapZoomInFromOverview(8))
         assertNull(tapZoomInFromOverview(5))
         assertNull(tapZoomInFromOverview(4))
@@ -128,10 +128,10 @@ class V302FeaturesTest {
         val heroes4 = entries4.filterIsInstance<TimelineGridEntry.PhotoTile>().filter { it.isHero }
         assertTrue(heroes4.isNotEmpty())
 
-        // At 12 cols -> Hero strictly disabled so every tile is a crisp micro-tile
-        val entries12 = buildTimelineMosaicEntries(yearSections, favoritePaths = emptySet(), columns = 12)
-        val heroes12 = entries12.filterIsInstance<TimelineGridEntry.PhotoTile>().filter { it.isHero }
-        assertTrue(heroes12.isEmpty())
+        // At 16 cols -> Hero strictly disabled so every tile is a crisp micro-tile
+        val entries16 = buildTimelineMosaicEntries(yearSections, favoritePaths = emptySet(), columns = 16)
+        val heroes16 = entries16.filterIsInstance<TimelineGridEntry.PhotoTile>().filter { it.isHero }
+        assertTrue(heroes16.isEmpty())
     }
 
     // ==================== 4. Pre-Conversion Size Estimation & Markup ====================

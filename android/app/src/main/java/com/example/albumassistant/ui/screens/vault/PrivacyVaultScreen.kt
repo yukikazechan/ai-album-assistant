@@ -622,7 +622,7 @@ fun PrivacyVaultScreen(
                                 onImageSelect = { asset ->
                                     selectedIds = if (asset.id in selectedIds) selectedIds - asset.id else selectedIds + asset.id
                                 },
-                                onColumnsChange = { columnCount = it.coerceIn(2, 12) },
+                                onColumnsChange = { columnCount = it.coerceIn(2, 16) },
                                 collapsedMonths = collapsedMonths,
                                 onToggleMonthCollapse = { mk ->
                                     collapsedMonths = if (mk in collapsedMonths) collapsedMonths - mk else collapsedMonths + mk

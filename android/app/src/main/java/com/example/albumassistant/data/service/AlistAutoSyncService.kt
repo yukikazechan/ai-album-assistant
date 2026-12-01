@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.database.ContentObserver
+import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -14,6 +15,8 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
+import com.example.albumassistant.data.local.AppDatabase
+import com.example.albumassistant.data.local.entity.ImageResultEntity
 import com.example.albumassistant.data.repository.ConfigRepository
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
@@ -37,6 +40,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.abs
@@ -64,7 +68,9 @@ data class AlistSyncConfig(
     @SerializedName("autoWatchNewMedia")
     val autoWatchNewMedia: Boolean = true,
     @SerializedName("skipHiddenVaultFiles")
-    val skipHiddenVaultFiles: Boolean = true
+    val skipHiddenVaultFiles: Boolean = true,
+    @SerializedName("syncTags")
+    val syncTags: Boolean = true
 ) {
     fun sanitized(): AlistSyncConfig {
         val safeRoot = @Suppress("USELESS_ELVIS") (remoteRootPath as String?)
@@ -134,6 +140,81 @@ data class AlistSyncLogEntry(
 )
 
 /**
+ * 云端 AI 标签伴生清单单条记录（存于 `{deviceBackupRoot}/.album_assistant_tags.json`）
+ */
+data class AlistCloudTagEntry(
+    @SerializedName("relativePath")
+    val relativePath: String = "",
+    @SerializedName("remotePath")
+    val remotePath: String = "",
+    @SerializedName("fileName")
+    val fileName: String = "",
+    @SerializedName("sizeBytes")
+    val sizeBytes: Long = 0L,
+    @SerializedName("modifiedMs")
+    val modifiedMs: Long = 0L,
+    @SerializedName("md5")
+    val md5: String? = null,
+    @SerializedName("category")
+    val category: String? = null,
+    @SerializedName("subcategory")
+    val subcategory: String? = null,
+    @SerializedName("tags")
+    val tags: List<String> = emptyList(),
+    @SerializedName("description")
+    val description: String? = null,
+    @SerializedName("confidence")
+    val confidence: Float = 0f,
+    @SerializedName("nsfw")
+    val nsfw: Float? = null
+) {
+    fun hasLabelData(): Boolean =
+        !category.isNullOrBlank() || !description.isNullOrBlank() || safeTags.isNotEmpty() || nsfw != null
+
+    val safeTags: List<String>
+        get() = @Suppress("USELESS_ELVIS") ((tags as List<String>?)?.filterNotNull().orEmpty())
+
+    fun sanitized(): AlistCloudTagEntry? {
+        val safeRel = @Suppress("USELESS_ELVIS") (relativePath as String?)?.trim()?.trimStart('/').orEmpty()
+        val safeRemote = @Suppress("USELESS_ELVIS") (remotePath as String?)?.trim().orEmpty()
+        val safeName = @Suppress("USELESS_ELVIS") (fileName as String?)?.trim().orEmpty()
+            .ifEmpty { safeRel.substringAfterLast('/') }
+            .ifEmpty { safeRemote.substringAfterLast('/') }
+        if (safeRel.isEmpty() && safeRemote.isEmpty()) return null
+        return copy(
+            relativePath = safeRel.ifEmpty { safeRemote.trimStart('/') },
+            remotePath = safeRemote,
+            fileName = safeName,
+            tags = safeTags
+        )
+    }
+}
+
+/**
+ * 云端 AI 标签伴生清单文件
+ */
+data class AlistCloudTagManifest(
+    @SerializedName("version")
+    val version: Int = 1,
+    @SerializedName("deviceName")
+    val deviceName: String = "",
+    @SerializedName("updatedAtMs")
+    val updatedAtMs: Long = 0L,
+    @SerializedName("entries")
+    val entries: List<AlistCloudTagEntry> = emptyList()
+) {
+    fun sanitized(): AlistCloudTagManifest {
+        val safeEntries = @Suppress("USELESS_ELVIS") (entries as List<AlistCloudTagEntry>?)
+            ?.mapNotNull { it?.sanitized() }
+            .orEmpty()
+        return copy(
+            deviceName = @Suppress("USELESS_ELVIS") (deviceName as String?)?.trim().orEmpty(),
+            entries = safeEntries
+        )
+    }
+}
+
+/**
  * 可选同步本机相册目录信息
  */
 data class LocalAlbumSyncFolder(
@@ -179,6 +260,7 @@ data class AlistSyncRuntimeState(
 @Singleton
 class AlistAutoSyncService @Inject constructor(
     @ApplicationContext private val context: Context,
+    private val database: AppDatabase,
     private val configRepository: ConfigRepository,
     private val alistService: AlistService,
     private val privacyVaultService: PrivacyVaultService
@@ -193,6 +275,7 @@ class AlistAutoSyncService @Inject constructor(
         private const val KEY_REMOTE_BYTES = "remote_measured_bytes"
         private const val KEY_REMOTE_AT = "remote_measured_at_ms"
         private const val LEDGER_FILE_NAME = "alist_auto_sync_ledger.json"
+        const val CLOUD_TAG_MANIFEST_FILE_NAME = ".album_assistant_tags.json"
         private const val AUTO_WATCH_DEBOUNCE_MS = 6_000L
         private const val MAX_RECENT_LOGS = 30
         private const val MODIFIED_TOLERANCE_MS = 2_000L
@@ -297,6 +380,47 @@ class AlistAutoSyncService @Inject constructor(
                 return true
             }
             return false
+        }
+
+        fun extractLocalRelativePath(localPath: String): String {
+            val normalized = localPath.replace('\\', '/')
+            val prefixes = listOf(
+                "/storage/emulated/0/",
+                "/sdcard/",
+                "/storage/self/primary/"
+            )
+            for (prefix in prefixes) {
+                if (normalized.startsWith(prefix, ignoreCase = true)) {
+                    return normalized.substring(prefix.length).trimStart('/')
+                }
+            }
+            val sub = extractLocalRelativeSubdir(localPath)
+            val name = normalized.substringAfterLast('/')
+            return if (sub.isNotEmpty()) "$sub/$name" else name
+        }
+
+        /**
+         * 从云端相对路径推导拉回本机相册的目标绝对路径（兼容按原相册结构、按年月或裸文件名）。
+         */
+        fun resolveLocalRestoreTarget(
+            storageRootPath: String,
+            relativePathFromDeviceRoot: String,
+            fileName: String
+        ): String {
+            val root = storageRootPath.trimEnd('/', '\\')
+            val cleanRel = relativePathFromDeviceRoot.replace('\\', '/').trim('/').ifBlank { fileName }
+            val safeSub = cleanRel.split('/')
+                .filter { it.isNotBlank() && it != "." && it != ".." }
+                .joinToString("/") { sanitizePathSegment(it, "Album") }
+            val topSeg = safeSub.substringBefore('/', "")
+            val hasStandardTop = topSeg.equals("DCIM", ignoreCase = true) ||
+                topSeg.equals("Pictures", ignoreCase = true) ||
+                topSeg.equals("Movies", ignoreCase = true)
+            return if (hasStandardTop) {
+                "$root/$safeSub"
+            } else {
+                "$root/Pictures/AListRestore/$safeSub"
+            }
         }
 
         fun formatStorageBytes(bytes: Long): String {
@@ -439,6 +563,9 @@ class AlistAutoSyncService @Inject constructor(
         if (cfg.enabled) {
             scope.launch {
                 scanPendingStats()
+                if (cfg.syncTags && (!cfg.wifiOnly || isOnUnmeteredWifi())) {
+                    runCatching { syncBackFromCloud(downloadMissingMedia = false, silent = true) }
+                }
                 if (cfg.autoWatchNewMedia) {
                     scheduleAutoSyncDebounced(delayMs = 8_000L)
                 }
@@ -945,6 +1072,7 @@ class AlistAutoSyncService @Inject constructor(
             var activeToken = appCfg.alistToken
             val verifiedRemoteDirs = HashSet<String>()
             val remoteDirFileSizes = HashMap<String, MutableMap<String, Long>>()
+            val collectedTagEntries = ArrayList<AlistCloudTagEntry>()
 
             suspend fun refreshToken(): String? {
                 val refreshed = configRepository.refreshAlistTokenIfPossible(alistService)
@@ -958,6 +1086,7 @@ class AlistAutoSyncService @Inject constructor(
             var skippedRemoteCount = 0
             var failedCount = 0
             var uploadedBytes = 0L
+            var syncedTagCount = 0
             var dirtySinceSave = 0
             var remainingPendingBytes = pendingBytes
 
@@ -1041,6 +1170,21 @@ class AlistAutoSyncService @Inject constructor(
                         detail = "已上传至 $remoteDir"
                     }
 
+                    // 同步收集并镜像 AI 标签/分类/描述到 Room(alist://) 与云端伴生标签清单
+                    if (syncCfg.syncTags) {
+                        val localRow = runCatching {
+                            database.imageResultDao().getResultByPath(file.absolutePath)
+                        }.getOrNull()
+                        if (localRow != null &&
+                            (!localRow.category.isNullOrBlank() || !localRow.description.isNullOrBlank() || !localRow.tagsJson.isNullOrBlank() || localRow.nsfw != null)
+                        ) {
+                            val tagEntry = buildCloudTagEntry(file, fullRemotePath, localRow)
+                            collectedTagEntries.add(tagEntry)
+                            mirrorLocalRowToAlistRoom(fullRemotePath, localRow, fileLen)
+                            syncedTagCount++
+                        }
+                    }
+
                     val record = AlistSyncedFileRecord(
                         localPath = file.absolutePath,
                         remotePath = fullRemotePath,
@@ -1106,11 +1250,29 @@ class AlistAutoSyncService @Inject constructor(
                 ledgerMutex.withLock { saveLedgerInternal(ledgerCache) }
             }
 
+            // 将已同步文件的 AI 标签与描述合并上传到云端 `.album_assistant_tags.json`
+            if (syncCfg.syncTags && collectedTagEntries.isNotEmpty()) {
+                val deviceRoot = buildDeviceBackupRoot(syncCfg.remoteRootPath, syncCfg.deviceFolderName)
+                runCatching {
+                    mergeAndUploadCloudTagManifest(
+                        serverUrl = serverUrl,
+                        tokenProvider = { activeToken },
+                        onTokenRefresh = ::refreshToken,
+                        deviceRoot = deviceRoot,
+                        deviceFolderName = syncCfg.deviceFolderName,
+                        newEntries = collectedTagEntries
+                    )
+                }.onFailure {
+                    Log.w(TAG, "Upload cloud tag manifest failed", it)
+                }
+            }
+
             val now = System.currentTimeMillis()
             val summary = buildString {
                 append("同步完成：上传 $uploadedCount 项")
                 if (uploadedBytes > 0L) append(" (${formatStorageBytes(uploadedBytes)})")
                 if (skippedRemoteCount > 0) append("，云端秒传 $skippedRemoteCount 项")
+                if (syncedTagCount > 0) append("，同步标签 $syncedTagCount 项")
                 if (failedCount > 0) append("，失败 $failedCount 项")
             }
             persistLastStatus(now, summary)
@@ -1144,6 +1306,377 @@ class AlistAutoSyncService @Inject constructor(
                     lastStatusText = msg
                 )
             }
+        }
+    }
+
+    // ==================== 云端 AI 标签同步与无感拉回手机 ====================
+
+    private fun parseTagsJsonSafe(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            gson.fromJson(raw, Array<String>::class.java)?.filterNotNull().orEmpty()
+        }.getOrDefault(emptyList())
+    }
+
+    private fun buildCloudTagEntry(file: File, fullRemotePath: String, row: ImageResultEntity): AlistCloudTagEntry {
+        return AlistCloudTagEntry(
+            relativePath = extractLocalRelativePath(file.absolutePath),
+            remotePath = fullRemotePath,
+            fileName = file.name,
+            sizeBytes = file.length().coerceAtLeast(0L),
+            modifiedMs = file.lastModified(),
+            md5 = row.md5,
+            category = row.category,
+            subcategory = row.subcategory,
+            tags = parseTagsJsonSafe(row.tagsJson),
+            description = row.description,
+            confidence = row.confidence,
+            nsfw = row.nsfw
+        )
+    }
+
+    private suspend fun mirrorLocalRowToAlistRoom(
+        fullRemotePath: String,
+        localRow: ImageResultEntity,
+        fileLen: Long
+    ) {
+        val dao = database.imageResultDao()
+        val alistKey = "alist://$fullRemotePath"
+        val existing = runCatching { dao.getResultByPath(alistKey) }.getOrNull()
+        runCatching {
+            dao.insert(
+                localRow.copy(
+                    id = existing?.id ?: UUID.randomUUID().toString(),
+                    taskId = existing?.taskId,
+                    imagePath = alistKey,
+                    size = fileLen.takeIf { it > 0L } ?: localRow.size
+                )
+            )
+        }
+    }
+
+    private suspend fun downloadRemoteTagManifest(
+        serverUrl: String,
+        tokenProvider: () -> String?,
+        onTokenRefresh: suspend () -> String?,
+        deviceRoot: String
+    ): AlistCloudTagManifest? {
+        val manifestPath = "$deviceRoot/$CLOUD_TAG_MANIFEST_FILE_NAME".replace(Regex("/{2,}"), "/")
+        var res = alistService.downloadFile(serverUrl, tokenProvider(), manifestPath)
+        if (res.isFailure && AlistService.isAuthError(res.exceptionOrNull()?.message)) {
+            val refreshed = onTokenRefresh()
+            if (!refreshed.isNullOrBlank()) {
+                res = alistService.downloadFile(serverUrl, refreshed, manifestPath)
+            }
+        }
+        val bytes = res.getOrNull() ?: return null
+        return runCatching {
+            gson.fromJson(bytes.toString(Charsets.UTF_8), AlistCloudTagManifest::class.java)?.sanitized()
+        }.getOrNull()
+    }
+
+    private suspend fun mergeAndUploadCloudTagManifest(
+        serverUrl: String,
+        tokenProvider: () -> String?,
+        onTokenRefresh: suspend () -> String?,
+        deviceRoot: String,
+        deviceFolderName: String,
+        newEntries: List<AlistCloudTagEntry>
+    ) {
+        val existingManifest = downloadRemoteTagManifest(serverUrl, tokenProvider, onTokenRefresh, deviceRoot)
+        val mergedMap = LinkedHashMap<String, AlistCloudTagEntry>()
+        existingManifest?.entries.orEmpty().forEach { e ->
+            val key = e.remotePath.ifBlank { e.relativePath }.lowercase(Locale.ROOT)
+            if (key.isNotEmpty()) mergedMap[key] = e
+        }
+        newEntries.forEach { e ->
+            val key = e.remotePath.ifBlank { e.relativePath }.lowercase(Locale.ROOT)
+            if (key.isNotEmpty()) mergedMap[key] = e
+        }
+        val manifest = AlistCloudTagManifest(
+            version = 1,
+            deviceName = deviceFolderName,
+            updatedAtMs = System.currentTimeMillis(),
+            entries = mergedMap.values.toList()
+        )
+        val tmpFile = File(context.cacheDir, "alist_tags_upload_${System.currentTimeMillis()}.json")
+        try {
+            tmpFile.writeText(gson.toJson(manifest), Charsets.UTF_8)
+            var uploadRes = runCatching {
+                alistService.uploadFile(serverUrl, tokenProvider(), deviceRoot, tmpFile, CLOUD_TAG_MANIFEST_FILE_NAME)
+            }
+            if (uploadRes.isFailure && AlistService.isAuthError(uploadRes.exceptionOrNull()?.message)) {
+                val refreshed = onTokenRefresh()
+                if (!refreshed.isNullOrBlank()) {
+                    uploadRes = runCatching {
+                        alistService.uploadFile(serverUrl, refreshed, deviceRoot, tmpFile, CLOUD_TAG_MANIFEST_FILE_NAME)
+                    }
+                }
+            }
+            uploadRes.getOrThrow()
+        } finally {
+            runCatching { tmpFile.delete() }
+        }
+    }
+
+    private suspend fun applyTagEntryToLocalRoom(localPath: String, entry: AlistCloudTagEntry): Boolean {
+        if (!entry.hasLabelData()) return false
+        val dao = database.imageResultDao()
+        val existing = runCatching { dao.getResultByPath(localPath) }.getOrNull()
+        val tagsJson = gson.toJson(entry.safeTags)
+        if (existing != null && (!existing.category.isNullOrBlank() || !existing.tagsJson.isNullOrBlank())) {
+            return false // 本机已有完整标签，不覆盖用户后续本地微调
+        }
+        return runCatching {
+            dao.insert(
+                ImageResultEntity(
+                    id = existing?.id ?: UUID.randomUUID().toString(),
+                    taskId = existing?.taskId,
+                    imagePath = localPath,
+                    status = "completed",
+                    processedAt = System.currentTimeMillis().toString(),
+                    category = entry.category ?: existing?.category ?: "未分类",
+                    subcategory = entry.subcategory ?: existing?.subcategory,
+                    tagsJson = tagsJson,
+                    description = entry.description ?: existing?.description,
+                    confidence = entry.confidence,
+                    nsfw = entry.nsfw ?: existing?.nsfw,
+                    size = entry.sizeBytes.takeIf { it > 0L } ?: existing?.size ?: 0L,
+                    md5 = entry.md5 ?: existing?.md5,
+                    organized = existing?.organized ?: false
+                )
+            )
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 从 AList 云端无感同步标签与缺失照片回本机：
+     * - [downloadMissingMedia] = false：仅静默拉取 `.album_assistant_tags.json` 补全本机缺失的 AI 分类/标签/描述；
+     * - [downloadMissingMedia] = true：额外扫描云端设备目录，将本机已删/换机缺失的照片下载回对应相册、恢复 mtime、登记同步账本并还原标签。
+     */
+    suspend fun syncBackFromCloud(
+        downloadMissingMedia: Boolean = true,
+        silent: Boolean = false
+    ): Result<String> = syncMutex.withLock {
+        val syncCfg = _configFlow.value
+        val appCfg = configRepository.loadConfig()
+        val serverUrl = appCfg.alistUrl.trim()
+        if (serverUrl.isBlank()) {
+            return@withLock Result.failure(IllegalStateException("请先配置 AList 服务地址与账号"))
+        }
+        val deviceRoot = buildDeviceBackupRoot(syncCfg.remoteRootPath, syncCfg.deviceFolderName)
+        var activeToken = appCfg.alistToken
+
+        suspend fun refreshToken(): String? {
+            val refreshed = configRepository.refreshAlistTokenIfPossible(alistService)
+            if (!refreshed.isNullOrBlank()) activeToken = refreshed
+            return refreshed
+        }
+
+        if (!silent) {
+            _stateFlow.update {
+                it.copy(
+                    isSyncing = true,
+                    currentFileName = "正在读取云端标签与备份清单...",
+                    completedInRun = 0,
+                    totalInRun = 0
+                )
+            }
+        }
+
+        try {
+            val storageRoot = Environment.getExternalStorageDirectory()
+            val dao = database.imageResultDao()
+            val manifest = downloadRemoteTagManifest(serverUrl, { activeToken }, ::refreshToken, deviceRoot)
+            val entries = manifest?.entries.orEmpty()
+            val byRemoteLower = HashMap<String, AlistCloudTagEntry>(entries.size)
+            entries.forEach { e ->
+                if (e.remotePath.isNotBlank()) byRemoteLower[e.remotePath.lowercase(Locale.ROOT)] = e
+            }
+
+            var restoredTagCount = 0
+            // 1. 先按清单回填本机已存在图片缺失的 AI 标签
+            for (entry in entries) {
+                if (!entry.hasLabelData()) continue
+                val directTarget = resolveLocalRestoreTarget(
+                    storageRoot.absolutePath,
+                    entry.relativePath,
+                    entry.fileName
+                )
+                val targetFile = File(directTarget)
+                val existingLocal = when {
+                    targetFile.isFile -> targetFile.absolutePath
+                    !entry.md5.isNullOrBlank() -> runCatching { dao.getResultByMd5(entry.md5) }.getOrNull()?.imagePath
+                    else -> null
+                }
+                if (existingLocal != null && File(existingLocal).isFile) {
+                    if (applyTagEntryToLocalRoom(existingLocal, entry)) {
+                        restoredTagCount++
+                    }
+                }
+            }
+
+            var downloadedCount = 0
+            var downloadedBytes = 0L
+            val downloadedPathsForScan = ArrayList<String>()
+
+            if (downloadMissingMedia) {
+                val remoteFiles = ArrayList<AlistFileInfo>()
+                suspend fun listWithAuth(dirPath: String): Result<List<AlistFileInfo>> {
+                    var r = alistService.listDirectory(serverUrl, activeToken, dirPath, refresh = false)
+                    if (r.isFailure && AlistService.isAuthError(r.exceptionOrNull()?.message)) {
+                        val refreshed = refreshToken()
+                        if (!refreshed.isNullOrBlank()) {
+                            r = alistService.listDirectory(serverUrl, refreshed, dirPath, refresh = false)
+                        }
+                    }
+                    return r
+                }
+
+                suspend fun collectRemote(dirPath: String, depth: Int) {
+                    if (depth > 8) return
+                    val r = listWithAuth(dirPath)
+                    val children = r.getOrNull() ?: return
+                    for (child in children) {
+                        if (child.isDirectory) {
+                            if (!child.name.startsWith(".")) collectRemote(child.path, depth + 1)
+                        } else if (!child.name.startsWith(".") && child.name != CLOUD_TAG_MANIFEST_FILE_NAME) {
+                            val ext = child.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                            if (ext in SupportedImageFormats.MEDIA_EXTENSIONS) {
+                                remoteFiles.add(child)
+                            }
+                        }
+                    }
+                }
+
+                collectRemote(deviceRoot, 0)
+                val normDevicePrefix = deviceRoot.trimEnd('/') + "/"
+                val ledgerSnapshot = ledgerMutex.withLock { HashMap(ledgerCache) }
+
+                val missingRemote = remoteFiles.filter { info ->
+                    val normPath = normalizeRemotePath(info.path)
+                    val rel = if (normPath.startsWith(normDevicePrefix, ignoreCase = true)) {
+                        normPath.substring(normDevicePrefix.length)
+                    } else {
+                        info.name
+                    }
+                    val manifestEntry = byRemoteLower[normPath.lowercase(Locale.ROOT)]
+                    val localTarget = resolveLocalRestoreTarget(
+                        storageRoot.absolutePath,
+                        manifestEntry?.relativePath ?: rel,
+                        info.name
+                    )
+                    val targetFile = File(localTarget)
+                    val trackedElsewhere = ledgerSnapshot.values.any {
+                        it.remotePath.equals(normPath, ignoreCase = true) && File(it.localPath).isFile
+                    }
+                    !targetFile.isFile && !trackedElsewhere
+                }
+
+                _stateFlow.update {
+                    it.copy(
+                        totalInRun = missingRemote.size,
+                        completedInRun = 0
+                    )
+                }
+
+                for ((idx, info) in missingRemote.withIndex()) {
+                    if (!kotlinx.coroutines.currentCoroutineContext().isActive) break
+                    val normPath = normalizeRemotePath(info.path)
+                    val rel = if (normPath.startsWith(normDevicePrefix, ignoreCase = true)) {
+                        normPath.substring(normDevicePrefix.length)
+                    } else {
+                        info.name
+                    }
+                    val manifestEntry = byRemoteLower[normPath.lowercase(Locale.ROOT)]
+                    val localTarget = resolveLocalRestoreTarget(
+                        storageRoot.absolutePath,
+                        manifestEntry?.relativePath ?: rel,
+                        info.name
+                    )
+                    _stateFlow.update { it.copy(currentFileName = info.name, completedInRun = idx) }
+
+                    var dl = alistService.downloadFile(serverUrl, activeToken, normPath)
+                    if (dl.isFailure && AlistService.isAuthError(dl.exceptionOrNull()?.message)) {
+                        val refreshed = refreshToken()
+                        if (!refreshed.isNullOrBlank()) {
+                            dl = alistService.downloadFile(serverUrl, refreshed, normPath)
+                        }
+                    }
+                    val bytes = dl.getOrNull() ?: continue
+                    val outFile = File(localTarget)
+                    outFile.parentFile?.mkdirs()
+                    outFile.writeBytes(bytes)
+                    val restoredMtime = manifestEntry?.modifiedMs?.takeIf { it > 0L } ?: System.currentTimeMillis()
+                    runCatching { outFile.setLastModified(restoredMtime) }
+                    downloadedPathsForScan.add(outFile.absolutePath)
+
+                    if (manifestEntry != null && applyTagEntryToLocalRoom(outFile.absolutePath, manifestEntry)) {
+                        restoredTagCount++
+                    }
+
+                    val rec = AlistSyncedFileRecord(
+                        localPath = outFile.absolutePath,
+                        remotePath = normPath,
+                        sizeBytes = outFile.length(),
+                        modifiedMs = outFile.lastModified(),
+                        syncedAtMs = System.currentTimeMillis()
+                    )
+                    ledgerMutex.withLock {
+                        ledgerCache[outFile.absolutePath.lowercase(Locale.ROOT)] = rec
+                    }
+                    downloadedCount++
+                    downloadedBytes += bytes.size.toLong()
+                    _stateFlow.update { it.copy(completedInRun = idx + 1) }
+                }
+
+                if (downloadedCount > 0) {
+                    ledgerMutex.withLock { saveLedgerInternal(ledgerCache) }
+                    runCatching {
+                        MediaScannerConnection.scanFile(
+                            context,
+                            downloadedPathsForScan.toTypedArray(),
+                            null,
+                            null
+                        )
+                    }
+                }
+            }
+
+            val msg = buildString {
+                append("云端回传完成：")
+                if (downloadMissingMedia) {
+                    append("拉回 $downloadedCount 项")
+                    if (downloadedBytes > 0L) append(" (${formatStorageBytes(downloadedBytes)})")
+                    append("，")
+                }
+                append("同步 AI 标签 $restoredTagCount 项")
+            }
+            if (!silent) {
+                persistLastStatus(System.currentTimeMillis(), msg)
+                _stateFlow.update {
+                    it.copy(
+                        isSyncing = false,
+                        currentFileName = "",
+                        lastStatusText = msg
+                    )
+                }
+                scanPendingStats()
+            }
+            Result.success(msg)
+        } catch (e: Exception) {
+            Log.w(TAG, "syncBackFromCloud failed", e)
+            if (!silent) {
+                _stateFlow.update {
+                    it.copy(
+                        isSyncing = false,
+                        currentFileName = "",
+                        lastStatusText = "云端回传失败：${e.message ?: "未知错误"}"
+                    )
+                }
+            }
+            Result.failure(e)
         }
     }
 

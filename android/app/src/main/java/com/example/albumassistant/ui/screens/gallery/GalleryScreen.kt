@@ -174,11 +174,27 @@ fun GalleryScreen(
     }
     var gridColumnCount by androidx.compose.runtime.saveable.rememberSaveable {
         androidx.compose.runtime.mutableIntStateOf(
-            displayPreferences.getInt("gallery_grid_columns", 3).coerceIn(2, 12)
+            displayPreferences.getInt("gallery_grid_columns", 3).coerceIn(2, 16)
         )
     }
-    var lastPhotoStreamMode by remember { mutableStateOf(ViewMode.TIMELINE) }
-    var lastFolderBrowseMode by remember { mutableStateOf(ViewMode.GALLERY) }
+    var lastPhotoStreamMode by remember {
+        mutableStateOf(
+            if (displayPreferences.getString("gallery_last_photo_mode", "timeline") == "waterfall") {
+                ViewMode.WATERFALL
+            } else {
+                ViewMode.TIMELINE
+            }
+        )
+    }
+    var lastFolderBrowseMode by remember {
+        mutableStateOf(
+            if (displayPreferences.getString("gallery_last_folder_mode", "gallery") == "list") {
+                ViewMode.LIST
+            } else {
+                ViewMode.GALLERY
+            }
+        )
+    }
     var prevGalleryPath by remember { mutableStateOf(uiState.currentPath) }
     androidx.compose.runtime.LaunchedEffect(uiState.viewMode, uiState.currentPath) {
         if (uiState.currentPath.isEmpty()) {
@@ -189,12 +205,26 @@ fun GalleryScreen(
                 viewModel.setViewMode(lastFolderBrowseMode)
             } else if (uiState.viewMode == ViewMode.TIMELINE || uiState.viewMode == ViewMode.WATERFALL) {
                 lastPhotoStreamMode = uiState.viewMode
+                displayPreferences.edit().putString(
+                    "gallery_last_photo_mode",
+                    if (uiState.viewMode == ViewMode.WATERFALL) "waterfall" else "timeline"
+                ).apply()
             } else {
-                lastFolderBrowseMode = if (uiState.viewMode == ViewMode.LIST) ViewMode.LIST else ViewMode.GALLERY
+                val resolvedFolderMode = if (uiState.viewMode == ViewMode.LIST) ViewMode.LIST else ViewMode.GALLERY
+                lastFolderBrowseMode = resolvedFolderMode
+                displayPreferences.edit().putString(
+                    "gallery_last_folder_mode",
+                    if (resolvedFolderMode == ViewMode.LIST) "list" else "gallery"
+                ).apply()
             }
         } else {
             if (uiState.viewMode == ViewMode.LIST || uiState.viewMode == ViewMode.GALLERY || uiState.viewMode == ViewMode.GRID) {
-                lastFolderBrowseMode = if (uiState.viewMode == ViewMode.LIST) ViewMode.LIST else ViewMode.GALLERY
+                val resolvedFolderMode = if (uiState.viewMode == ViewMode.LIST) ViewMode.LIST else ViewMode.GALLERY
+                lastFolderBrowseMode = resolvedFolderMode
+                displayPreferences.edit().putString(
+                    "gallery_last_folder_mode",
+                    if (resolvedFolderMode == ViewMode.LIST) "list" else "gallery"
+                ).apply()
             }
         }
         prevGalleryPath = uiState.currentPath
@@ -1543,7 +1573,7 @@ fun GalleryScreen(
                             staggeredState = staggeredState,
                             gridColumnCount = gridColumnCount,
                             onGridColumnsChange = { nextCols ->
-                                val maxCols = if (uiState.viewMode == ViewMode.TIMELINE) 12 else 5
+                                val maxCols = if (uiState.viewMode == ViewMode.TIMELINE) 16 else 5
                                 val clamped = nextCols.coerceIn(2, maxCols)
                                 if (clamped != gridColumnCount) {
                                     gridColumnCount = clamped

@@ -2,6 +2,7 @@ package com.example.albumassistant.ui.screens.gallery
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -285,14 +286,14 @@ fun groupImagesByTimelineYear(
 
 /**
  * 时间轴多级捏合缩放档位（对标 vivo 相册体验）：
- * 2列 ↔ 3列 ↔ 4列 ↔ 5列 ↔ 8列（月度密集概览）↔ 12列（年度时间流概览）
+ * 2列 ↔ 3列 ↔ 4列 ↔ 5列 ↔ 8列（月度密集概览）↔ 16列（超密年度时间流概览）
  */
-val TIMELINE_ZOOM_LADDER: List<Int> = listOf(2, 3, 4, 5, 8, 12)
+val TIMELINE_ZOOM_LADDER: List<Int> = listOf(2, 3, 4, 5, 8, 16)
 
 /**
  * 时间轴双指捏合多级步进（纯函数，便于单测）：
- * - 张开（zoom >= 1.22）：放大切更少列数 12 → 8 → 5 → 4 → 3 → 2
- * - 捏紧（zoom <= 0.82）：缩小米粒更多列数 2 → 3 → 4 → 5 → 8 → 12
+ * - 张开（zoom >= 1.22）：放大切更少列数 16 → 8 → 5 → 4 → 3 → 2
+ * - 捏紧（zoom <= 0.82）：缩小米粒更多列数 2 → 3 → 4 → 5 → 8 → 16
  */
 fun stepTimelineZoomColumns(currentColumns: Int, cumulativeZoom: Float): Int {
     val curIdx = TIMELINE_ZOOM_LADDER.indices.minByOrNull {
@@ -306,11 +307,11 @@ fun stepTimelineZoomColumns(currentColumns: Int, cumulativeZoom: Float): Int {
 }
 
 /**
- * 高密度概览态单击逐级放大（对标 vivo 相册：12列年度概览单击 → 8列，8列单击 → 4列；<=5列返回 null 表示正常打开看图器）。
+ * 高密度概览态单击逐级放大（对标 vivo 相册：16列年度概览单击 → 8列，8列单击 → 4列；<=5列返回 null 表示正常打开看图器）。
  */
 fun tapZoomInFromOverview(currentColumns: Int): Int? = when {
-    currentColumns >= 10 -> 8
-    currentColumns in 6..9 -> 4
+    currentColumns >= 12 -> 8
+    currentColumns in 6..11 -> 4
     else -> null
 }
 
@@ -469,8 +470,8 @@ fun GalleryTimelineView(
     val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val safeCols = TIMELINE_ZOOM_LADDER.minByOrNull { kotlin.math.abs(it - columns) } ?: columns.coerceIn(2, 12)
-    val isYearOverview = safeCols >= 10
+    val safeCols = TIMELINE_ZOOM_LADDER.minByOrNull { kotlin.math.abs(it - columns) } ?: columns.coerceIn(2, 16)
+    val isYearOverview = safeCols >= 12
     val isDenseOverview = safeCols >= 6
 
     val monthSections = remember(images, isEn) { groupImagesByTimelineMonth(images, isEn) }
@@ -571,13 +572,38 @@ fun GalleryTimelineView(
         else -> 2.dp
     }
 
+    // 4 ↔ 8 ↔ 16 多级缩放手感平滑过渡动画（消除列数跳变时的生硬感）
+    var prevAnimatedCols by remember { mutableIntStateOf(safeCols) }
+    val zoomAnimScale = remember { Animatable(1f) }
+    val zoomAnimAlpha = remember { Animatable(1f) }
+    LaunchedEffect(safeCols) {
+        if (prevAnimatedCols != safeCols) {
+            val zoomedOut = safeCols > prevAnimatedCols
+            prevAnimatedCols = safeCols
+            zoomAnimScale.snapTo(if (zoomedOut) 1.12f else 0.88f)
+            zoomAnimAlpha.snapTo(0.68f)
+            launch {
+                zoomAnimScale.animateTo(
+                    targetValue = 1f,
+                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f)
+                )
+            }
+            launch {
+                zoomAnimAlpha.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(220, easing = FastOutSlowInEasing)
+                )
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .pinchGridColumnResizer(
                 currentColumns = safeCols,
                 minColumns = 2,
-                maxColumns = 12,
+                maxColumns = 16,
                 columnSteps = TIMELINE_ZOOM_LADDER,
                 onColumnsChange = { next ->
                     triggerZoomColumns(next)
@@ -595,7 +621,13 @@ fun GalleryTimelineView(
             ),
             horizontalArrangement = Arrangement.spacedBy(gridGapDp),
             verticalArrangement = Arrangement.spacedBy(gridGapDp),
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = zoomAnimScale.value
+                    scaleY = zoomAnimScale.value
+                    alpha = zoomAnimAlpha.value
+                }
         ) {
             if (folders.isNotEmpty()) {
                 item(key = "tl_subfolder_strip", span = { GridItemSpan(maxLineSpan) }, contentType = "tl_subfolders") {
@@ -912,13 +944,13 @@ fun GalleryTimelineView(
                     }
                 }
 
-                // 单手快捷缩放档位切换胶囊（常规 ↔ 8列 ↔ 12列年视图）
+                // 单手快捷缩放档位切换胶囊（常规 ↔ 8列 ↔ 16列年视图）
                 Surface(
                     onClick = {
                         val nextQuickCols = when {
-                            safeCols >= 10 -> 8
+                            safeCols >= 12 -> 8
                             safeCols >= 6 -> 4
-                            else -> 12
+                            else -> 16
                         }
                         triggerZoomColumns(nextQuickCols)
                     },
@@ -937,7 +969,7 @@ fun GalleryTimelineView(
                 ) {
                     Text(
                         text = when {
-                            isYearOverview -> if (isEn) "Year · 12" else "年 · 12列"
+                            isYearOverview -> if (isEn) "Year · 16" else "年 · 16列"
                             isDenseOverview -> if (isEn) "8 cols" else "8列"
                             else -> if (isEn) "Year" else "年视图"
                         },
@@ -1435,7 +1467,7 @@ private fun TimelinePhotoTileCard(
             columns == 4 -> 440
             columns == 5 -> 360
             columns <= 9 -> 144
-            else -> 96
+            else -> 64
         }
     }
 

@@ -25,6 +25,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -203,6 +204,11 @@ class PrivacyVaultService @Inject constructor(
         private const val KEY_SCREENER_PKG_ID = "shield_screener_pkg_id"
         private const val KEY_LAST_SCREENED_SEC = "shield_last_screened_sec"
         private const val KEY_RESTORED_DIRS = "shield_restored_dirs"
+        private const val KEY_RESTORED_EXEMPT_PATHS = "shield_restored_exempt_paths"
+        private const val KEY_SCREENED_FINGERPRINTS = "shield_screened_fingerprints"
+        private const val MAX_RESTORED_EXEMPT_ENTRIES = 200
+        private const val MAX_SCREENED_FINGERPRINT_ENTRIES = 300
+        private const val SELF_MUTATION_SUPPRESS_MS = 8_000L
         const val DEFAULT_TEMP_RELEASE_MS = 60_000L
         const val MIN_TEMP_RELEASE_SEC = 15
         const val MAX_TEMP_RELEASE_SEC = 900
@@ -211,6 +217,47 @@ class PrivacyVaultService @Inject constructor(
         private val gson = Gson()
         private val entryListType = object : TypeToken<List<VaultEntry>>() {}.type
         private val stringListType = object : TypeToken<List<String>>() {}.type
+
+        /** 构造防重复首筛的文件指纹（path|size|mtime） */
+        fun buildScreenFingerprint(path: String, size: Long, modifiedMs: Long): String =
+            "${path.trim().lowercase(Locale.ROOT)}|$size|$modifiedMs"
+
+        /**
+         * 纯 Kotlin 自动首筛跳过判定：
+         * 1. 当前处于隐私空间安全舱（含临时显示/占位）
+         * 2. 正处于本服务自身写盘/删除触发的 8 秒防自毁窗口内
+         * 3. 曾由用户主动从隐私空间移出还原（永久豁免，除非用户再次手动移入）
+         * 4. 同路径+体积+mtime 已完成过首筛（防止应用重启/冷启动反复对旧图重复触发）
+         */
+        fun shouldSkipAutoScreen(
+            path: String,
+            size: Long,
+            modifiedMs: Long,
+            vaultOriginalPaths: Set<String>,
+            restoredExemptPaths: Set<String>,
+            screenedFingerprints: Set<String>,
+            selfMutatingUntilMs: Long?,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            val lower = path.trim().lowercase(Locale.ROOT)
+            if (lower.isEmpty()) return true
+            if (lower in vaultOriginalPaths) return true
+            if (selfMutatingUntilMs != null && nowMs < selfMutatingUntilMs) return true
+            if (lower in restoredExemptPaths) return true
+            if (size > 0L && buildScreenFingerprint(lower, size, modifiedMs) in screenedFingerprints) return true
+            return false
+        }
+
+        /**
+         * 纯 Kotlin 扫描隐私空间私有目录中存在但未在 `vault_index.json` 登记的孤儿 `.vault` 原图文件（用于异常中断自愈找回）。
+         */
+        fun findOrphanVaultFiles(vaultDirFiles: List<File>, indexedFileNames: Set<String>): List<File> =
+            vaultDirFiles.filter { f ->
+                f.isFile &&
+                    f.name.endsWith(".vault", ignoreCase = true) &&
+                    f.length() > 0L &&
+                    f.name !in indexedFileNames
+            }
 
         /** 纯 Kotlin 清单序列化（便于 JVM 单测） */
         fun serializeEntries(entries: List<VaultEntry>): String =
@@ -284,9 +331,16 @@ class PrivacyVaultService @Inject constructor(
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
+    private val screenMutex = Mutex()
     private val relockJobs = ConcurrentHashMap<String, Job>()
     private val recentObservedPaths = ConcurrentHashMap<String, Long>()
-    private var burstInspectJob: Job? = null
+    private val inFlightScreenPaths = ConcurrentHashMap.newKeySet<String>()
+    private val selfMutatingPaths = ConcurrentHashMap<String, Long>()
+    @Volatile
+    private var pendingInspectUri: Uri? = null
+    @Volatile
+    private var pendingInspectRequested = false
+    private var inspectWorkerJob: Job? = null
 
     private val vaultRootDir: File
         get() = File(context.filesDir, "privacy_vault").apply {
@@ -320,6 +374,7 @@ class PrivacyVaultService @Inject constructor(
         // 同步预加载已有清单，保证首页首帧查询立即感知 activeLockedPaths()
         runCatching { _entries.value = loadEntriesInternal() }
         scope.launch {
+            mutex.withLock { recoverOrphanedVaultFilesLocked() }
             enforceExpiredTemporaryReleases()
             syncMediaObserver()
         }
@@ -503,11 +558,22 @@ class PrivacyVaultService @Inject constructor(
     }
 
     private fun scheduleNewMediaInspection(changedUri: Uri?) {
-        burstInspectJob?.cancel()
-        burstInspectJob = scope.launch {
-            // 防抖 280ms 等待相机/下载落盘完成（避免 IS_PENDING 期间空读）
-            delay(280L)
-            inspectNewMediaStoreImages(changedUri)
+        // 永不 cancel 正在进行中的扫图/移入协程！仅标记待查请求，由单个串行 Worker 合并防抖处理
+        if (changedUri != null) {
+            pendingInspectUri = changedUri
+        }
+        pendingInspectRequested = true
+        if (inspectWorkerJob?.isActive == true) return
+        inspectWorkerJob = scope.launch {
+            while (pendingInspectRequested) {
+                pendingInspectRequested = false
+                val targetUri = pendingInspectUri
+                pendingInspectUri = null
+                // 防抖 320ms 等待相机/下载落盘完成（避免 IS_PENDING 期间空读）
+                delay(320L)
+                runCatching { inspectNewMediaStoreImages(targetUri) }
+                    .onFailure { Log.w(TAG, "inspectNewMediaStoreImages failed", it) }
+            }
         }
     }
 
@@ -520,17 +586,63 @@ class PrivacyVaultService @Inject constructor(
         inspectNewMediaStoreImages(null)
     }
 
+    private fun readRestoredExemptPaths(): Set<String> =
+        prefs.getStringSet(KEY_RESTORED_EXEMPT_PATHS, emptySet()).orEmpty()
+
+    private fun addRestoredExemptPaths(vararg paths: String) {
+        val clean = paths.mapNotNull { it.trim().takeIf { p -> p.isNotEmpty() }?.lowercase(Locale.ROOT) }
+        if (clean.isEmpty()) return
+        val next = (prefs.getStringSet(KEY_RESTORED_EXEMPT_PATHS, emptySet()).orEmpty() + clean)
+            .toList()
+            .takeLast(MAX_RESTORED_EXEMPT_ENTRIES)
+            .toSet()
+        prefs.edit().putStringSet(KEY_RESTORED_EXEMPT_PATHS, next).apply()
+    }
+
+    private fun removeRestoredExemptPath(path: String) {
+        val lower = path.trim().lowercase(Locale.ROOT)
+        if (lower.isEmpty()) return
+        val existing = prefs.getStringSet(KEY_RESTORED_EXEMPT_PATHS, emptySet()).orEmpty()
+        if (lower in existing) {
+            prefs.edit().putStringSet(KEY_RESTORED_EXEMPT_PATHS, existing - lower).apply()
+        }
+    }
+
+    private fun readScreenedFingerprints(): Set<String> =
+        prefs.getStringSet(KEY_SCREENED_FINGERPRINTS, emptySet()).orEmpty()
+
+    private fun recordScreenedFingerprint(path: String, size: Long, modifiedMs: Long) {
+        if (size <= 0L) return
+        val fp = buildScreenFingerprint(path, size, modifiedMs)
+        val existing = prefs.getStringSet(KEY_SCREENED_FINGERPRINTS, emptySet()).orEmpty()
+        if (fp in existing) return
+        val next = (existing.toList() + fp).takeLast(MAX_SCREENED_FINGERPRINT_ENTRIES).toSet()
+        prefs.edit().putStringSet(KEY_SCREENED_FINGERPRINTS, next).apply()
+    }
+
+    private fun markSelfMutatingPath(path: String) {
+        val lower = path.trim().lowercase(Locale.ROOT)
+        if (lower.isNotEmpty()) {
+            selfMutatingPaths[lower] = System.currentTimeMillis() + SELF_MUTATION_SUPPRESS_MS
+        }
+    }
+
+    private fun pruneExpiredSelfMutations(nowMs: Long = System.currentTimeMillis()) {
+        selfMutatingPaths.entries.removeIf { it.value <= nowMs }
+    }
+
     private fun appendScreenLog(entry: FastScreenLogEntry) {
         val next = (listOf(entry) + _recentScreenLogs.value).take(MAX_SCREEN_LOG_ENTRIES)
         _recentScreenLogs.value = next
     }
 
     /**
-     * 精准增量检测新入库 MediaStore 的本地照片（过滤 IS_PENDING=1、支持连拍多图、显式选择首筛模型并记录可视日志）。
+     * 精准增量检测新入库 MediaStore 的本地照片（过滤 IS_PENDING=1、防并发重入与重启重复筛查、自触发路径 8 秒静默）。
      */
-    private suspend fun inspectNewMediaStoreImages(changedUri: Uri?) {
+    private suspend fun inspectNewMediaStoreImages(changedUri: Uri?) = screenMutex.withLock {
         val cfg = _config.value
-        if (!cfg.enabled || !cfg.watchNewMedia) return
+        if (!cfg.enabled || !cfg.watchNewMedia) return@withLock
+        pruneExpiredSelfMutations()
 
         val candidatePaths = LinkedHashSet<String>()
         val lastSec = prefs.getLong(KEY_LAST_SCREENED_SEC, (System.currentTimeMillis() / 1000L) - 30L)
@@ -572,7 +684,7 @@ class PrivacyVaultService @Inject constructor(
                     append(" AND ${MediaStore.Images.Media.IS_PENDING} = 0")
                 }
             }
-            val args = arrayOf((lastSec - 2L).coerceAtLeast(0L).toString())
+            val args = arrayOf(lastSec.coerceAtLeast(0L).toString())
             context.contentResolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 cols,
@@ -596,9 +708,10 @@ class PrivacyVaultService @Inject constructor(
         }
 
         if (maxSeenSec > lastSec) {
-            prefs.edit().putLong(KEY_LAST_SCREENED_SEC, maxSeenSec).apply()
+            // 游标向前推进至 maxSeenSec + 1，避免同一秒照片在下次冷启动时被重复扫描
+            prefs.edit().putLong(KEY_LAST_SCREENED_SEC, maxSeenSec + 1L).apply()
         }
-        if (candidatePaths.isEmpty()) return
+        if (candidatePaths.isEmpty()) return@withLock
 
         for (path in candidatePaths) {
             screenSingleNewPhoto(path, cfg)
@@ -608,130 +721,181 @@ class PrivacyVaultService @Inject constructor(
     private suspend fun screenSingleNewPhoto(latestPath: String, cfg: PrivacyShieldConfig) {
         val file = File(latestPath)
         if (!file.isFile) return
-        // 避免重复扫描或误扫正在安全舱托管/临时解冻/占位替换中的路径
         val normKey = latestPath.lowercase(Locale.ROOT)
-        if (_entries.value.any { it.originalPath.equals(latestPath, ignoreCase = true) }) return
-        val now = System.currentTimeMillis()
-        val lastSeen = recentObservedPaths[normKey] ?: 0L
-        if (now - lastSeen < 12_000L) return
+        val initialSize = file.length()
+        val initialMtime = file.lastModified()
+        if (shouldSkipAutoScreen(
+                path = latestPath,
+                size = initialSize,
+                modifiedMs = initialMtime,
+                vaultOriginalPaths = allVaultOriginalPaths(),
+                restoredExemptPaths = readRestoredExemptPaths(),
+                screenedFingerprints = readScreenedFingerprints(),
+                selfMutatingUntilMs = selfMutatingPaths[normKey]
+            )
+        ) {
+            return
+        }
+        if (!inFlightScreenPaths.add(normKey)) return
+        try {
+            val now = System.currentTimeMillis()
+            val lastSeen = recentObservedPaths[normKey] ?: 0L
+            if (now - lastSeen < 12_000L) return
 
-        // 确认文件已稳定写完（防 0 字节或半写入 JPEG 触发误判并错锁 12 秒）
-        val len1 = file.length()
-        if (len1 < 2048L) {
-            delay(260L)
-            if (!file.isFile || file.length() < 2048L) return
-        } else {
-            delay(120L)
-            if (!file.isFile || file.length() != len1) {
-                delay(240L)
+            // 确认文件已稳定写完（防 0 字节或半写入 JPEG 触发误判并错锁 12 秒）
+            val len1 = file.length()
+            if (len1 < 2048L) {
+                delay(260L)
                 if (!file.isFile || file.length() < 2048L) return
+            } else {
+                delay(120L)
+                if (!file.isFile || file.length() != len1) {
+                    delay(240L)
+                    if (!file.isFile || file.length() < 2048L) return
+                }
             }
-        }
-        recentObservedPaths[normKey] = System.currentTimeMillis()
+            val finalSize = file.length()
+            val finalMtime = file.lastModified()
+            // 等待落盘后再二次复核跳过表，防止等待期间恰好被用户操作
+            if (shouldSkipAutoScreen(
+                    path = latestPath,
+                    size = finalSize,
+                    modifiedMs = finalMtime,
+                    vaultOriginalPaths = allVaultOriginalPaths(),
+                    restoredExemptPaths = readRestoredExemptPaths(),
+                    screenedFingerprints = readScreenedFingerprints(),
+                    selfMutatingUntilMs = selfMutatingPaths[normKey]
+                )
+            ) {
+                return
+            }
+            recentObservedPaths[normKey] = System.currentTimeMillis()
 
-        val t0 = System.currentTimeMillis()
-        val threshold = resolveEffectiveThreshold()
+            val t0 = System.currentTimeMillis()
+            val threshold = resolveEffectiveThreshold()
 
-        // 1. 优先复用 Room 已有识别分与幻影坦克双层标签
-        val existingRow = runCatching { database.imageResultDao().getResultByPath(latestPath) }.getOrNull()
-        if (existingRow != null && existingRow.nsfw != null) {
-            val rowTags = parseTagsJson(existingRow.tagsJson)
-            val (shouldHide, effScore) = evaluateAutoHideDecision(rowTags, existingRow.nsfw, threshold, cfg.phantomTankPolicy)
+            // 1. 优先复用 Room 已有识别分与幻影坦克双层标签
+            val existingRow = runCatching { database.imageResultDao().getResultByPath(latestPath) }.getOrNull()
+            if (existingRow != null && existingRow.nsfw != null) {
+                val rowTags = parseTagsJson(existingRow.tagsJson)
+                val (shouldHide, effScore) = evaluateAutoHideDecision(rowTags, existingRow.nsfw, threshold, cfg.phantomTankPolicy)
+                val elapsed = System.currentTimeMillis() - t0
+                if (shouldHide) {
+                    val qRes = quarantineImage(latestPath, effScore)
+                    if (qRes.isSuccess) {
+                        recordScreenedFingerprint(latestPath, finalSize, finalMtime)
+                        appendScreenLog(FastScreenLogEntry(System.currentTimeMillis(), file.name, "已有分析记录", elapsed, effScore, "已自动隐藏"))
+                    } else {
+                        appendScreenLog(FastScreenLogEntry(System.currentTimeMillis(), file.name, "已有分析记录", elapsed, effScore, "移入失败已保留原图"))
+                    }
+                } else {
+                    recordScreenedFingerprint(latestPath, finalSize, finalMtime)
+                    appendScreenLog(FastScreenLogEntry(System.currentTimeMillis(), file.name, "已有分析记录", elapsed, effScore, "安全放行"))
+                }
+                return
+            }
+
+            val bytes = runCatching { file.readBytes() }.getOrNull() ?: return
+            val ext = file.extension.lowercase()
+            val isPotentialPhantom = ext == "png" || ext == "webp" || ext == "gif"
+            val phantomDetected = if (isPotentialPhantom && cfg.phantomTankPolicy != PhantomTankHidePolicy.IGNORE) {
+                runCatching { PhantomTankDetector.detect(bytes, isGif = ext == "gif").isPhantomTank }.getOrDefault(false)
+            } else false
+
+            if (phantomDetected && cfg.phantomTankPolicy == PhantomTankHidePolicy.HIDE_ALL) {
+                val qRes = quarantineImage(latestPath, threshold)
+                if (qRes.isSuccess) {
+                    recordScreenedFingerprint(latestPath, finalSize, finalMtime)
+                }
+                appendScreenLog(
+                    FastScreenLogEntry(
+                        timestampMs = System.currentTimeMillis(),
+                        fileName = file.name,
+                        modelName = "幻影坦克字节探测",
+                        elapsedMs = System.currentTimeMillis() - t0,
+                        score = threshold,
+                        outcome = if (qRes.isSuccess) "幻影坦克强制隐藏" else "移入失败已保留原图"
+                    )
+                )
+                return
+            }
+
+            // 2. 显式选择首筛模型：工作台选定 → 专职轻量 NSFW → 设置激活 ONNX → 任意已装 ONNX
+            val allPackages = runCatching { localOnnxClassifierService.listPackages() }.getOrDefault(emptyList())
+            val activeAppOnnxId = runCatching { configRepository.loadConfig().activeOnnxPackageId }.getOrNull()
+            val screenerPkg = LocalOnnxClassifierService.resolveBestNsfwScreenerPackage(
+                packages = allPackages,
+                preferredId = cfg.preferredScreenerPkgId,
+                activeAppOnnxId = activeAppOnnxId
+            )
+            if (screenerPkg == null) {
+                appendScreenLog(
+                    FastScreenLogEntry(
+                        timestampMs = System.currentTimeMillis(),
+                        fileName = file.name,
+                        modelName = "未安装本地模型",
+                        elapsedMs = System.currentTimeMillis() - t0,
+                        score = null,
+                        outcome = "未配置 ONNX 模型，已跳过"
+                    )
+                )
+                return
+            }
+
+            val fastScore = runCatching {
+                if (phantomDetected && ext != "gif") {
+                    val blackBytes = PhantomTankDetector.composeStaticOnBackground(bytes, Color.BLACK)
+                    val whiteBytes = PhantomTankDetector.composeStaticOnBackground(bytes, Color.WHITE)
+                    val inputs = buildList {
+                        if (blackBytes != null) add("$latestPath#pt_black" to blackBytes)
+                        if (whiteBytes != null) add("$latestPath#pt_white" to whiteBytes)
+                    }.ifEmpty { listOf(latestPath to bytes) }
+                    val preds = localOnnxClassifierService.classifyImages(screenerPkg.id, inputs)
+                    val bScore = if (blackBytes != null) preds.getOrNull(0)?.result?.nsfw ?: 0f else 0f
+                    val wScore = when {
+                        blackBytes != null && whiteBytes != null -> preds.getOrNull(1)?.result?.nsfw ?: 0f
+                        whiteBytes != null -> preds.getOrNull(0)?.result?.nsfw ?: 0f
+                        else -> 0f
+                    }
+                    when (cfg.phantomTankPolicy) {
+                        PhantomTankHidePolicy.COVER_ONLY -> wScore
+                        PhantomTankHidePolicy.IGNORE -> 0f
+                        else -> maxOf(bScore, wScore)
+                    }
+                } else {
+                    val preds = localOnnxClassifierService.classifyImages(
+                        packageId = screenerPkg.id,
+                        images = listOf(latestPath to bytes)
+                    )
+                    preds.firstOrNull()?.result?.nsfw
+                }
+            }.getOrNull()
+
             val elapsed = System.currentTimeMillis() - t0
-            if (shouldHide) {
-                quarantineImage(latestPath, effScore)
-                appendScreenLog(FastScreenLogEntry(System.currentTimeMillis(), file.name, "已有分析记录", elapsed, effScore, "已自动隐藏"))
-            } else {
-                appendScreenLog(FastScreenLogEntry(System.currentTimeMillis(), file.name, "已有分析记录", elapsed, effScore, "安全放行"))
+            if (fastScore == null) {
+                appendScreenLog(FastScreenLogEntry(System.currentTimeMillis(), file.name, screenerPkg.name, elapsed, null, "推理失败已跳过"))
+                return
             }
-            return
-        }
 
-        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return
-        val ext = file.extension.lowercase()
-        val isPotentialPhantom = ext == "png" || ext == "webp" || ext == "gif"
-        val phantomDetected = if (isPotentialPhantom && cfg.phantomTankPolicy != PhantomTankHidePolicy.IGNORE) {
-            runCatching { PhantomTankDetector.detect(bytes, isGif = ext == "gif").isPhantomTank }.getOrDefault(false)
-        } else false
-
-        if (phantomDetected && cfg.phantomTankPolicy == PhantomTankHidePolicy.HIDE_ALL) {
-            quarantineImage(latestPath, threshold)
-            appendScreenLog(
-                FastScreenLogEntry(
-                    timestampMs = System.currentTimeMillis(),
-                    fileName = file.name,
-                    modelName = "幻影坦克字节探测",
-                    elapsedMs = System.currentTimeMillis() - t0,
-                    score = threshold,
-                    outcome = "幻影坦克强制隐藏"
+            recordScreenedFingerprint(latestPath, finalSize, finalMtime)
+            if (fastScore >= threshold) {
+                Log.i(TAG, "Fast ONNX shield (${screenerPkg.name}) intercepted NSFW ($fastScore, ${elapsed}ms): ${file.name}")
+                val qRes = quarantineImage(latestPath, fastScore)
+                appendScreenLog(
+                    FastScreenLogEntry(
+                        System.currentTimeMillis(),
+                        file.name,
+                        screenerPkg.name,
+                        elapsed,
+                        fastScore,
+                        if (qRes.isSuccess) "已自动隐藏" else "移入失败已保留原图"
+                    )
                 )
-            )
-            return
-        }
-
-        // 2. 显式选择首筛模型：工作台选定 → 专职轻量 NSFW → 设置激活 ONNX → 任意已装 ONNX
-        val allPackages = runCatching { localOnnxClassifierService.listPackages() }.getOrDefault(emptyList())
-        val activeAppOnnxId = runCatching { configRepository.loadConfig().activeOnnxPackageId }.getOrNull()
-        val screenerPkg = LocalOnnxClassifierService.resolveBestNsfwScreenerPackage(
-            packages = allPackages,
-            preferredId = cfg.preferredScreenerPkgId,
-            activeAppOnnxId = activeAppOnnxId
-        )
-        if (screenerPkg == null) {
-            appendScreenLog(
-                FastScreenLogEntry(
-                    timestampMs = System.currentTimeMillis(),
-                    fileName = file.name,
-                    modelName = "未安装本地模型",
-                    elapsedMs = System.currentTimeMillis() - t0,
-                    score = null,
-                    outcome = "未配置 ONNX 模型，已跳过"
-                )
-            )
-            return
-        }
-
-        val fastScore = runCatching {
-            if (phantomDetected && ext != "gif") {
-                val blackBytes = PhantomTankDetector.composeStaticOnBackground(bytes, Color.BLACK)
-                val whiteBytes = PhantomTankDetector.composeStaticOnBackground(bytes, Color.WHITE)
-                val inputs = buildList {
-                    if (blackBytes != null) add("$latestPath#pt_black" to blackBytes)
-                    if (whiteBytes != null) add("$latestPath#pt_white" to whiteBytes)
-                }.ifEmpty { listOf(latestPath to bytes) }
-                val preds = localOnnxClassifierService.classifyImages(screenerPkg.id, inputs)
-                val bScore = if (blackBytes != null) preds.getOrNull(0)?.result?.nsfw ?: 0f else 0f
-                val wScore = when {
-                    blackBytes != null && whiteBytes != null -> preds.getOrNull(1)?.result?.nsfw ?: 0f
-                    whiteBytes != null -> preds.getOrNull(0)?.result?.nsfw ?: 0f
-                    else -> 0f
-                }
-                when (cfg.phantomTankPolicy) {
-                    PhantomTankHidePolicy.COVER_ONLY -> wScore
-                    PhantomTankHidePolicy.IGNORE -> 0f
-                    else -> maxOf(bScore, wScore)
-                }
             } else {
-                val preds = localOnnxClassifierService.classifyImages(
-                    packageId = screenerPkg.id,
-                    images = listOf(latestPath to bytes)
-                )
-                preds.firstOrNull()?.result?.nsfw
+                appendScreenLog(FastScreenLogEntry(System.currentTimeMillis(), file.name, screenerPkg.name, elapsed, fastScore, "安全放行"))
             }
-        }.getOrNull()
-
-        val elapsed = System.currentTimeMillis() - t0
-        if (fastScore == null) {
-            appendScreenLog(FastScreenLogEntry(System.currentTimeMillis(), file.name, screenerPkg.name, elapsed, null, "推理失败已跳过"))
-            return
-        }
-
-        if (fastScore >= threshold) {
-            Log.i(TAG, "Fast ONNX shield (${screenerPkg.name}) intercepted NSFW ($fastScore, ${elapsed}ms): ${file.name}")
-            quarantineImage(latestPath, fastScore)
-            appendScreenLog(FastScreenLogEntry(System.currentTimeMillis(), file.name, screenerPkg.name, elapsed, fastScore, "已自动隐藏"))
-        } else {
-            appendScreenLog(FastScreenLogEntry(System.currentTimeMillis(), file.name, screenerPkg.name, elapsed, fastScore, "安全放行"))
+        } finally {
+            inFlightScreenPaths.remove(normKey)
         }
     }
 
@@ -752,13 +916,15 @@ class PrivacyVaultService @Inject constructor(
     }
 
     /**
-     * 将单张敏感图片移入 App 私有安全舱，完整保留原始拍摄/修改时间与 AI 标签描述快照，并通知首页实时刷新。
+     * 将单张敏感图片移入 App 私有安全舱：
+     * - 全程包裹 NonCancellable（绝不因协程取消导致“删了原图没写索引”丢图）
+     * - 严格采用「复制到安全舱 -> 字节校验 -> 写前落盘 vault_index.json -> 标记防自毁窗 -> 再清理原图/写占位」事务顺序。
      */
     suspend fun quarantineImage(
         sourcePath: String,
         nsfwScore: Float,
         modeOverride: VaultIsolationMode? = null
-    ): Result<VaultEntry> = withContext(Dispatchers.IO) {
+    ): Result<VaultEntry> = withContext(NonCancellable + Dispatchers.IO) {
         val res = mutex.withLock {
             runCatching {
                 require(!sourcePath.startsWith("alist://")) { "仅支持隔离本机存储文件" }
@@ -766,8 +932,12 @@ class PrivacyVaultService @Inject constructor(
                 require(srcFile.exists() && srcFile.isFile) { "源文件不存在：$sourcePath" }
                 val mode = modeOverride ?: _config.value.isolationMode
 
+                // 手动或确认重新移入时，移除历史移出豁免标记
+                removeRestoredExemptPath(srcFile.absolutePath)
+
                 val current = loadEntriesInternal().toMutableList()
                 current.firstOrNull { it.originalPath.equals(sourcePath, ignoreCase = true) }?.let { existing ->
+                    markSelfMutatingPath(existing.originalPath)
                     relockExistingEntryLocked(existing, current)
                     return@runCatching existing
                 }
@@ -777,6 +947,7 @@ class PrivacyVaultService @Inject constructor(
                 val vaultFileName = "${entryId}.${ext}.vault"
                 val vaultFile = File(vaultItemsDir, vaultFileName)
                 val origSize = srcFile.length()
+                require(origSize > 0L) { "源文件为空，拒绝移入：$sourcePath" }
                 val (origDateTakenMs, origModifiedMs) = readOriginalTimestamps(srcFile)
 
                 // 读取 Room 中已有标签/分类/描述快照，确保进入隐藏相册后元数据完整不丢失
@@ -793,20 +964,7 @@ class PrivacyVaultService @Inject constructor(
                     runCatching { vaultFile.setLastModified(origModifiedMs) }
                 }
 
-                // 2. 执行隔离（彻底隐藏：删原文件与 MediaStore；占位替换：原位写占位图并严格回写原始时间戳）
-                if (mode == VaultIsolationMode.DYNAMIC_CAMOUFLAGE) {
-                    writeCamouflagePlaceholder(srcFile, vaultFile)
-                    val scannedUri = scanMediaFileAwait(srcFile.absolutePath)
-                    applyOriginalTimestamps(
-                        file = srcFile,
-                        scannedUri = scannedUri,
-                        dateTakenMs = origDateTakenMs,
-                        modifiedMs = origModifiedMs
-                    )
-                } else {
-                    purgePublicFileAndMediaStore(srcFile)
-                }
-
+                // 2. Write-Ahead 写前持久化索引：即便后续删除原图或进程意外中断，安全舱索引也 100% 在盘！
                 val entry = VaultEntry(
                     id = entryId,
                     originalPath = srcFile.absolutePath,
@@ -827,6 +985,21 @@ class PrivacyVaultService @Inject constructor(
                 )
                 current.add(0, entry)
                 saveEntriesInternal(current)
+
+                // 3. 标记 8 秒防自毁静音窗，再执行公开路径隔离/占位替换
+                markSelfMutatingPath(srcFile.absolutePath)
+                if (mode == VaultIsolationMode.DYNAMIC_CAMOUFLAGE) {
+                    writeCamouflagePlaceholder(srcFile, vaultFile)
+                    val scannedUri = scanMediaFileAwait(srcFile.absolutePath)
+                    applyOriginalTimestamps(
+                        file = srcFile,
+                        scannedUri = scannedUri,
+                        dateTakenMs = origDateTakenMs,
+                        modifiedMs = origModifiedMs
+                    )
+                } else {
+                    purgePublicFileAndMediaStore(srcFile)
+                }
                 entry
             }
         }
@@ -942,9 +1115,12 @@ class PrivacyVaultService @Inject constructor(
     }
 
     /**
-     * 永久还原图片到原公有相册目录，无损恢复原始拍摄/修改时间与 Room 标签记录，并等待 MediaStore 入库后通知刷新。
+     * 永久还原图片到公有相册目录：
+     * - 严格校验安全舱备份存在且完整后才移除索引、最后删安全舱副本；
+     * - 原父目录若受权限/路径失效限制，自动兜底到 `Pictures/AIAlbumRestored`（绝不 silently 删除索引丢图）；
+     * - 永久加入移出豁免列表 + 8 秒自触发静音，彻底防止 MediaScanner 刚扫描完就被自动首筛反手二次隐藏丢失！
      */
-    suspend fun restoreImage(entryId: String): Result<File> = withContext(Dispatchers.IO) {
+    suspend fun restoreImage(entryId: String): Result<File> = withContext(NonCancellable + Dispatchers.IO) {
         relockJobs.remove(entryId)?.cancel()
         var restoredPath: String? = null
         val res = mutex.withLock {
@@ -954,50 +1130,92 @@ class PrivacyVaultService @Inject constructor(
                 require(idx >= 0) { "安全舱中未找到该记录" }
                 val entry = current[idx]
                 val vaultFile = getVaultFile(entry)
-                val targetFile = File(entry.originalPath)
-                targetFile.parentFile?.mkdirs()
-
-                if (vaultFile.exists()) {
-                    vaultFile.copyTo(targetFile, overwrite = true)
-                    vaultFile.delete()
+                require(vaultFile.exists() && vaultFile.isFile && vaultFile.length() > 0L) {
+                    "安全舱备份文件不存在或为空，已保留记录以防丢失"
                 }
-                val scannedUri = scanMediaFileAwait(targetFile.absolutePath)
+                val expectedSize = vaultFile.length()
+
+                val desiredTarget = File(entry.originalPath)
+                val actualTarget: File = run {
+                    val primaryOk = runCatching {
+                        desiredTarget.parentFile?.mkdirs()
+                        markSelfMutatingPath(desiredTarget.absolutePath)
+                        vaultFile.copyTo(desiredTarget, overwrite = true)
+                        desiredTarget.exists() && desiredTarget.length() == expectedSize
+                    }.getOrDefault(false)
+                    if (primaryOk) {
+                        desiredTarget
+                    } else {
+                        val fallbackDir = File(
+                            android.os.Environment.getExternalStoragePublicDirectory(
+                                android.os.Environment.DIRECTORY_PICTURES
+                            ),
+                            "AIAlbumRestored"
+                        ).apply { mkdirs() }
+                        val rawName = entry.displayName.ifBlank { desiredTarget.name.ifBlank { "restored_${System.currentTimeMillis()}.jpg" } }
+                        var candidate = File(fallbackDir, rawName)
+                        if (candidate.exists()) {
+                            val base = candidate.nameWithoutExtension
+                            val ext = candidate.extension
+                            var n = 1
+                            while (candidate.exists() && n < 200) {
+                                candidate = File(fallbackDir, if (ext.isNotEmpty()) "${base}_$n.$ext" else "${base}_$n")
+                                n++
+                            }
+                        }
+                        markSelfMutatingPath(candidate.absolutePath)
+                        vaultFile.copyTo(candidate, overwrite = true)
+                        require(candidate.exists() && candidate.length() == expectedSize) {
+                            runCatching { candidate.delete() }
+                            "恢复写入与大小校验失败，原图已安全保留在隐私空间"
+                        }
+                        candidate
+                    }
+                }
+
+                // 在调用 MediaScanner 之前登记防自毁窗 + 永久移出豁免，杜绝刚移出就被首筛抓回！
+                markSelfMutatingPath(actualTarget.absolutePath)
+                addRestoredExemptPaths(entry.originalPath, actualTarget.absolutePath)
+                rememberRestoredDirectory(actualTarget.parentFile?.absolutePath)
+
+                // 先同步元数据快照（按实际落盘路径，保证在相册中立即可见原标签/描述）
+                restoreMetadataSnapshotForPathLocked(entry, actualTarget.absolutePath)
+
+                // 目标文件已校验无误，此时才安全更新索引并删除安全舱副本
+                current.removeAt(idx)
+                saveEntriesInternal(current)
+                runCatching { vaultFile.delete() }
+
+                val scannedUri = scanMediaFileAwait(actualTarget.absolutePath)
                 applyOriginalTimestamps(
-                    file = targetFile,
+                    file = actualTarget,
                     scannedUri = scannedUri,
                     dateTakenMs = entry.originalDateTakenMs,
                     modifiedMs = entry.originalModifiedMs
                 )
-                rememberRestoredDirectory(targetFile.parentFile?.absolutePath)
-
-                // 若 Room 记录已被清理，自动用安全舱快照回填标签与描述
-                restoreMetadataSnapshotIfMissingLocked(entry)
-
-                current.removeAt(idx)
-                saveEntriesInternal(current)
-                restoredPath = targetFile.absolutePath
-                targetFile
+                restoredPath = actualTarget.absolutePath
+                actualTarget
             }
         }
         restoredPath?.let { emitMutatedPaths(setOf(it)) }
         res
     }
 
-    private suspend fun restoreMetadataSnapshotIfMissingLocked(entry: VaultEntry) {
+    private suspend fun restoreMetadataSnapshotForPathLocked(entry: VaultEntry, targetPath: String) {
         val safeTags = entry.safeSavedTags
         val hasSnapshot = !entry.savedCategory.isNullOrBlank() ||
             safeTags.isNotEmpty() ||
             !entry.savedDescription.isNullOrBlank()
         if (!hasSnapshot) return
         val dao = database.imageResultDao()
-        val existing = runCatching { dao.getResultByPath(entry.originalPath) }.getOrNull()
+        val existing = runCatching { dao.getResultByPath(targetPath) }.getOrNull()
         if (existing != null) return
         runCatching {
             dao.insert(
                 ImageResultEntity(
                     id = UUID.randomUUID().toString(),
                     taskId = null,
-                    imagePath = entry.originalPath,
+                    imagePath = targetPath,
                     status = "completed",
                     processedAt = System.currentTimeMillis().toString(),
                     category = entry.savedCategory ?: "未分类",
@@ -1014,10 +1232,62 @@ class PrivacyVaultService @Inject constructor(
         }
     }
 
+    private suspend fun restoreMetadataSnapshotIfMissingLocked(entry: VaultEntry) {
+        restoreMetadataSnapshotForPathLocked(entry, entry.originalPath)
+    }
+
+    /**
+     * 自动扫描并自愈找回因历史竞态/闪退残留在 `filesDir/privacy_vault/items/` 的孤儿 `.vault` 文件，
+     * 让未写入索引的原图重新在隐私空间可见，避免任何隐性丢图！
+     */
+    private fun recoverOrphanedVaultFilesLocked(): Int {
+        val files = vaultItemsDir.listFiles()?.toList().orEmpty()
+        if (files.isEmpty()) return 0
+        val current = loadEntriesInternal().toMutableList()
+        val indexedNames = current.map { it.vaultFileName }.toSet()
+        val orphans = findOrphanVaultFiles(files, indexedNames)
+        if (orphans.isEmpty()) return 0
+
+        val fallbackDir = File(
+            android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_PICTURES
+            ),
+            "AIAlbumRecovered"
+        ).absolutePath
+
+        var recovered = 0
+        for (orphan in orphans) {
+            val baseWithoutVault = orphan.name.removeSuffix(".vault")
+            val ext = baseWithoutVault.substringAfterLast('.', "jpg").lowercase(Locale.ROOT).ifBlank { "jpg" }
+            val mtime = orphan.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+            val displayName = "recovered_${mtime}_${recovered + 1}.$ext"
+            val entry = VaultEntry(
+                id = UUID.randomUUID().toString(),
+                originalPath = "$fallbackDir/$displayName",
+                vaultFileName = orphan.name,
+                displayName = displayName,
+                nsfwScore = 0.85f,
+                quarantinedAtMs = mtime,
+                isolationMode = _config.value.isolationMode.key,
+                tempUnfrozenUntilMs = 0L,
+                originalSize = orphan.length(),
+                originalModifiedMs = mtime,
+                originalDateTakenMs = mtime
+            )
+            current.add(0, entry)
+            recovered++
+        }
+        if (recovered > 0) {
+            saveEntriesInternal(current)
+            Log.w(TAG, "Recovered $recovered orphan vault media file(s) back into Privacy Vault index")
+        }
+        return recovered
+    }
+
     /**
      * 彻底销毁安全舱中的图片（同时清理占位图或临时解冻副本）。
      */
-    suspend fun deleteFromVaultPermanently(entryId: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun deleteFromVaultPermanently(entryId: String): Result<Unit> = withContext(NonCancellable + Dispatchers.IO) {
         relockJobs.remove(entryId)?.cancel()
         var deletedPath: String? = null
         val res = mutex.withLock {
@@ -1026,6 +1296,7 @@ class PrivacyVaultService @Inject constructor(
                 val idx = current.indexOfFirst { it.id == entryId }
                 if (idx < 0) return@runCatching
                 val entry = current[idx]
+                markSelfMutatingPath(entry.originalPath)
                 runCatching { getVaultFile(entry).delete() }
                 val orig = File(entry.originalPath)
                 if (orig.exists()) {
@@ -1046,7 +1317,7 @@ class PrivacyVaultService @Inject constructor(
     suspend fun temporarilyReleaseImage(
         entryId: String,
         durationMs: Long = DEFAULT_TEMP_RELEASE_MS
-    ): Result<VaultEntry> = withContext(Dispatchers.IO) {
+    ): Result<VaultEntry> = withContext(NonCancellable + Dispatchers.IO) {
         var releasedPath: String? = null
         val res = mutex.withLock {
             runCatching {
@@ -1059,6 +1330,7 @@ class PrivacyVaultService @Inject constructor(
 
                 val targetFile = File(entry.originalPath)
                 targetFile.parentFile?.mkdirs()
+                markSelfMutatingPath(targetFile.absolutePath)
                 vaultFile.copyTo(targetFile, overwrite = true)
                 val scannedUri = scanMediaFileAwait(targetFile.absolutePath)
                 applyOriginalTimestamps(
@@ -1087,13 +1359,14 @@ class PrivacyVaultService @Inject constructor(
     /**
      * 一键立即收回所有处于临时显示状态的图片，完成后统一广播首页相册即时刷新。
      */
-    suspend fun relockAllTemporaryReleases(): Int = withContext(Dispatchers.IO) {
+    suspend fun relockAllTemporaryReleases(): Int = withContext(NonCancellable + Dispatchers.IO) {
         val mutated = mutableSetOf<String>()
         val count = mutex.withLock {
             val current = loadEntriesInternal().toMutableList()
             val active = current.filter { it.tempUnfrozenUntilMs > 0L }
             for (entry in active) {
                 relockJobs.remove(entry.id)?.cancel()
+                markSelfMutatingPath(entry.originalPath)
                 relockExistingEntryLocked(entry, current)
                 mutated.add(entry.originalPath)
             }
@@ -1108,13 +1381,14 @@ class PrivacyVaultService @Inject constructor(
     /**
      * 立即二次隐藏某个处于「临时显示」状态的图片。
      */
-    suspend fun relockTemporaryRelease(entryId: String): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun relockTemporaryRelease(entryId: String): Result<Unit> = withContext(NonCancellable + Dispatchers.IO) {
         relockJobs.remove(entryId)?.cancel()
         var relockedPath: String? = null
         val res = mutex.withLock {
             runCatching {
                 val current = loadEntriesInternal().toMutableList()
                 val entry = current.firstOrNull { it.id == entryId } ?: return@runCatching
+                markSelfMutatingPath(entry.originalPath)
                 relockExistingEntryLocked(entry, current)
                 relockedPath = entry.originalPath
             }
@@ -1126,7 +1400,7 @@ class PrivacyVaultService @Inject constructor(
     /**
      * 检查并立刻二次隐藏所有已过期的临时解冻条目（防止应用退后台/进程重建后遗留公有副本）。
      */
-    suspend fun enforceExpiredTemporaryReleases() = withContext(Dispatchers.IO) {
+    suspend fun enforceExpiredTemporaryReleases() = withContext(NonCancellable + Dispatchers.IO) {
         val mutated = mutableSetOf<String>()
         mutex.withLock {
             val current = loadEntriesInternal().toMutableList()
@@ -1134,6 +1408,7 @@ class PrivacyVaultService @Inject constructor(
             val expired = findExpiredTempReleases(current, now)
             if (expired.isNotEmpty()) {
                 for (entry in expired) {
+                    markSelfMutatingPath(entry.originalPath)
                     relockExistingEntryLocked(entry, current)
                     mutated.add(entry.originalPath)
                 }
@@ -1148,6 +1423,7 @@ class PrivacyVaultService @Inject constructor(
     }
 
     suspend fun refreshVaultList(): List<VaultEntry> = withContext(Dispatchers.IO) {
+        mutex.withLock { recoverOrphanedVaultFilesLocked() }
         enforceExpiredTemporaryReleases()
         mutex.withLock { reloadEntriesLocked() }
     }

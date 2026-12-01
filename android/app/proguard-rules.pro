@@ -90,6 +90,8 @@
 -keep class com.example.albumassistant.data.service.AlistSyncLogEntry { *; }
 -keep class com.example.albumassistant.data.service.LocalAlbumSyncFolder { *; }
 -keep class com.example.albumassistant.data.service.AlistSyncRuntimeState { *; }
+-keep class com.example.albumassistant.data.service.AlistCloudTagEntry { *; }
+-keep class com.example.albumassistant.data.service.AlistCloudTagManifest { *; }
 -keep class com.example.albumassistant.data.local.entity.** { *; }
 
 # Native JPEG XL & AVIF/HEIF (JNI bindings & custom exceptions)

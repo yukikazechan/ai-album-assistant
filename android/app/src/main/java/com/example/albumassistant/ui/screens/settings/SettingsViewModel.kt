@@ -2378,6 +2378,23 @@ class SettingsViewModel @Inject constructor(
             _uiState.update { it.copy(message = "已重置本机同步账本（云端备份文件保留）") }
         }
     }
+
+    fun triggerAlistSyncBack(downloadMissingMedia: Boolean) {
+        viewModelScope.launch {
+            if (_uiState.value.alistUrl.isBlank()) {
+                _uiState.update { it.copy(error = "请先在「照片来源」配置 AList 服务") }
+                return@launch
+            }
+            saveConfig(immediate = true)
+            alistAutoSyncService.syncBackFromCloud(downloadMissingMedia = downloadMissingMedia, silent = false)
+                .onSuccess { summary ->
+                    _uiState.update { it.copy(message = summary) }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(error = "云端回传失败：${err.message ?: "请检查 AList 连接"}") }
+                }
+        }
+    }
 }
 
 /**
