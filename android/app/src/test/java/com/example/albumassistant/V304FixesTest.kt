@@ -360,4 +360,75 @@ class V304FixesTest {
             )
         )
     }
+
+    @Test
+    fun staticAvifQualityMappingAndEstimate_beatsWebpAtDefaultPresets() {
+        assertEquals(57, ImageTransformService.resolveStaticAvifQuality(72, lossless = false))
+        assertEquals(61, ImageTransformService.resolveStaticAvifQuality(80, lossless = false))
+        assertEquals(96, ImageTransformService.resolveStaticAvifQuality(100, lossless = false))
+        assertEquals(100, ImageTransformService.resolveStaticAvifQuality(72, lossless = true))
+
+        val avifEst = ImageTransformService.estimateConvertedSize(
+            beforeBytes = 3_500_000L,
+            sourceExt = "jpg",
+            targetFormat = TargetImageFormat.AVIF,
+            quality = 72,
+            lossless = false,
+            sourceWidth = 3000,
+            sourceHeight = 4000,
+            outputWidth = 3000,
+            outputHeight = 4000,
+            isVideoSource = false
+        )
+        val webpEst = ImageTransformService.estimateConvertedSize(
+            beforeBytes = 3_500_000L,
+            sourceExt = "jpg",
+            targetFormat = TargetImageFormat.WEBP,
+            quality = 80,
+            lossless = false,
+            sourceWidth = 3000,
+            sourceHeight = 4000,
+            outputWidth = 3000,
+            outputHeight = 4000,
+            isVideoSource = false
+        )
+        assertTrue(
+            "Expected AVIF Q72 (${avifEst.estimatedBytes}) < WebP Q80 (${webpEst.estimatedBytes})",
+            avifEst.estimatedBytes < webpEst.estimatedBytes
+        )
+    }
+
+    @Test
+    fun rustJxlRgbaPremultiplyAndUnpremultiply_preservesTransparentTone() {
+        // Straight RGBA: semi-transparent white (255, 255, 255, 128), zero-alpha (200, 100, 50, 0), opaque (12, 34, 56, 255)
+        val rgba = byteArrayOf(
+            0x7F, 0x00, 0x00, 0x00, // dummy 4-byte header offset
+            255.toByte(), 255.toByte(), 255.toByte(), 128.toByte(),
+            200.toByte(), 100.toByte(), 50.toByte(), 0,
+            12, 34, 56, 255.toByte()
+        )
+        RustAlbumCore.premultiplyStraightRgbaInPlace(rgba, offset = 4, byteLength = 12)
+        // Pixel 0: (255 * 128 + 127) / 255 = 128 -> avoids white-bg overexposure & black-bg blowout
+        assertEquals(128, rgba[4].toInt() and 0xFF)
+        assertEquals(128, rgba[5].toInt() and 0xFF)
+        assertEquals(128, rgba[6].toInt() and 0xFF)
+        assertEquals(128, rgba[7].toInt() and 0xFF)
+        // Pixel 1: A=0 -> RGB cleared to 0
+        assertEquals(0, rgba[8].toInt() and 0xFF)
+        assertEquals(0, rgba[9].toInt() and 0xFF)
+        assertEquals(0, rgba[10].toInt() and 0xFF)
+        assertEquals(0, rgba[11].toInt() and 0xFF)
+        // Pixel 2: A=255 -> unchanged
+        assertEquals(12, rgba[12].toInt() and 0xFF)
+        assertEquals(34, rgba[13].toInt() and 0xFF)
+        assertEquals(56, rgba[14].toInt() and 0xFF)
+        assertEquals(255, rgba[15].toInt() and 0xFF)
+
+        // Round-trip back to straight RGBA for libjxl anim encoder (alpha_premultiplied=0)
+        RustAlbumCore.unpremultiplyRgbaInPlace(rgba, offset = 4, byteLength = 12)
+        assertEquals(255, rgba[4].toInt() and 0xFF)
+        assertEquals(255, rgba[5].toInt() and 0xFF)
+        assertEquals(255, rgba[6].toInt() and 0xFF)
+        assertEquals(128, rgba[7].toInt() and 0xFF)
+    }
 }

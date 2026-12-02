@@ -242,6 +242,7 @@ object RustAlbumCore {
                     val durMs = ByteBuffer.wrap(raw, pos, 4).order(ByteOrder.LITTLE_ENDIAN).int.coerceIn(20, 5000)
                     pos += 4
                     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    premultiplyStraightRgbaInPlace(raw, pos, frameRgbaBytes)
                     bmp.copyPixelsFromBuffer(ByteBuffer.wrap(raw, pos, frameRgbaBytes))
                     pos += frameRgbaBytes
                     frames.add(JxlAnimationFrame(bmp, durMs))
@@ -440,7 +441,8 @@ object RustAlbumCore {
     class JxlAnimSession internal constructor(
         private var handle: Long,
         private val width: Int,
-        private val height: Int
+        private val height: Int,
+        private val hasAlpha: Boolean
     ) : java.io.Closeable {
         private var pixelBuf: ByteBuffer? = null
 
@@ -462,7 +464,12 @@ object RustAlbumCore {
                     ?: ByteBuffer.allocate(expected).also { pixelBuf = it }
                 buf.clear()
                 argb.copyPixelsToBuffer(buf)
-                nativeJxlAnimAddFrame(handle, buf.array(), durationMs.coerceIn(16, 5000))
+                val raw = buf.array()
+                if (hasAlpha && argb.hasAlpha()) {
+                    // Android ARGB_8888 为预乘像素，而 jxl_anim_enc 声明 alpha_premultiplied=0（直通），写入前须解预乘
+                    unpremultiplyRgbaInPlace(raw, 0, expected)
+                }
+                nativeJxlAnimAddFrame(handle, raw, durationMs.coerceIn(16, 5000))
             } finally {
                 if (argb !== bitmap && !argb.isRecycled) argb.recycle()
             }
@@ -501,7 +508,51 @@ object RustAlbumCore {
         val handle = runCatching {
             nativeJxlAnimCreate(width, height, hasAlpha, quality, effort, lossless)
         }.getOrDefault(0L)
-        return if (handle != 0L) JxlAnimSession(handle, width, height) else null
+        return if (handle != 0L) JxlAnimSession(handle, width, height, hasAlpha) else null
+    }
+
+    /**
+     * Rust (jxl-oxide) 输出直通（Unpremultiplied）RGBA 字节流，而 Android `ARGB_8888` Bitmap 默认要求预乘像素；
+     * 拷贝进 Bitmap 前补齐预乘，彻底杜绝半透明图层在白底合成过曝、黑底合成冲白看不清。
+     */
+    internal fun premultiplyStraightRgbaInPlace(rgba: ByteArray, offset: Int, byteLength: Int) {
+        val end = minOf(rgba.size, offset + byteLength)
+        var i = offset
+        while (i + 3 < end) {
+            val a = rgba[i + 3].toInt() and 0xFF
+            if (a == 0) {
+                rgba[i] = 0
+                rgba[i + 1] = 0
+                rgba[i + 2] = 0
+            } else if (a < 255) {
+                rgba[i] = (((rgba[i].toInt() and 0xFF) * a + 127) / 255).toByte()
+                rgba[i + 1] = (((rgba[i + 1].toInt() and 0xFF) * a + 127) / 255).toByte()
+                rgba[i + 2] = (((rgba[i + 2].toInt() and 0xFF) * a + 127) / 255).toByte()
+            }
+            i += 4
+        }
+    }
+
+    /**
+     * 将 Android `ARGB_8888` 预乘像素还原为直通 RGBA，匹配 `libjxl` 默认 `alpha_premultiplied = 0`。
+     */
+    internal fun unpremultiplyRgbaInPlace(rgba: ByteArray, offset: Int, byteLength: Int) {
+        val end = minOf(rgba.size, offset + byteLength)
+        var i = offset
+        while (i + 3 < end) {
+            val a = rgba[i + 3].toInt() and 0xFF
+            if (a == 0) {
+                rgba[i] = 0
+                rgba[i + 1] = 0
+                rgba[i + 2] = 0
+            } else if (a < 255) {
+                val half = a ushr 1
+                rgba[i] = minOf(255, ((rgba[i].toInt() and 0xFF) * 255 + half) / a).toByte()
+                rgba[i + 1] = minOf(255, ((rgba[i + 1].toInt() and 0xFF) * 255 + half) / a).toByte()
+                rgba[i + 2] = minOf(255, ((rgba[i + 2].toInt() and 0xFF) * 255 + half) / a).toByte()
+            }
+            i += 4
+        }
     }
 
     /**
@@ -526,8 +577,11 @@ object RustAlbumCore {
         val h = header[1]
         val srcW = header[2]
         val srcH = header[3]
+        val raw = packed!!
+        val byteLen = w * h * 4
+        premultiplyStraightRgbaInPlace(raw, 16, byteLen)
         val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(packed!!, 16, w * h * 4))
+        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(raw, 16, byteLen))
         return DecodedBitmapResult(bitmap = bitmap, srcWidth = srcW, srcHeight = srcH)
     }
 

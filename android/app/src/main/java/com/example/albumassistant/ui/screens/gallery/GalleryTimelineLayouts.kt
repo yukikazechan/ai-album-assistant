@@ -539,9 +539,11 @@ fun GalleryTimelineView(
         onColumnsChange(clamped)
     }
 
-    val currentStickyInfo by remember(entries, sections) {
+    val hasFolderStrip = folders.isNotEmpty()
+    val currentStickyInfo by remember(entries, sections, hasFolderStrip) {
         derivedStateOf {
-            val firstIdx = gridState.firstVisibleItemIndex.coerceIn(0, (entries.size - 1).coerceAtLeast(0))
+            val stripOffset = if (hasFolderStrip) 1 else 0
+            val firstIdx = (gridState.firstVisibleItemIndex - stripOffset).coerceIn(0, (entries.size - 1).coerceAtLeast(0))
             when (val e = entries.getOrNull(firstIdx)) {
                 is TimelineGridEntry.MonthHeader -> e.monthKey to e.displayTitle
                 is TimelineGridEntry.PhotoTile -> e.monthKey to e.sectionTitle
@@ -636,14 +638,7 @@ fun GalleryTimelineView(
                         selectedFolderPaths = selectedFolderPaths,
                         favoriteFolders = favoriteFolders,
                         onFolderClick = onFolderClick,
-                        onFolderSelect = onFolderSelect,
-                        modifier = if (isDenseOverview) {
-                            Modifier
-                        } else {
-                            Modifier.animateItemPlacement(
-                                spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
-                            )
-                        }
+                        onFolderSelect = onFolderSelect
                     )
                 }
             }
@@ -663,13 +658,9 @@ fun GalleryTimelineView(
                     }
                 }
             ) { entry ->
-                val placementModifier = if (isDenseOverview) {
-                    Modifier
-                } else {
-                    Modifier.animateItemPlacement(
-                        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
-                    )
-                }
+                // 禁用 LazyVerticalGrid 变跨度项 animateItemPlacement：在「含子目录」前插更新大跨度月份时，
+                // Compose 1.6 LazyGridItemPlacementAnimator 会将退场动画节点滞留在屏幕前列造成“月份标题浮层卡死”。
+                val placementModifier = Modifier
                 when (entry) {
                     is TimelineGridEntry.MonthHeader -> {
                         val canToggle = onToggleMonthCollapse != null

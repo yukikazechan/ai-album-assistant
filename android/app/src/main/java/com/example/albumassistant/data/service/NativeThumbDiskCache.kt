@@ -150,13 +150,25 @@ object NativeThumbDiskCache {
         return runCatching {
             val w = bitmap.width
             val h = bitmap.height
-            val samples = intArrayOf(
-                bitmap.getPixel(0, 0),
-                bitmap.getPixel(w - 1, 0),
-                bitmap.getPixel(0, h - 1),
-                bitmap.getPixel(w - 1, h - 1)
-            )
-            samples.any { (it ushr 24) < 250 }
+            if (w <= 0 || h <= 0) return false
+            val stepX = (w / 16).coerceAtLeast(1)
+            val stepY = (h / 16).coerceAtLeast(1)
+            var y = 0
+            while (y < h) {
+                var x = 0
+                while (x < w) {
+                    if ((bitmap.getPixel(x, y) ushr 24) < 254) return true
+                    x += stepX
+                }
+                if ((bitmap.getPixel(w - 1, y) ushr 24) < 254) return true
+                y += stepY
+            }
+            var x = 0
+            while (x < w) {
+                if ((bitmap.getPixel(x, h - 1) ushr 24) < 254) return true
+                x += stepX
+            }
+            (bitmap.getPixel(w - 1, h - 1) ushr 24) < 254
         }.getOrDefault(false)
     }
 

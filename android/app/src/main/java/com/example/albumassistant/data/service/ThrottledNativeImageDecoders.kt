@@ -317,7 +317,7 @@ class ThrottledJxlDecoder(
             suspend fun decodeFallbackLibJxl(): DecodeResult = withContext(NativeImageDecodeGuard.nativeDecodeDispatcher) {
                 coroutineContext.ensureActive()
                 NativeImageDecodeGuard.withBlockingNativePermit {
-                    val colorConfig = if (maxSide <= 440) JxlColorConfig.RGB_565 else JxlColorConfig.RGBA_8888
+                    val colorConfig = JxlColorConfig.RGBA_8888
                     // 优先使用 FileChannel.map 零拷贝映射，避免 30~80MB 无损 JXL 文件读入 JVM ByteArray 引发 GC 停顿与 OOM
                     if (localFile != null && localFile.exists() && localFile.canRead() && localFile.length() > 0L) {
                         val (targetW, targetH) = if (probedInfo != null && probedInfo.width > 0 && probedInfo.height > 0) {

@@ -873,7 +873,7 @@ class ImageTransformService @Inject constructor(
                 hasDims && effOutPixels > 0.0
             ) {
                 val baseBppAtDefault = when (resolved) {
-                    TargetImageFormat.AVIF -> 0.031
+                    TargetImageFormat.AVIF -> 0.026
                     TargetImageFormat.JXL -> 0.039
                     TargetImageFormat.HEIC -> 0.037
                     TargetImageFormat.WEBP -> 0.050
@@ -1005,9 +1005,15 @@ class ImageTransformService @Inject constructor(
 
                                 try {
                                     if (decodedPatches.size == 4) {
+                                        val patchesHaveAlpha = srcExt !in setOf("jpg", "jpeg") &&
+                                            decodedPatches.any { hasMeaningfulAlpha(it) }
                                         val combined = Bitmap.createBitmap(dstPatchSide * 2, dstPatchSide * 2, Bitmap.Config.ARGB_8888)
                                         val canvas = Canvas(combined)
-                                        canvas.drawColor(Color.WHITE)
+                                        if (patchesHaveAlpha) {
+                                            canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+                                        } else {
+                                            canvas.drawColor(Color.WHITE)
+                                        }
                                         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
                                         val needsColor = edit.filterPreset != ImageFilterPreset.NONE ||
                                             kotlin.math.abs(edit.brightness) > 0.01f ||
@@ -1025,7 +1031,7 @@ class ImageTransformService @Inject constructor(
                                         decodedPatches.forEachIndexed { idx, patch ->
                                             canvas.drawBitmap(patch, null, slots[idx], paint)
                                         }
-                                        combined.setHasAlpha(false)
+                                        combined.setHasAlpha(patchesHaveAlpha)
                                         sampleBitmap = combined
                                         ownsSample = true
                                         isNativeScaleProbe = true
@@ -1157,6 +1163,61 @@ class ImageTransformService @Inject constructor(
             return android.graphics.Rect(left, top, left + cropW, top + cropH)
         }
 
+        /**
+         * 判断位图是否包含真正半透明/全透明像素（快速网格式抽样 < 0.3ms），避免把带过滤镜的 JPG
+         * 或全 255 Alpha 的 PNG 错当透明图去额外编一条无用 Alpha 轨道，同时严格守护真透明图层不丢失。
+         */
+        internal fun hasMeaningfulAlpha(bitmap: Bitmap): Boolean {
+            if (!bitmap.hasAlpha()) return false
+            val w = bitmap.width
+            val h = bitmap.height
+            if (w <= 0 || h <= 0) return false
+            val stepX = (w / 32).coerceAtLeast(1)
+            val stepY = (h / 32).coerceAtLeast(1)
+            var y = 0
+            while (y < h) {
+                var x = 0
+                while (x < w) {
+                    if (Color.alpha(bitmap.getPixel(x, y)) < 254) return true
+                    x += stepX
+                }
+                if (Color.alpha(bitmap.getPixel(w - 1, y)) < 254) return true
+                y += stepY
+            }
+            var x = 0
+            while (x < w) {
+                if (Color.alpha(bitmap.getPixel(x, h - 1)) < 254) return true
+                x += stepX
+            }
+            return Color.alpha(bitmap.getPixel(w - 1, h - 1)) < 254
+        }
+
+        internal fun sourceHasMeaningfulAlpha(srcFile: File, srcExt: String): Boolean {
+            if (srcExt in setOf("jpg", "jpeg")) return false
+            val sample = ImageDecodeCompat.decodeBitmapFromFile(srcFile, maxSide = 256) ?: return false
+            return try {
+                hasMeaningfulAlpha(sample)
+            } finally {
+                if (!sample.isRecycled) sample.recycle()
+            }
+        }
+
+        /**
+         * 静态 AVIF 感知画质映射：
+         * `HeifCoder`（libavif）内部 `quality=72` 对应 `cq_level≈18`（接近 JPEG/WebP 92），
+         * 直接传入会导致相同数字下 AVIF 体积反而大于 WebP 80；映射到 `44..64` 甜点区间配合 `AvifSpeed.SIX/SEVEN`
+         * 可在等效/更高清晰度下稳定取得比 WebP 更小的体积。
+         */
+        fun resolveStaticAvifQuality(userQuality: Int, lossless: Boolean = false): Int {
+            if (lossless) return 100
+            val q = userQuality.coerceIn(40, 100)
+            return when {
+                q <= 50 -> (36f + ((q - 40f) / 10f) * 8f).roundToInt().coerceIn(36, 44)
+                q <= 85 -> (44f + ((q - 50f) / 35f) * 20f).roundToInt().coerceIn(44, 64)
+                else -> (64f + ((q - 85f) / 15f) * 32f).roundToInt().coerceIn(64, 96)
+            }
+        }
+
         internal fun encodeBitmapForFormat(
             context: Context,
             bitmap: Bitmap,
@@ -1165,7 +1226,7 @@ class ImageTransformService @Inject constructor(
             lossless: Boolean,
             fastEffort: Boolean = false
         ): ByteArray {
-            val hasAlpha = bitmap.hasAlpha()
+            val hasAlpha = hasMeaningfulAlpha(bitmap)
             val pixels = bitmap.width.toLong() * bitmap.height.toLong()
             return when (format) {
                 TargetImageFormat.KEEP_ORIGINAL, TargetImageFormat.PNG -> {
@@ -1192,21 +1253,41 @@ class ImageTransformService @Inject constructor(
                 }
                 TargetImageFormat.AVIF -> {
                     val mode = if (lossless) PreciseMode.LOSSLESS else PreciseMode.LOSSY
-                    val speed = if (fastEffort || lossless || pixels > 4_000_000L) AvifSpeed.NINE else AvifSpeed.EIGHT
-                    HeifCoder(context).encodeAvif(
-                        bitmap = bitmap,
-                        quality = quality,
-                        preciseMode = mode,
-                        speed = speed
-                    )
+                    val avifQuality = resolveStaticAvifQuality(quality, lossless)
+                    val speed = when {
+                        fastEffort || lossless || pixels > 16_000_000L -> AvifSpeed.EIGHT
+                        pixels > 4_000_000L -> AvifSpeed.SEVEN
+                        else -> AvifSpeed.SIX
+                    }
+                    // 仅当源像素 100% 不透明时才关闭空的 alpha 标记；存在任意透明像素时完整保留 RGBA 透明轨
+                    val encodeBmp = if (!hasAlpha && bitmap.hasAlpha()) {
+                        bitmap.copy(Bitmap.Config.ARGB_8888, false).apply { setHasAlpha(false) }
+                    } else bitmap
+                    try {
+                        HeifCoder(context).encodeAvif(
+                            bitmap = encodeBmp,
+                            quality = avifQuality,
+                            preciseMode = mode,
+                            speed = speed
+                        )
+                    } finally {
+                        if (encodeBmp !== bitmap && !encodeBmp.isRecycled) encodeBmp.recycle()
+                    }
                 }
                 TargetImageFormat.HEIC -> {
                     val mode = if (lossless) PreciseMode.LOSSLESS else PreciseMode.LOSSY
-                    HeifCoder(context).encodeHeic(
-                        bitmap = bitmap,
-                        quality = quality,
-                        preciseMode = mode
-                    )
+                    val encodeBmp = if (!hasAlpha && bitmap.hasAlpha()) {
+                        bitmap.copy(Bitmap.Config.ARGB_8888, false).apply { setHasAlpha(false) }
+                    } else bitmap
+                    try {
+                        HeifCoder(context).encodeHeic(
+                            bitmap = encodeBmp,
+                            quality = quality,
+                            preciseMode = mode
+                        )
+                    } finally {
+                        if (encodeBmp !== bitmap && !encodeBmp.isRecycled) encodeBmp.recycle()
+                    }
                 }
                 TargetImageFormat.WEBP -> {
                     val baos = ByteArrayOutputStream()
@@ -1419,9 +1500,10 @@ class ImageTransformService @Inject constructor(
                         } else if (
                             resolvedFormat == TargetImageFormat.AVIF &&
                             srcW > 0 && srcH > 0 &&
-                            ((srcW.toLong() * srcH.toLong() > 12_000_000L) || maxOf(srcW, srcH) > 4096)
+                            ((srcW.toLong() * srcH.toLong() > 12_000_000L) || maxOf(srcW, srcH) > 4096) &&
+                            !sourceHasMeaningfulAlpha(srcFile, srcExt)
                         ) {
-                            // 3B. 超清/2亿像素 AVIF 走原生 HEIF `grid` 分块流式编码（~25MB 峰值内存、支持有损与无损、全程不卡顿且产出真分块 AVIF！）
+                            // 3B. 不透明超清/2亿像素 AVIF 走原生 HEIF `grid` 分块流式编码；若含透明图层则跳过分块，完整保留 RGBA 透明轨！
                             val gridAvif = encodeTiledHeifGridAvif(
                                 srcFile = srcFile,
                                 srcInfo = probedSrc,
@@ -1798,9 +1880,9 @@ class ImageTransformService @Inject constructor(
                         NativeImageDecodeGuard.withBlockingNativePermit {
                             coder.encodeAvif(
                                 bitmap = uniformTile,
-                                quality = quality,
+                                quality = resolveStaticAvifQuality(quality, lossless),
                                 preciseMode = preciseMode,
-                                speed = AvifSpeed.NINE
+                                speed = if (lossless) AvifSpeed.EIGHT else AvifSpeed.SEVEN
                             )
                         }
                     } finally {
