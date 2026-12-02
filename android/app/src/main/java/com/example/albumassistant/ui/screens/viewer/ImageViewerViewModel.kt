@@ -136,7 +136,19 @@ class ImageViewerViewModel @Inject constructor(
                 val curVaultId = _uiState.value.vaultEntry?.id ?: return@collect
                 val fresh = list.firstOrNull { it.id == curVaultId }
                 if (fresh != null) {
-                    _uiState.update { it.copy(vaultEntry = fresh) }
+                    val freshLabel = com.example.albumassistant.ui.screens.vault.PrivacyVaultViewModel.resolveEntryLabel(fresh, null)
+                    _uiState.update { state ->
+                        val curImg = state.image
+                        state.copy(
+                            vaultEntry = fresh,
+                            image = if (curImg != null && freshLabel != null) {
+                                curImg.copy(
+                                    label = freshLabel,
+                                    status = com.example.albumassistant.domain.model.ImageStatus.LABELED
+                                )
+                            } else curImg
+                        )
+                    }
                 }
             }
         }

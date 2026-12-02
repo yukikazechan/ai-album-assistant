@@ -1408,9 +1408,10 @@ class TaskManagerService @Inject constructor(
             if (!reused) {
                 try {
                     val id = UUID.randomUUID().toString()
-                    val isGif = file.name.substringAfterLast('.', "").equals("gif", ignoreCase = true)
-                    val isVideo = SupportedImageFormats.isVideoName(file.name)
-                    val extLower = file.name.substringAfterLast('.', "").lowercase()
+                    val extLower = NativeImageDecodeGuard.effectiveMediaExtension(file.path)
+                        .ifBlank { NativeImageDecodeGuard.effectiveMediaExtension(file.name) }
+                    val isGif = extLower == "gif"
+                    val isVideo = extLower in SupportedImageFormats.VIDEO_EXTENSIONS
                     val needRawForPhantom = config.enablePhantomTankDetection && !isGif && !isVideo &&
                         (extLower == "png" || extLower == "webp" || extLower == "apng" || extLower == "jpg" || extLower == "jpeg")
 
@@ -2368,9 +2369,23 @@ class TaskManagerService @Inject constructor(
         )
         resultDao.insert(entity) // Insert with REPLACE strategy handles both update and new
         fileRepository.notifyMediaUpdated(file.path)
-        // 若隐私空间自动隔离已开启且满足敏感阈值或幻影坦克策略，自动移入私有目录
-        val score = result.nsfw ?: 0f
-        if (!file.path.startsWith("alist://")) {
+        val existingVaultEntry = if (!file.path.startsWith("alist://")) {
+            runCatching { privacyVaultService.findEntryByVaultPath(file.path) }.getOrNull()
+        } else null
+        if (existingVaultEntry != null) {
+            runCatching {
+                privacyVaultService.updateEntryMetadata(
+                    entryId = existingVaultEntry.id,
+                    category = hierarchy.category,
+                    subcategory = hierarchy.subcategory.orEmpty(),
+                    tags = normalizedTags,
+                    nsfw = result.nsfw ?: existingVaultEntry.nsfwScore,
+                    description = result.description.orEmpty()
+                )
+            }
+        } else if (!file.path.startsWith("alist://")) {
+            // 若隐私空间自动隔离已开启且满足敏感阈值或幻影坦克策略，自动移入私有目录
+            val score = result.nsfw ?: 0f
             val quarantined = runCatching {
                 privacyVaultService.maybeAutoQuarantineAfterClassification(file.path, score, normalizedTags)
             }.getOrDefault(false)

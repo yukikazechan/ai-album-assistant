@@ -820,7 +820,8 @@ fun GalleryScreen(
                                         // 精简视图切换：
                                         // - 根目录「照片」：时间轴 ↔ 瀑布流（2 选 1 秒切）
                                         // - 根目录「文件夹」或纯目录层：宫格 ↔ 列表（2 选 1 秒切）
-                                        // - 含图片的子目录：弹出带文字的小菜单一步直选（宫格 / 瀑布流 / 时间轴 / 列表），告别 5 组盲切
+                                        // - 含图片的子目录：现代横向悬浮分段胶囊（宫格 / 瀑布流 / 时间轴 / 列表）
+                                        val popupOffsetY = with(density) { 42.dp.roundToPx() }
                                         Box {
                                             Box(
                                                 modifier = Modifier
@@ -836,7 +837,7 @@ fun GalleryScreen(
                                                                 if (normalizedMode == ViewMode.LIST) ViewMode.GALLERY else ViewMode.LIST
                                                             )
                                                         } else {
-                                                            showViewModeMenu = true
+                                                            showViewModeMenu = !showViewModeMenu
                                                         }
                                                         lastImmersiveWakeMs = System.currentTimeMillis()
                                                     },
@@ -845,53 +846,72 @@ fun GalleryScreen(
                                                 Icon(
                                                     viewIcon,
                                                     contentDescription = viewDesc,
-                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    tint = if (showViewModeMenu) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                                     modifier = Modifier.size(17.dp)
                                                 )
                                             }
-                                            androidx.compose.material3.DropdownMenu(
-                                                expanded = showViewModeMenu,
-                                                onDismissRequest = { showViewModeMenu = false }
-                                            ) {
-                                                listOf(
-                                                    Triple(ViewMode.GALLERY, Icons.Default.GridView, if (isEnTop) "Grid" else "宫格"),
-                                                    Triple(ViewMode.WATERFALL, Icons.Default.Dashboard, if (isEnTop) "Waterfall" else "瀑布流"),
-                                                    Triple(ViewMode.TIMELINE, Icons.Default.DateRange, if (isEnTop) "Timeline" else "时间轴"),
-                                                    Triple(ViewMode.LIST, Icons.AutoMirrored.Filled.ViewList, if (isEnTop) "List" else "列表")
-                                                ).forEach { (mode, icon, label) ->
-                                                    val active = normalizedMode == mode
-                                                    androidx.compose.material3.DropdownMenuItem(
-                                                        text = {
-                                                            Text(
-                                                                text = label,
-                                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                                                color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                                            )
-                                                        },
-                                                        leadingIcon = {
-                                                            Icon(
-                                                                imageVector = icon,
-                                                                contentDescription = null,
-                                                                tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                                modifier = Modifier.size(18.dp)
-                                                            )
-                                                        },
-                                                        trailingIcon = if (active) {
-                                                            {
-                                                                Icon(
-                                                                    imageVector = Icons.Default.CheckCircle,
-                                                                    contentDescription = null,
-                                                                    tint = MaterialTheme.colorScheme.primary,
-                                                                    modifier = Modifier.size(16.dp)
-                                                                )
+                                            if (showViewModeMenu) {
+                                                androidx.compose.ui.window.Popup(
+                                                    alignment = Alignment.TopEnd,
+                                                    offset = androidx.compose.ui.unit.IntOffset(x = 0, y = popupOffsetY),
+                                                    onDismissRequest = { showViewModeMenu = false },
+                                                    properties = androidx.compose.ui.window.PopupProperties(focusable = true)
+                                                ) {
+                                                    Surface(
+                                                        shape = CircleShape,
+                                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                        tonalElevation = 6.dp,
+                                                        shadowElevation = 10.dp,
+                                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                                                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                                            verticalAlignment = Alignment.CenterVertically
+                                                        ) {
+                                                            listOf(
+                                                                Triple(ViewMode.GALLERY, Icons.Default.GridView, if (isEnTop) "Grid" else "宫格"),
+                                                                Triple(ViewMode.WATERFALL, Icons.Default.Dashboard, if (isEnTop) "Waterfall" else "瀑布流"),
+                                                                Triple(ViewMode.TIMELINE, Icons.Default.DateRange, if (isEnTop) "Timeline" else "时间轴"),
+                                                                Triple(ViewMode.LIST, Icons.AutoMirrored.Filled.ViewList, if (isEnTop) "List" else "列表")
+                                                            ).forEach { (mode, icon, label) ->
+                                                                val active = normalizedMode == mode
+                                                                Surface(
+                                                                    onClick = {
+                                                                        showViewModeMenu = false
+                                                                        viewModel.setViewMode(mode)
+                                                                        lastImmersiveWakeMs = System.currentTimeMillis()
+                                                                    },
+                                                                    shape = CircleShape,
+                                                                    color = if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                                                                    border = if (active) {
+                                                                        BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                                                                    } else null
+                                                                ) {
+                                                                    Row(
+                                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                                                        verticalAlignment = Alignment.CenterVertically,
+                                                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                                                    ) {
+                                                                        Icon(
+                                                                            imageVector = icon,
+                                                                            contentDescription = null,
+                                                                            tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                                            modifier = Modifier.size(14.dp)
+                                                                        )
+                                                                        Text(
+                                                                            text = label,
+                                                                            style = MaterialTheme.typography.labelMedium,
+                                                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                                                            color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                                                            maxLines = 1,
+                                                                            softWrap = false
+                                                                        )
+                                                                    }
+                                                                }
                                                             }
-                                                        } else null,
-                                                        onClick = {
-                                                            showViewModeMenu = false
-                                                            viewModel.setViewMode(mode)
-                                                            lastImmersiveWakeMs = System.currentTimeMillis()
                                                         }
-                                                    )
+                                                    }
                                                 }
                                             }
                                         }
@@ -2518,7 +2538,8 @@ private fun GalleryContent(
 
     // 视图模式统一规整：
     // 1. 纯文件夹目录（无直属图片）遇到时间轴/瀑布流自动以标准多列宫格渲染，彻底避免空屏横条；
-    // 2. 历史残留的 GRID 统一收敛到高密度现代「宫格 (GALLERY)」，消除「网格 vs 图墙」重复。
+    // 2. 历史残留的 GRID 统一收敛到高密度现代「宫格 (GALLERY)」，消除「网格 vs 图墙」重复；
+    // 3. 子目录保留「列表 (LIST)」模式供文件管理式浏览。
     val effectiveViewMode = when {
         folders.isNotEmpty() && images.isEmpty() &&
             (viewMode == ViewMode.TIMELINE || viewMode == ViewMode.WATERFALL) -> ViewMode.GALLERY
@@ -4151,12 +4172,7 @@ private fun ImageListItem(
                     }
                 } catch(e: Exception) { "" }
 
-                val sizeStr = when {
-                     image.size < 1024 -> "${image.size} B"
-                     image.size < 1024 * 1024 -> "${image.size / 1024} KB"
-                     image.size < 1024 * 1024 * 1024 -> "${image.size / (1024 * 1024)} MB"
-                     else -> "${image.size / (1024 * 1024 * 1024)} GB"
-                }
+                val sizeStr = com.example.albumassistant.data.service.ImageTransformService.formatBytesShort(image.size)
 
                 Text(
                     text = listOf(dateStr, sizeStr).filter { it.isNotEmpty() }.joinToString(" • "),

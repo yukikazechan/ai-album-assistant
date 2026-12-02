@@ -6,6 +6,7 @@ import com.example.albumassistant.data.local.AppDatabase
 import com.example.albumassistant.data.local.entity.ImageResultEntity
 import com.example.albumassistant.data.repository.ConfigRepository
 import com.example.albumassistant.data.repository.FileRepository
+import com.example.albumassistant.data.repository.TaskRepository
 import com.example.albumassistant.data.service.FastScreenLogEntry
 import com.example.albumassistant.data.service.LocalOnnxClassifierService
 import com.example.albumassistant.data.service.OnnxDownloadEvent
@@ -63,6 +64,7 @@ class PrivacyVaultViewModel @Inject constructor(
     private val privacyVaultService: PrivacyVaultService,
     private val fileRepository: FileRepository,
     private val configRepository: ConfigRepository,
+    private val taskRepository: TaskRepository,
     private val database: AppDatabase,
     private val localOnnxClassifierService: LocalOnnxClassifierService
 ) : ViewModel() {
@@ -459,6 +461,37 @@ class PrivacyVaultViewModel @Inject constructor(
             if (okCount > 0) fileRepository.notifyBatchChanged()
             _uiState.update {
                 it.copy(message = if (okCount > 0) "已彻底删除 $okCount 项" else "删除失败")
+            }
+        }
+    }
+
+    fun tagSelectedEntries(entryIds: List<String>) {
+        if (entryIds.isEmpty()) return
+        val idSet = entryIds.toSet()
+        val vaultPaths = _uiState.value.entries
+            .filter { it.id in idSet }
+            .mapNotNull { entry ->
+                privacyVaultService.getVaultFile(entry).takeIf { it.isFile }?.absolutePath
+            }
+        if (vaultPaths.isEmpty()) {
+            _uiState.update { it.copy(message = "未找到可打标的隐藏图片") }
+            return
+        }
+        viewModelScope.launch {
+            try {
+                taskRepository.startClassification(
+                    paths = vaultPaths,
+                    outputBasePath = "",
+                    forceReprocess = true,
+                    overrideTaskMode = "tag_only"
+                )
+                _uiState.update {
+                    it.copy(message = "已提交 ${vaultPaths.size} 项隐藏照片的 AI 打标任务")
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(message = "启动 AI 打标失败：${e.message}")
+                }
             }
         }
     }

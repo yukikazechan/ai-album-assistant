@@ -1727,6 +1727,7 @@ class SettingsViewModel @Inject constructor(
     
     fun updateSourceMode(value: String) {
         _uiState.update { it.copy(sourceMode = value) }
+        alistAutoSyncService.setAlistSourceActive(value.equals("alist", ignoreCase = true))
         saveConfig()
     }
     
@@ -2323,6 +2324,10 @@ class SettingsViewModel @Inject constructor(
 
     fun triggerAlistSyncNow() {
         viewModelScope.launch {
+            if (_uiState.value.sourceMode != "alist") {
+                _uiState.update { it.copy(error = "请先在「照片来源」开启 AList 网盘") }
+                return@launch
+            }
             if (_uiState.value.alistUrl.isBlank()) {
                 _uiState.update { it.copy(error = "请先在「照片来源」填写 AList 地址并登录") }
                 return@launch
@@ -2356,6 +2361,10 @@ class SettingsViewModel @Inject constructor(
 
     fun measureAlistRemoteUsage() {
         viewModelScope.launch {
+            if (_uiState.value.sourceMode != "alist") {
+                _uiState.update { it.copy(error = "请先在「照片来源」开启 AList 网盘") }
+                return@launch
+            }
             if (_uiState.value.alistUrl.isBlank()) {
                 _uiState.update { it.copy(error = "请先在「照片来源」配置 AList 服务") }
                 return@launch
@@ -2381,6 +2390,10 @@ class SettingsViewModel @Inject constructor(
 
     fun triggerAlistSyncBack(downloadMissingMedia: Boolean) {
         viewModelScope.launch {
+            if (_uiState.value.sourceMode != "alist") {
+                _uiState.update { it.copy(error = "请先在「照片来源」开启 AList 网盘") }
+                return@launch
+            }
             if (_uiState.value.alistUrl.isBlank()) {
                 _uiState.update { it.copy(error = "请先在「照片来源」配置 AList 服务") }
                 return@launch

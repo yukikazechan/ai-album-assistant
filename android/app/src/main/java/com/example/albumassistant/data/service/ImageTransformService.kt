@@ -762,7 +762,9 @@ class ImageTransformService @Inject constructor(
             isVideoSource: Boolean = false,
             videoDurationMs: Long = 0L,
             videoFps: Int = 0,
-            videoMaxSide: Int = 720
+            videoMaxSide: Int = 720,
+            videoMaxSec: Int = 0,
+            enableAdaptiveVfr: Boolean = true
         ): ConversionSizeEstimate {
             if (beforeBytes <= 0L) return ConversionSizeEstimate(0L, 0L, 0L, 0f)
             val ext = sourceExt.trim().lowercase().removePrefix(".")
@@ -773,20 +775,44 @@ class ImageTransformService @Inject constructor(
             }
 
             if (isVideoSource) {
-                val durSec = (if (videoDurationMs > 0L) videoDurationMs / 1000.0 else 4.0).coerceIn(0.5, 60.0)
-                val fps = (if (videoFps > 0) videoFps else 15).coerceIn(4, 30)
-                val sideFactor = (videoMaxSide.coerceIn(320, 1920).toDouble() / 720.0).let { it * it }
-                val kbPerFrame = when (resolved) {
-                    TargetImageFormat.AVIF -> 9.5
-                    TargetImageFormat.JXL -> 13.5
-                    TargetImageFormat.WEBP -> 16.5
-                    TargetImageFormat.GIF -> 48.0
-                    else -> 15.0
+                val rawDurSec = if (videoDurationMs > 0L) videoDurationMs / 1000.0 else 4.0
+                val cappedDurSec = if (videoMaxSec > 0) minOf(rawDurSec, videoMaxSec.toDouble()) else rawDurSec
+                val durSec = cappedDurSec.coerceIn(0.4, 60.0)
+                val rawFps = (if (videoFps > 0) videoFps else 15).coerceIn(4, 30)
+                val frameBudget = if (resolved == TargetImageFormat.GIF) 60.0 else 80.0
+                val vfrFactor = if (enableAdaptiveVfr) 0.84 else 1.0
+                val effFrames = (minOf(durSec * rawFps, frameBudget) * vfrFactor).coerceAtLeast(1.0)
+                // 原尺寸（videoMaxSide == 0）必须解析真实输出/源尺寸，绝不能被 coerceIn(320, 1920) 误压成 320px
+                val effectiveSide = when {
+                    outputWidth > 0 && outputHeight > 0 -> maxOf(outputWidth, outputHeight)
+                    videoMaxSide > 0 -> videoMaxSide
+                    sourceWidth > 0 || sourceHeight > 0 -> maxOf(sourceWidth, sourceHeight)
+                    else -> 720
+                }.coerceIn(240, 2160)
+                val sideFactor = Math.pow(effectiveSide.toDouble() / 720.0, 1.45)
+                val kbPerFrameAt720 = when (resolved) {
+                    TargetImageFormat.AVIF -> 7.2
+                    TargetImageFormat.JXL -> 11.2
+                    TargetImageFormat.WEBP -> 14.5
+                    TargetImageFormat.GIF -> 36.0
+                    else -> 12.0
                 }
-                val qScale = (quality.coerceIn(40, 100).toDouble() / resolved.defaultQuality.coerceAtLeast(1))
-                    .let { Math.pow(it, 1.45) }
-                val est = (durSec * fps * kbPerFrame * 1024.0 * sideFactor * qScale).toLong()
-                    .coerceIn(24L * 1024L, maxOf(beforeBytes * 3L, 80L * 1024L * 1024L))
+                val losslessFactor = if (lossless && resolved.supportsLossless) {
+                    when (resolved) {
+                        TargetImageFormat.JXL -> 3.1
+                        TargetImageFormat.AVIF -> 2.8
+                        TargetImageFormat.WEBP -> 2.4
+                        else -> 2.5
+                    }
+                } else 1.0
+                val qScale = if (lossless || resolved == TargetImageFormat.GIF) {
+                    1.0
+                } else {
+                    (quality.coerceIn(40, 100).toDouble() / resolved.defaultQuality.coerceAtLeast(1))
+                        .let { Math.pow(it, 1.65) }
+                }
+                val est = (effFrames * kbPerFrameAt720 * 1024.0 * sideFactor * qScale * losslessFactor).toLong()
+                    .coerceIn(24L * 1024L, maxOf(beforeBytes * 4L, 80L * 1024L * 1024L))
                 val saved = beforeBytes - est
                 val pct = (saved.toFloat() / beforeBytes.toFloat()) * 100f
                 return ConversionSizeEstimate(beforeBytes, est, saved, pct)
@@ -827,8 +853,33 @@ class ImageTransformService @Inject constructor(
                 Math.pow(ratio, 0.82).toFloat()
             } else 1.0f
 
-            val rawEst = (beforeBytes.toDouble() * baseRatio * qualityMultiplier * areaMultiplier).toLong()
-            val est = rawEst.coerceAtLeast(4L * 1024L)
+            val ratioEst = (beforeBytes.toDouble() * baseRatio * qualityMultiplier * areaMultiplier).toLong()
+            val est = if (
+                isUncompressedLike && !lossless &&
+                sourceWidth > 0 && sourceHeight > 0
+            ) {
+                val effOutPixels = if (outputWidth > 0 && outputHeight > 0) {
+                    outputWidth.toDouble() * outputHeight.toDouble()
+                } else {
+                    sourceWidth.toDouble() * sourceHeight.toDouble()
+                }
+                val bppAtDefault = when (resolved) {
+                    TargetImageFormat.AVIF -> 0.030
+                    TargetImageFormat.JXL -> 0.038
+                    TargetImageFormat.HEIC -> 0.036
+                    TargetImageFormat.WEBP -> 0.048
+                    TargetImageFormat.JPEG -> 0.072
+                    else -> 0.0
+                }
+                if (bppAtDefault > 0.0 && beforeBytes.toDouble() / effOutPixels >= 0.14) {
+                    val pixelEst = (effOutPixels * bppAtDefault * qualityMultiplier).toLong()
+                    ((ratioEst * 0.35 + pixelEst * 0.65).toLong()).coerceAtLeast(4L * 1024L)
+                } else {
+                    ratioEst.coerceAtLeast(4L * 1024L)
+                }
+            } else {
+                ratioEst.coerceAtLeast(4L * 1024L)
+            }
             val saved = beforeBytes - est
             val pct = (saved.toFloat() / beforeBytes.toFloat()) * 100f
             return ConversionSizeEstimate(beforeBytes, est, saved, pct)

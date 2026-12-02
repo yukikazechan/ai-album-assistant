@@ -402,7 +402,8 @@ fun ImageEditConvertSheet(
     // 转换前实时预计输出体积（随格式、画质、无损、裁剪与缩放实时联动）
     val liveSizeEstimate = remember(
         sourceSizeBytes, sourceExt, targetFormat, quality, lossless,
-        rotatedSrcDims, finalOutputDims, isVideoSource, videoMeta, videoFps, videoMaxSide
+        rotatedSrcDims, finalOutputDims, isVideoSource, videoMeta, videoFps, videoMaxSide,
+        videoMaxSec, enableAdaptiveVfr
     ) {
         ImageTransformService.estimateConvertedSize(
             beforeBytes = sourceSizeBytes,
@@ -415,9 +416,11 @@ fun ImageEditConvertSheet(
             outputWidth = finalOutputDims.first,
             outputHeight = finalOutputDims.second,
             isVideoSource = isVideoSource,
-            videoDurationMs = if (videoMaxSec > 0) videoMaxSec * 1000L else (videoMeta?.durationMs ?: 0L),
+            videoDurationMs = videoMeta?.durationMs ?: 0L,
             videoFps = if (videoFps > 0) videoFps else (videoMeta?.sourceFps ?: 15),
-            videoMaxSide = videoMaxSide
+            videoMaxSide = videoMaxSide,
+            videoMaxSec = videoMaxSec,
+            enableAdaptiveVfr = enableAdaptiveVfr
         )
     }
 

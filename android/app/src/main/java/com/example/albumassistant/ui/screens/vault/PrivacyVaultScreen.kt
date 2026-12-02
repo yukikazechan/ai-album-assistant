@@ -359,17 +359,25 @@ fun PrivacyVaultScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .navigationBarsPadding()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    viewModel.tagSelectedEntries(selectedIds.toList())
+                                    selectedIds = emptySet()
+                                },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                            ) {
+                                Text(if (isEn) "AI Tag" else "打标", maxLines = 1, softWrap = false)
+                            }
                             FilledTonalButton(
                                 onClick = { tempDurationPickerTargetIds = selectedIds.toList() },
                                 modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
                             ) {
-                                Icon(Icons.Default.Timer, null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(if (isEn) "Temp Show" else "临时显示", maxLines = 1, softWrap = false)
+                                Text(if (isEn) "Temp" else "临时显", maxLines = 1, softWrap = false)
                             }
                             OutlinedButton(
                                 onClick = {
@@ -377,13 +385,13 @@ fun PrivacyVaultScreen(
                                     selectedIds = emptySet()
                                 },
                                 modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
                             ) {
                                 Text(if (isEn) "Unhide" else "移出", maxLines = 1, softWrap = false)
                             }
                             TextButton(
                                 onClick = { confirmDeleteIds = selectedIds.toList() },
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                             ) {
                                 Text(
                                     if (isEn) "Delete" else "删除",

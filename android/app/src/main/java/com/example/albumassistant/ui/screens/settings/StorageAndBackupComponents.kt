@@ -799,7 +799,10 @@ private fun CacheGuardCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 StorageMaintenanceService.COIL_CACHE_LIMIT_PRESETS_MB.forEach { mb ->
-                    val label = if (mb >= 1024) "${mb / 1024} GB" else "$mb MB"
+                    val label = if (mb >= 1024) {
+                        if (mb % 1024 == 0) "${mb / 1024} GB"
+                        else String.format(java.util.Locale.US, "%.2f GB", mb / 1024.0)
+                    } else "$mb MB"
                     FilterChip(
                         selected = currentLimitMb == mb,
                         onClick = { onSelectLimitMb(mb) },

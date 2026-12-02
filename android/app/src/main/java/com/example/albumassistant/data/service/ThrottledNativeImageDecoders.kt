@@ -172,7 +172,7 @@ class ThrottledJxlDecoder(
         val maxSide = maxOf(rustMaxW, rustMaxH)
         val localFile = runCatching { source.fileOrNull()?.toFile() }.getOrNull()
 
-        // 0A. 大图查看器/画报模式（maxSide > 440）：零内存秒判是否为动态 JXL，若是则输出 AnimationDrawable 原生循环播放！
+        // 0A. 大图查看器/画报模式（maxSide > 440）：零内存秒判是否为动态 JXL，优先 Rust jxl-oxide 完整帧混成 + 兜底 JxlAnimatedImage
         if (maxSide > 440 && localFile != null && localFile.exists() && localFile.canRead() && localFile.length() in 16L..(32L * 1024L * 1024L)) {
             val isAnimJxl = withContext(Dispatchers.IO) {
                 runCatching {
@@ -183,18 +183,45 @@ class ThrottledJxlDecoder(
                 }.getOrDefault(false)
             }
             if (isAnimJxl) {
-                return NativeImageDecodeGuard.suspendSemaphore.withPermit {
+                val animMaxSide = maxSide.coerceAtMost(720)
+                // 优先走 Rust jxl-oxide 完整渲染：支持 dirty-rect have_crop + save_as_reference 混合，不依赖 jxl-coder 动画层
+                val rustFrames = if (RustAlbumCore.isAvailable()) {
+                    NativeImageDecodeGuard.suspendSemaphore.withPermit {
+                        coroutineContext.ensureActive()
+                        RustAlbumCore.decodeJxlAnimationCancellable(
+                            path = localFile.absolutePath,
+                            maxSide = animMaxSide,
+                            maxFrames = 96
+                        )
+                    }
+                } else null
+                if (rustFrames != null && rustFrames.size > 1) {
+                    val drawable = android.graphics.drawable.AnimationDrawable().apply {
+                        isOneShot = false
+                        for (f in rustFrames) {
+                            addFrame(BitmapDrawable(options.context.resources, f.bitmap), f.durationMs.coerceIn(20, 5000))
+                        }
+                    }
+                    val ms = android.os.SystemClock.elapsedRealtime() - t0
+                    Log.i("JxlPerf", "[JXL-ANIM:rust] ${localFile.name} frames=${rustFrames.size} ms=$ms")
+                    return DecodeResult(drawable = drawable, isSampled = true)
+                }
+
+                val libjxlDrawable = NativeImageDecodeGuard.suspendSemaphore.withPermit {
                     coroutineContext.ensureActive()
                     withContext(NativeImageDecodeGuard.nativeDecodeDispatcher) {
                         NativeImageDecodeGuard.withBlockingNativePermit {
                             val bytes = localFile.readBytes()
-                            val animMaxSide = maxSide.coerceAtMost(960)
-                            val frames = AnimatedImageTranscoder.extractFrames(
-                                bytes = bytes,
-                                extHint = "jxl",
-                                maxFrames = 96,
-                                maxSide = animMaxSide
-                            )
+                            val frames = runCatching {
+                                AnimatedImageTranscoder.extractFrames(
+                                    bytes = bytes,
+                                    extHint = "jxl",
+                                    maxFrames = 96,
+                                    maxSide = animMaxSide
+                                )
+                            }.onFailure { err ->
+                                Log.w("JxlPerf", "[JXL-ANIM] extractFrames failed for ${localFile.name}: ${err.message}")
+                            }.getOrDefault(emptyList())
                             if (frames.size > 1) {
                                 val drawable = android.graphics.drawable.AnimationDrawable().apply {
                                     isOneShot = false
@@ -203,15 +230,23 @@ class ThrottledJxlDecoder(
                                     }
                                 }
                                 val ms = android.os.SystemClock.elapsedRealtime() - t0
-                                Log.i("JxlPerf", "[JXL-ANIM] ${localFile.name} frames=${frames.size} ms=$ms")
+                                Log.i("JxlPerf", "[JXL-ANIM:jxlcoder] ${localFile.name} frames=${frames.size} ms=$ms")
                                 DecodeResult(drawable = drawable, isSampled = true)
                             } else {
-                                val first = frames.firstOrNull()?.bitmap
-                                    ?: JxlCoder.decodeSampled(bytes, rustMaxW, rustMaxH, JxlColorConfig.RGBA_8888, JxlScaleMode.FIT, JxlResizeFilter.BILINEAR)
-                                DecodeResult(drawable = BitmapDrawable(options.context.resources, first), isSampled = true)
+                                val singleBmp = frames.firstOrNull()?.bitmap
+                                    ?: rustFrames?.firstOrNull()?.bitmap
+                                    ?: runCatching {
+                                        JxlCoder.decodeSampled(bytes, rustMaxW, rustMaxH, JxlColorConfig.RGBA_8888, JxlScaleMode.FIT, JxlResizeFilter.BILINEAR)
+                                    }.getOrNull()
+                                singleBmp?.let {
+                                    DecodeResult(drawable = BitmapDrawable(options.context.resources, it), isSampled = true)
+                                }
                             }
                         }
                     }
+                }
+                if (libjxlDrawable != null) {
+                    return libjxlDrawable
                 }
             }
         }

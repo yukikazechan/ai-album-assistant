@@ -829,6 +829,110 @@ fn decode_jxl_full_to_rgba(
     render_to_rgba(&render, cancel)
 }
 
+/// Decoded animated JXL frame sequence packed as:
+/// `[frame_count: u32 LE, width: u32 LE, height: u32 LE, total_frames: u32 LE]` followed by
+/// `frame_count` frames of `[duration_ms: u32 LE, rgba: width * height * 4 bytes]`.
+pub fn decode_jxl_animation_from_path(
+    path: &str,
+    max_side: u32,
+    max_frames: u32,
+    token_id: u64,
+) -> Result<Vec<u8>, EngineError> {
+    let guard = TokenGuard::acquire(token_id);
+    guard.check()?;
+    let cancel = guard.flag.clone();
+
+    let file = File::open(Path::new(path)).map_err(|e| EngineError::Io(e.to_string()))?;
+    let mmap = unsafe { Mmap::map(&file).map_err(|e| EngineError::Io(e.to_string()))? };
+    if !is_jxl_magic(&mmap) {
+        return Err(EngineError::Decode("not a jxl file".into()));
+    }
+
+    WORKER_POOL.install(move || {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        let jxl = JxlImage::builder()
+            .pool(JXL_THREAD_POOL.clone())
+            .read(Cursor::new(&mmap[..]))
+            .map_err(|e| EngineError::Decode(format!("jxl anim parse failed: {e}")))?;
+
+        let total_frames = jxl.num_loaded_frames();
+        if total_frames == 0 {
+            return Err(EngineError::Decode("jxl has no loaded frames".into()));
+        }
+        let frame_limit = total_frames.min(max_frames.clamp(1, 120) as usize);
+        let src_w = jxl.width();
+        let src_h = jxl.height();
+        if src_w == 0 || src_h == 0 {
+            return Err(EngineError::Decode("jxl anim zero dimensions".into()));
+        }
+
+        let target_cap = if max_side > 0 { max_side.clamp(64, 1280) } else { 720 };
+        let (dst_w, dst_h) = compute_target_bounds(src_w, src_h, target_cap, target_cap);
+        let pixel_guard = dst_w as u64 * dst_h as u64 * 4u64 * frame_limit as u64;
+        let (final_w, final_h) = if pixel_guard > 110 * 1024 * 1024 {
+            let scale = ((110.0 * 1024.0 * 1024.0) / pixel_guard as f64).sqrt();
+            (
+                ((dst_w as f64 * scale).round() as u32).clamp(64, dst_w),
+                ((dst_h as f64 * scale).round() as u32).clamp(64, dst_h),
+            )
+        } else {
+            (dst_w, dst_h)
+        };
+
+        let (tps_num, tps_den) = jxl
+            .image_header()
+            .metadata
+            .animation
+            .as_ref()
+            .map(|a| (a.tps_numerator.max(1) as u64, a.tps_denominator.max(1) as u64))
+            .unwrap_or((1000, 1));
+
+        let frame_rgba_len = final_w as usize * final_h as usize * 4;
+        let mut packed = Vec::with_capacity(16 + frame_limit * (4 + frame_rgba_len));
+        packed.extend_from_slice(&(frame_limit as u32).to_le_bytes());
+        packed.extend_from_slice(&final_w.to_le_bytes());
+        packed.extend_from_slice(&final_h.to_le_bytes());
+        packed.extend_from_slice(&(total_frames as u32).to_le_bytes());
+
+        let mut actual_count = 0u32;
+        for idx in 0..frame_limit {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            let render = match jxl.render_frame(idx) {
+                Ok(r) => r,
+                Err(_) if actual_count > 0 => break,
+                Err(e) => return Err(EngineError::Decode(format!("jxl anim frame {idx} failed: {e}"))),
+            };
+            let (rw, rh, rgba) = render_to_rgba(&render, &cancel)?;
+            let resized = if rw == final_w && rh == final_h {
+                rgba
+            } else {
+                simd_resize_rgba(rgba, rw, rh, final_w, final_h, &cancel)?
+            };
+            let ticks = jxl
+                .frame_header(idx)
+                .map(|h| h.duration as u64)
+                .unwrap_or(40);
+            let dur_ms = if ticks == 0 {
+                40u32
+            } else {
+                ((ticks * 1000 * tps_den) / tps_num).clamp(20, 5000) as u32
+            };
+            packed.extend_from_slice(&dur_ms.to_le_bytes());
+            packed.extend_from_slice(&resized);
+            actual_count += 1;
+        }
+        if actual_count == 0 {
+            return Err(EngineError::Decode("decoded 0 jxl animation frames".into()));
+        }
+        packed[0..4].copy_from_slice(&actual_count.to_le_bytes());
+        Ok(packed)
+    })
+}
+
 /// Decode arbitrary supported image bytes (JXL / JPEG / PNG / WebP / GIF / BMP / TIFF) to RGBA8.
 fn decode_any_to_rgba(
     bytes: &[u8],

@@ -637,9 +637,13 @@ fun GalleryTimelineView(
                         favoriteFolders = favoriteFolders,
                         onFolderClick = onFolderClick,
                         onFolderSelect = onFolderSelect,
-                        modifier = Modifier.animateItemPlacement(
-                            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
-                        )
+                        modifier = if (isDenseOverview) {
+                            Modifier
+                        } else {
+                            Modifier.animateItemPlacement(
+                                spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
+                            )
+                        }
                     )
                 }
             }
@@ -659,9 +663,13 @@ fun GalleryTimelineView(
                     }
                 }
             ) { entry ->
-                val placementModifier = Modifier.animateItemPlacement(
-                    animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
-                )
+                val placementModifier = if (isDenseOverview) {
+                    Modifier
+                } else {
+                    Modifier.animateItemPlacement(
+                        animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
+                    )
+                }
                 when (entry) {
                     is TimelineGridEntry.MonthHeader -> {
                         val canToggle = onToggleMonthCollapse != null
@@ -1072,13 +1080,15 @@ fun GalleryTimelineView(
             ) {
                 val trackHeightPx = with(LocalDensity.current) { maxHeight.toPx() }
                 val thumbH = with(LocalDensity.current) { 42.dp.toPx() }
-                val effectiveFrac = if (isScrubbing) scrubFraction else scrollProgress
-                val thumbTopPx = ((trackHeightPx - thumbH).coerceAtLeast(0f) * effectiveFrac).roundToInt()
 
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .offset { IntOffset(x = 0, y = thumbTopPx) }
+                        .offset {
+                            val effectiveFrac = if (isScrubbing) scrubFraction else scrollProgress
+                            val y = ((trackHeightPx - thumbH).coerceAtLeast(0f) * effectiveFrac).roundToInt()
+                            IntOffset(x = 0, y = y)
+                        }
                         .padding(end = 3.dp)
                         .width(if (isScrubbing) 8.dp else 5.dp)
                         .height(42.dp)
@@ -1422,8 +1432,10 @@ private fun TimelinePhotoTileCard(
     val context = LocalContext.current
     val isDarkCanvas = com.example.albumassistant.ui.theme.LocalIsDarkCanvas.current
     val isAlist = image.path.startsWith("alist://")
-    val nsfwScore = remember(image.label, isDarkCanvas) {
-        com.example.albumassistant.domain.model.effectiveNsfwScore(
+    val isDenseTile = columns >= 6
+    val nsfwScore = remember(image.label, isDarkCanvas, blurNsfw, isDenseTile) {
+        if (!blurNsfw) 0f
+        else com.example.albumassistant.domain.model.effectiveNsfwScore(
             image.label?.safeTags.orEmpty(),
             image.label?.nsfw,
             if (isDarkCanvas) "black" else "white"
@@ -1446,7 +1458,6 @@ private fun TimelinePhotoTileCard(
     }
     var candidateIndex by remember(image.path, candidateUrls) { mutableIntStateOf(0) }
     val imageUrl = candidateUrls.getOrElse(candidateIndex) { candidateUrls.last() }
-    val isDenseTile = columns >= 6
     val mediaKind = if (isDenseTile) {
         com.example.albumassistant.data.service.MediaKindBadge.STATIC
     } else {
@@ -1471,12 +1482,14 @@ private fun TimelinePhotoTileCard(
         }
     }
 
-    val shape = RoundedCornerShape(cornerRadiusDp.dp)
+    val shape = remember(cornerRadiusDp) {
+        if (cornerRadiusDp > 0) RoundedCornerShape(cornerRadiusDp.dp) else androidx.compose.ui.graphics.RectangleShape
+    }
     Box(
         modifier = modifier
             .fillMaxWidth()
             .aspectRatio(aspectRatio.coerceIn(0.52f, 2.05f))
-            .clip(shape)
+            .then(if (cornerRadiusDp > 0) Modifier.clip(shape) else Modifier)
             .background(if (isDarkCanvas) Color.Black else Color.White)
             .then(
                 if (isSelected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape)
@@ -1485,11 +1498,12 @@ private fun TimelinePhotoTileCard(
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
         AsyncImage(
-            model = remember(imageUrl, alistUrl, alistToken, isAlist, targetSizePx) {
+            model = remember(imageUrl, alistUrl, alistToken, isAlist, targetSizePx, isDenseTile) {
                 coil.request.ImageRequest.Builder(context)
                     .data(imageUrl)
                     .memoryCacheKey("tl_${targetSizePx}:$imageUrl")
                     .size(targetSizePx)
+                    .allowRgb565(isDenseTile)
                     .apply {
                         if (alistToken.isNotEmpty() && isAlist && AlistService.isSameHost(alistUrl, imageUrl)) {
                             addHeader("Authorization", alistToken)

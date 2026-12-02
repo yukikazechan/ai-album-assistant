@@ -684,9 +684,10 @@ fun SettingsScreen(
             
             Spacer(modifier = Modifier.height(12.dp))
 
-            // v3.0.2: 本机相册自动云同步至 AList（支持机型目录隔离、自定义备份路径与同步空间占用展示）
+            // v3.0.2: 本机相册自动云同步至 AList（支持机型目录隔离、自定义备份路径与同步空间占用展示；随照片来源开关联动）
+            val isAlistSyncReady = uiState.sourceMode == "alist" && uiState.alistUrl.isNotBlank()
             AlistAutoSyncCard(
-                alistConfigured = uiState.alistUrl.isNotBlank(),
+                alistConfigured = isAlistSyncReady,
                 config = alistSyncConfig,
                 runtimeState = alistSyncState,
                 isEnglish = strings.isEnglish,
@@ -694,7 +695,11 @@ fun SettingsScreen(
                 onSyncNow = { viewModel.triggerAlistSyncNow() },
                 onStopSync = { viewModel.stopAlistSync() },
                 onToggleEnabled = { enabled ->
-                    viewModel.updateAlistSyncConfig { it.copy(enabled = enabled) }
+                    if (!isAlistSyncReady && enabled) {
+                        viewModel.triggerAlistSyncNow()
+                    } else {
+                        viewModel.updateAlistSyncConfig { it.copy(enabled = enabled) }
+                    }
                 }
             )
             
@@ -1932,7 +1937,7 @@ fun SettingsScreen(
 
     if (showAlistSyncSheet) {
         AlistAutoSyncBottomSheet(
-            alistConfigured = uiState.alistUrl.isNotBlank(),
+            alistConfigured = uiState.sourceMode == "alist" && uiState.alistUrl.isNotBlank(),
             alistServerUrl = uiState.alistUrl,
             config = alistSyncConfig,
             runtimeState = alistSyncState,

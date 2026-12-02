@@ -1734,14 +1734,13 @@ class GalleryViewModel @Inject constructor(
     }
 
     /**
-     * 循环切换视图模式: TIMELINE -> GRID -> WATERFALL -> GALLERY -> LIST -> TIMELINE
+     * 循环切换视图模式: TIMELINE -> WATERFALL -> GALLERY -> LIST -> TIMELINE
      */
     fun cycleViewMode() {
         val nextMode = when (_uiState.value.viewMode) {
-            ViewMode.TIMELINE -> ViewMode.GRID
-            ViewMode.GRID -> ViewMode.WATERFALL
+            ViewMode.TIMELINE -> ViewMode.WATERFALL
             ViewMode.WATERFALL -> ViewMode.GALLERY
-            ViewMode.GALLERY -> ViewMode.LIST
+            ViewMode.GALLERY, ViewMode.GRID -> ViewMode.LIST
             ViewMode.LIST -> ViewMode.TIMELINE
         }
         setViewMode(nextMode)

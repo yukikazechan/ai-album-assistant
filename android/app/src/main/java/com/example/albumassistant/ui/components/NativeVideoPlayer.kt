@@ -195,8 +195,11 @@ fun NativeVideoPlayer(
     }
 
     val playerHolder = remember(videoPath) { arrayOfNulls<MediaPlayer>(1) }
+    val fallbackHolder = remember(videoPath) { arrayOfNulls<CodecFallbackVideoPlayer>(1) }
+    val triedCodecFallback = remember(videoPath) { booleanArrayOf(false) }
     val surfaceHolder = remember(videoPath) { arrayOfNulls<Surface>(1) }
     val preparedKeyHolder = remember(videoPath) { arrayOf("") }
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
 
     fun safeRelease() {
         runCatching {
@@ -206,6 +209,8 @@ fun NativeVideoPlayer(
             }
         }
         playerHolder[0] = null
+        runCatching { fallbackHolder[0]?.release() }
+        fallbackHolder[0] = null
         preparedKeyHolder[0] = ""
         runCatching { surfaceHolder[0]?.release() }
         surfaceHolder[0] = null
@@ -240,7 +245,63 @@ fun NativeVideoPlayer(
         return headers
     }
 
+    fun startCodecFallback(surface: Surface, sourceUrl: String): Boolean {
+        val f = java.io.File(sourceUrl)
+        if (isRemoteAlist || !f.isFile || !f.canRead() || !surface.isValid) return false
+        triedCodecFallback[0] = true
+        runCatching {
+            playerHolder[0]?.apply {
+                if (isPlaying) stop()
+                release()
+            }
+        }
+        playerHolder[0] = null
+        runCatching { fallbackHolder[0]?.release() }
+        fallbackHolder[0] = null
+        val fb = CodecFallbackVideoPlayer(
+            filePath = sourceUrl,
+            surface = surface,
+            onPrepared = { durMs, vw, vh ->
+                mainHandler.post {
+                    durationMs = durMs
+                    if (vw > 0 && vh > 0) {
+                        videoAspect = resolveDisplayAspect(vw, vh)
+                    }
+                    isPrepared = true
+                    isBuffering = false
+                    isError = false
+                    isPlaying = isCurrentPage
+                }
+            },
+            onFirstFrameRendered = {
+                mainHandler.post { isBuffering = false }
+            },
+            onError = {
+                mainHandler.post {
+                    isError = true
+                    isBuffering = false
+                    isPlaying = false
+                }
+            }
+        )
+        fallbackHolder[0] = fb
+        fb.startAsync(
+            autoPlay = isCurrentPage,
+            initialPosMs = positionMs,
+            initialMuted = isMuted,
+            initialSpeed = playbackSpeed
+        )
+        return true
+    }
+
     fun advanceSourceOrFail() {
+        val currentUrl = activeSourceUrl
+        val surf = surfaceHolder[0]
+        if (!isRemoteAlist && !triedCodecFallback[0] && currentUrl != null && surf != null &&
+            startCodecFallback(surf, currentUrl)
+        ) {
+            return
+        }
         if (isRemoteAlist && candidateIndex + 1 < effectiveSources.size) {
             candidateIndex += 1
             isPrepared = false
@@ -262,7 +323,7 @@ fun NativeVideoPlayer(
 
     fun prepareMediaPlayer(surface: Surface, sourceUrl: String) {
         val targetKey = "$sourceUrl#$retryNonce"
-        if (preparedKeyHolder[0] == targetKey && playerHolder[0] != null) return
+        if (preparedKeyHolder[0] == targetKey && (playerHolder[0] != null || fallbackHolder[0] != null)) return
         runCatching {
             playerHolder[0]?.apply {
                 if (isPlaying) stop()
@@ -270,6 +331,8 @@ fun NativeVideoPlayer(
             }
         }
         playerHolder[0] = null
+        runCatching { fallbackHolder[0]?.release() }
+        fallbackHolder[0] = null
         preparedKeyHolder[0] = targetKey
         isPrepared = false
         isBuffering = isRemoteAlist
@@ -285,7 +348,14 @@ fun NativeVideoPlayer(
             if (sourceUrl.startsWith("http://") || sourceUrl.startsWith("https://")) {
                 mp.setDataSource(context, android.net.Uri.parse(sourceUrl), buildHeadersForUrl(sourceUrl))
             } else {
-                mp.setDataSource(sourceUrl)
+                val localFile = java.io.File(sourceUrl)
+                if (localFile.isFile && localFile.canRead()) {
+                    java.io.FileInputStream(localFile).use { fis ->
+                        mp.setDataSource(fis.fd)
+                    }
+                } else {
+                    mp.setDataSource(sourceUrl)
+                }
             }
             mp.setSurface(surface)
             mp.isLooping = true
@@ -334,7 +404,13 @@ fun NativeVideoPlayer(
     fun togglePlayPause() {
         controlTick++
         val mp = playerHolder[0]
-        if (mp != null && isPrepared) {
+        val fb = fallbackHolder[0]
+        if (fb != null && isPrepared) {
+            val next = !fb.isPlaying()
+            fb.setPlaying(next)
+            isPlaying = next
+            if (!next) showControls = true else hasStartedOnce = true
+        } else if (mp != null && isPrepared) {
             if (mp.isPlaying) {
                 runCatching { mp.pause() }
                 isPlaying = false
@@ -358,6 +434,7 @@ fun NativeVideoPlayer(
                     if (mp.isPlaying) mp.pause()
                 }
             }
+            fallbackHolder[0]?.setPlaying(false)
             isPlaying = false
             showControls = true
         }
@@ -367,8 +444,11 @@ fun NativeVideoPlayer(
     LaunchedEffect(isPlaying, isPrepared, isScrubbing) {
         while (isPlaying && isPrepared) {
             if (!isScrubbing) {
+                val fb = fallbackHolder[0]
                 val mp = playerHolder[0]
-                if (mp != null) {
+                if (fb != null) {
+                    positionMs = fb.currentPositionMs().coerceIn(0L, durationMs.coerceAtLeast(1L))
+                } else if (mp != null) {
                     val cur = runCatching { mp.currentPosition.toLong() }.getOrDefault(positionMs)
                     positionMs = cur.coerceIn(0L, durationMs.coerceAtLeast(1L))
                 }
@@ -565,6 +645,7 @@ fun NativeVideoPlayer(
                         if (isError) {
                             candidateIndex = 0
                             didRefreshAlist = false
+                            triedCodecFallback[0] = false
                             isError = false
                             isPrepared = false
                             hasStartedOnce = true
@@ -643,6 +724,7 @@ fun NativeVideoPlayer(
                         onValueChangeFinished = {
                             val targetMs = (scrubFraction * durationMs).toLong().coerceIn(0L, durationMs)
                             positionMs = targetMs
+                            fallbackHolder[0]?.seekTo(targetMs)
                             runCatching { playerHolder[0]?.seekTo(targetMs.toInt()) }
                             isScrubbing = false
                             controlTick++
@@ -707,6 +789,7 @@ fun NativeVideoPlayer(
                                         playbackSpeed < 1.8f -> 2f
                                         else -> 0.5f
                                     }
+                                    fallbackHolder[0]?.setSpeed(playbackSpeed)
                                     playerHolder[0]?.let { applySpeedAndMute(it) }
                                 },
                                 shape = RoundedCornerShape(8.dp),
@@ -729,6 +812,7 @@ fun NativeVideoPlayer(
                             onClick = {
                                 controlTick++
                                 isMuted = !isMuted
+                                fallbackHolder[0]?.setMuted(isMuted)
                                 playerHolder[0]?.let { applySpeedAndMute(it) }
                             },
                             modifier = Modifier.size(34.dp)

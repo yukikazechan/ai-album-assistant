@@ -165,9 +165,33 @@ object VideoMediaHelper {
             retriever.setDataSource(file.absolutePath)
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: 0L
-            val targetUs = if (durationMs > 0L) min(1_500_000L, durationMs * 200L) else 0L
-            val raw = retriever.getFrameAtTime(targetUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            val candidatesUs = if (durationMs > 0L) {
+                listOf(
+                    min(1_500_000L, durationMs * 250L),
+                    durationMs * 500L,
+                    0L
+                ).distinct()
+            } else {
+                listOf(0L)
+            }
+            var bestFrame: Bitmap? = null
+            for (tsUs in candidatesUs) {
+                val frame = retriever.getFrameAtTime(tsUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: continue
+                if (bestFrame == null) {
+                    bestFrame = frame
+                }
+                if (!isMostlySolidFrame(frame)) {
+                    if (bestFrame !== frame && !bestFrame.isRecycled) {
+                        bestFrame.recycle()
+                    }
+                    bestFrame = frame
+                    break
+                } else if (bestFrame !== frame && !frame.isRecycled) {
+                    frame.recycle()
+                }
+            }
+            val raw = bestFrame
                 ?: retriever.frameAtTime
                 ?: return null
             scaleDownIfNeeded(raw, maxSide.coerceIn(128, 1024))
@@ -279,6 +303,24 @@ object VideoMediaHelper {
             frames.forEach { if (!it.isRecycled) it.recycle() }
             runCatching { retriever.release() }
         }
+    }
+
+    private fun isMostlySolidFrame(bmp: Bitmap): Boolean {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 4 || h <= 4) return true
+        val samples = 16
+        var minL = 255
+        var maxL = 0
+        for (i in 0 until samples) {
+            val sx = ((i % 4) + 1) * w / 5
+            val sy = ((i / 4) + 1) * h / 5
+            val c = bmp.getPixel(sx.coerceIn(0, w - 1), sy.coerceIn(0, h - 1))
+            val l = (((c ushr 16) and 0xFF) * 3 + ((c ushr 8) and 0xFF) * 6 + (c and 0xFF)) / 10
+            if (l < minL) minL = l
+            if (l > maxL) maxL = l
+        }
+        return (maxL - minL) < 12
     }
 
     private fun scaleDownIfNeeded(src: Bitmap, maxSide: Int): Bitmap {

@@ -383,14 +383,21 @@ class LocalFileService @Inject constructor(
             val isFile = if (rootPath.exists()) rootPath.isFile 
                 else !com.example.albumassistant.data.utils.RootUtils.isDirectory(path)
             if (isFile) {
-                val ext = path.substringAfterLast('.', "").lowercase()
-                if (ext in IMAGE_EXTENSIONS) {
+                val ext = NativeImageDecodeGuard.effectiveMediaExtension(path)
+                val isSupportedVault = path.endsWith(".vault", ignoreCase = true) &&
+                    (ext in IMAGE_EXTENSIONS || ext in SupportedImageFormats.VIDEO_EXTENSIONS)
+                if (ext in IMAGE_EXTENSIONS || isSupportedVault) {
+                    val displayName = if (rootPath.name.endsWith(".vault", ignoreCase = true)) {
+                        rootPath.name.removeSuffix(".vault")
+                    } else {
+                        rootPath.name
+                    }
                     results.add(FileInfo(
                         path = rootPath.absolutePath,
-                        name = rootPath.name,
-                        size = if (rootPath.exists()) rootPath.length() 
+                        name = displayName,
+                        size = if (rootPath.exists()) rootPath.length()
                             else com.example.albumassistant.data.utils.RootUtils.getFileSize(path),
-                        modified = if (rootPath.exists()) rootPath.lastModified() 
+                        modified = if (rootPath.exists()) rootPath.lastModified()
                             else com.example.albumassistant.data.utils.RootUtils.getFileModified(path),
                         isDirectory = false
                     ))

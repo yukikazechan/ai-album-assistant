@@ -197,6 +197,66 @@ object RustAlbumCore {
         }
     }
 
+    data class JxlAnimationFrame(
+        val bitmap: Bitmap,
+        val durationMs: Int
+    )
+
+    internal fun parseJxlAnimationHeader(packed: ByteArray?): IntArray? {
+        if (packed == null || packed.size < 16) return null
+        val bb = ByteBuffer.wrap(packed, 0, 16).order(ByteOrder.LITTLE_ENDIAN)
+        val count = bb.int
+        val w = bb.int
+        val h = bb.int
+        val total = bb.int
+        if (count <= 0 || w <= 0 || h <= 0) return null
+        val perFrame = 4L + w.toLong() * h.toLong() * 4L
+        if (packed.size.toLong() < 16L + count.toLong() * perFrame) return null
+        return intArrayOf(count, w, h, total)
+    }
+
+    suspend fun decodeJxlAnimationCancellable(
+        path: String,
+        maxSide: Int = 720,
+        maxFrames: Int = 96
+    ): List<JxlAnimationFrame>? {
+        if (!isAvailable() || path.isBlank()) return null
+        val tokenId = allocateToken()
+        return try {
+            withContext(NativeImageDecodeGuard.nativeDecodeDispatcher) {
+                val packed = nativeDecodeJxlAnimationFile(
+                    path,
+                    maxSide.coerceIn(64, 1280),
+                    maxFrames.coerceIn(1, 120),
+                    tokenId
+                )
+                val header = parseJxlAnimationHeader(packed) ?: return@withContext null
+                val count = header[0]
+                val w = header[1]
+                val h = header[2]
+                val frameRgbaBytes = w * h * 4
+                val frames = ArrayList<JxlAnimationFrame>(count)
+                var pos = 16
+                val raw = packed!!
+                for (i in 0 until count) {
+                    val durMs = ByteBuffer.wrap(raw, pos, 4).order(ByteOrder.LITTLE_ENDIAN).int.coerceIn(20, 5000)
+                    pos += 4
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    bmp.copyPixelsFromBuffer(ByteBuffer.wrap(raw, pos, frameRgbaBytes))
+                    pos += frameRgbaBytes
+                    frames.add(JxlAnimationFrame(bmp, durMs))
+                }
+                frames
+            }
+        } catch (ce: CancellationException) {
+            cancel(tokenId)
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Rust decodeJxlAnimation failed for $path: ${t.message}")
+            null
+        }
+    }
+
     /**
      * 同步通道（供 ImageDecodeCompat 后台 AI 推理/离线预处理调用，自动复用 Rust 固定 3 线程池与内存安全 JXL 解码）。
      */
@@ -502,6 +562,14 @@ object RustAlbumCore {
         cropH: Int,
         maxOutW: Int,
         maxOutH: Int,
+        tokenId: Long
+    ): ByteArray?
+
+    @JvmStatic
+    private external fun nativeDecodeJxlAnimationFile(
+        path: String,
+        maxSide: Int,
+        maxFrames: Int,
         tokenId: Long
     ): ByteArray?
 

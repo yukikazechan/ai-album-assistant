@@ -1200,6 +1200,19 @@ private fun ViewerActionDock(
         if (isVaultEntry) {
             add(
                 DockActionSpec(
+                    icon = Icons.Default.AutoAwesome,
+                    label = when {
+                        isReclassifying -> if (isEn) "Tagging" else "识别中"
+                        hasExistingLabel -> if (isEn) "Re-tag" else "重识"
+                        else -> if (isEn) "Tag" else "识图"
+                    },
+                    tint = if (isReclassifying) MaterialTheme.colorScheme.primary else defaultTint,
+                    enabled = !isReclassifying,
+                    onClick = onReclassify
+                )
+            )
+            add(
+                DockActionSpec(
                     icon = if (isVaultTempReleased) Icons.Default.Refresh else Icons.Default.Visibility,
                     label = if (isVaultTempReleased) {
                         if (isEn) "Hide" else "收回"
@@ -3133,12 +3146,7 @@ private fun InfoRow(label: String, value: String) {
 }
 
 private fun formatFileSize(bytes: Long): String {
-    return when {
-        bytes < 1024 -> "$bytes B"
-        bytes < 1024 * 1024 -> "${bytes / 1024} KB"
-        bytes < 1024 * 1024 * 1024 -> "${bytes / (1024 * 1024)} MB"
-        else -> "${bytes / (1024 * 1024 * 1024)} GB"
-    }
+    return com.example.albumassistant.data.service.ImageTransformService.formatBytesShort(bytes)
 }
 
 private fun formatModifiedTime(raw: String): String {

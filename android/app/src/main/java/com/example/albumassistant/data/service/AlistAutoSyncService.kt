@@ -458,6 +458,9 @@ class AlistAutoSyncService @Inject constructor(
     @Volatile
     private var autoWatchDebounceJob: Job? = null
 
+    @Volatile
+    private var cachedAlistSourceEnabled: Boolean = false
+
     private var mediaObserver: ContentObserver? = null
 
     init {
@@ -541,27 +544,59 @@ class AlistAutoSyncService @Inject constructor(
 
     fun currentConfig(): AlistSyncConfig = _configFlow.value
 
+    fun setAlistSourceActive(enabled: Boolean) {
+        cachedAlistSourceEnabled = enabled
+        if (!enabled) {
+            autoWatchDebounceJob?.cancel()
+            activeSyncJob?.cancel()
+            activeSyncJob = null
+            _stateFlow.update {
+                it.copy(
+                    isSyncing = false,
+                    currentFileName = "",
+                    lastStatusText = "照片来源已关闭 AList，云同步已暂停"
+                )
+            }
+        } else {
+            _stateFlow.update { cur ->
+                if (cur.lastStatusText.startsWith("照片来源已关闭 AList")) {
+                    cur.copy(lastStatusText = "")
+                } else cur
+            }
+        }
+        syncObserverState()
+    }
+
     fun updateConfig(transform: (AlistSyncConfig) -> AlistSyncConfig) {
         val next = transform(_configFlow.value).sanitized()
         _configFlow.value = next
         prefs.edit().putString(KEY_CONFIG_JSON, gson.toJson(next)).apply()
         syncObserverState()
         scope.launch {
+            val isSourceAlist = runCatching {
+                configRepository.loadConfig().sourceMode.equals("alist", ignoreCase = true)
+            }.getOrDefault(cachedAlistSourceEnabled)
+            cachedAlistSourceEnabled = isSourceAlist
+            syncObserverState()
             scanPendingStats()
-            if (next.enabled && next.autoWatchNewMedia) {
+            if (isSourceAlist && next.enabled && next.autoWatchNewMedia) {
                 scheduleAutoSyncDebounced(delayMs = 2_000L)
             }
         }
     }
 
     /**
-     * 应用启动时注册新媒体防抖监听（仅在启用自动同步且勾选自动监听新媒体时触发上传）。
+     * 应用启动时注册新媒体防抖监听（仅在照片来源开启 AList 且启用自动同步时生效）。
      */
     fun ensureObserverStarted() {
-        syncObserverState()
         val cfg = _configFlow.value
-        if (cfg.enabled) {
-            scope.launch {
+        scope.launch {
+            val appCfg = runCatching { configRepository.loadConfig() }.getOrNull()
+            val isSourceAlist = appCfg?.sourceMode.equals("alist", ignoreCase = true)
+            cachedAlistSourceEnabled = isSourceAlist
+            syncObserverState()
+            if (!isSourceAlist) return@launch
+            if (cfg.enabled) {
                 scanPendingStats()
                 if (cfg.syncTags && (!cfg.wifiOnly || isOnUnmeteredWifi())) {
                     runCatching { syncBackFromCloud(downloadMissingMedia = false, silent = true) }
@@ -574,14 +609,14 @@ class AlistAutoSyncService @Inject constructor(
     }
 
     private fun syncObserverState() {
-        val shouldWatch = _configFlow.value.enabled && _configFlow.value.autoWatchNewMedia
+        val shouldWatch = cachedAlistSourceEnabled && _configFlow.value.enabled && _configFlow.value.autoWatchNewMedia
         Handler(Looper.getMainLooper()).post {
             if (shouldWatch) {
                 if (mediaObserver == null) {
                     val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
                         override fun onChange(selfChange: Boolean, uri: Uri?) {
                             super.onChange(selfChange, uri)
-                            if (_configFlow.value.enabled && _configFlow.value.autoWatchNewMedia) {
+                            if (cachedAlistSourceEnabled && _configFlow.value.enabled && _configFlow.value.autoWatchNewMedia) {
                                 scheduleAutoSyncDebounced(delayMs = AUTO_WATCH_DEBOUNCE_MS)
                             }
                         }
@@ -617,7 +652,7 @@ class AlistAutoSyncService @Inject constructor(
         autoWatchDebounceJob = scope.launch {
             delay(delayMs)
             val cfg = _configFlow.value
-            if (!cfg.enabled || !cfg.autoWatchNewMedia) return@launch
+            if (!cachedAlistSourceEnabled || !cfg.enabled || !cfg.autoWatchNewMedia) return@launch
             if (_stateFlow.value.isSyncing) return@launch
             syncNow(manual = false)
         }
@@ -872,6 +907,9 @@ class AlistAutoSyncService @Inject constructor(
      */
     suspend fun measureRemoteDeviceUsage(): Result<Pair<Int, Long>> = withContext(Dispatchers.IO) {
         val appCfg = configRepository.loadConfig()
+        if (!appCfg.sourceMode.equals("alist", ignoreCase = true)) {
+            return@withContext Result.failure(IllegalStateException("请先在「照片来源」开启 AList 网盘"))
+        }
         val serverUrl = appCfg.alistUrl.trim()
         if (serverUrl.isBlank()) {
             return@withContext Result.failure(IllegalStateException("请先配置 AList 服务器地址"))
@@ -994,6 +1032,13 @@ class AlistAutoSyncService @Inject constructor(
         if (!manual && !syncCfg.enabled) return@withLock
 
         val appCfg = configRepository.loadConfig()
+        val isSourceAlist = appCfg.sourceMode.equals("alist", ignoreCase = true)
+        cachedAlistSourceEnabled = isSourceAlist
+        if (!isSourceAlist) {
+            syncObserverState()
+            updateStatusText("照片来源已关闭 AList，云同步已停用")
+            return@withLock
+        }
         val serverUrl = appCfg.alistUrl.trim()
         if (serverUrl.isBlank()) {
             updateStatusText("请先在「照片来源」填写 AList 地址并登录")
@@ -1461,6 +1506,9 @@ class AlistAutoSyncService @Inject constructor(
     ): Result<String> = syncMutex.withLock {
         val syncCfg = _configFlow.value
         val appCfg = configRepository.loadConfig()
+        if (!appCfg.sourceMode.equals("alist", ignoreCase = true)) {
+            return@withLock Result.failure(IllegalStateException("照片来源已关闭 AList，云端回传已停用"))
+        }
         val serverUrl = appCfg.alistUrl.trim()
         if (serverUrl.isBlank()) {
             return@withLock Result.failure(IllegalStateException("请先配置 AList 服务地址与账号"))

@@ -143,6 +143,33 @@ pub extern "system" fn Java_com_example_albumassistant_data_service_RustAlbumCor
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_example_albumassistant_data_service_RustAlbumCore_nativeDecodeJxlAnimationFile(
+    mut env: JNIEnv,
+    _class: JClass,
+    j_path: JString,
+    max_side: jint,
+    max_frames: jint,
+    token_id: jlong,
+) -> jbyteArray {
+    let path: String = match env.get_string(&j_path) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    match engine::decode_jxl_animation_from_path(
+        &path,
+        max_side.max(0) as u32,
+        max_frames.max(1) as u32,
+        token_id.max(0) as u64,
+    ) {
+        Ok(packed) => env
+            .byte_array_from_slice(&packed)
+            .map(|arr| arr.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_example_albumassistant_data_service_RustAlbumCore_nativeExtractAvifGridTile(
     mut env: JNIEnv,
     _class: JClass,
