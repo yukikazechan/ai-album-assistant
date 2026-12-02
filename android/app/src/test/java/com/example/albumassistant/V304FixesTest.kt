@@ -3,6 +3,7 @@ package com.example.albumassistant
 import com.example.albumassistant.data.service.ImageTransformService
 import com.example.albumassistant.data.service.LocalAlbumSyncFolder
 import com.example.albumassistant.data.service.NativeImageDecodeGuard
+import com.example.albumassistant.data.service.PrivacyVaultService
 import com.example.albumassistant.data.service.RustAlbumCore
 import com.example.albumassistant.data.service.SyncFolderCheckState
 import com.example.albumassistant.data.service.SyncFolderTreeHelper
@@ -10,6 +11,7 @@ import com.example.albumassistant.data.service.TargetImageFormat
 import com.example.albumassistant.ui.components.Mp4RawTrackParser
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -273,6 +275,89 @@ class V304FixesTest {
         assertTrue(
             "Expected high-bitrate 24MP JPG -> AVIF Q72 around 450KB..1.05MB, got ${est.estimatedBytes}",
             est.estimatedBytes in (450L * 1024L)..(1050L * 1024L)
+        )
+    }
+
+    @Test
+    fun restoredVaultExempt_matchesPathAliasesAndContentMd5AfterMove() {
+        val canonical = "/storage/emulated/0/Pictures/FalsePositive.jpg"
+        val sdcardAlias = "/sdcard/Pictures/FalsePositive.jpg"
+        val primaryAlias = "/storage/self/primary/pictures/FalsePositive.jpg/"
+        assertEquals(
+            PrivacyVaultService.normalizeMatchPath(canonical),
+            PrivacyVaultService.normalizeMatchPath(sdcardAlias)
+        )
+        assertEquals(
+            PrivacyVaultService.normalizeMatchPath(canonical),
+            PrivacyVaultService.normalizeMatchPath(primaryAlias)
+        )
+
+        val records = listOf(
+            PrivacyVaultService.Companion.RestoredExemptRecord(
+                path = canonical,
+                size = 512_000L,
+                md5 = "a1b2c3d4e5f60708090a0b0c0d0e0f10",
+                restoredAtMs = 1_700_000_000_000L
+            )
+        )
+
+        // 1. Canonical path and /sdcard/ alias hit exemption without needing MD5
+        assertTrue(
+            PrivacyVaultService.isPathOrContentExempt(
+                path = sdcardAlias,
+                fileSize = 512_000L,
+                fileMd5Provider = { error("Should not compute MD5 on path match") },
+                records = records
+            )
+        )
+
+        // 2. Relocated / renamed file with same size + MD5 still stays permanently exempt
+        assertTrue(
+            PrivacyVaultService.isPathOrContentExempt(
+                path = "/storage/emulated/0/Pictures/AIAlbumRestored/FalsePositive_1.jpg",
+                fileSize = 512_000L,
+                fileMd5Provider = { "A1B2C3D4E5F60708090A0B0C0D0E0F10" },
+                records = records
+            )
+        )
+
+        // 3. Unrelated file with different size does not trigger exemption or MD5 hashing
+        assertFalse(
+            PrivacyVaultService.isPathOrContentExempt(
+                path = "/storage/emulated/0/Pictures/BrandNewNsfw.jpg",
+                fileSize = 123_456L,
+                fileMd5Provider = { error("Should not compute MD5 on mismatched size") },
+                records = records
+            )
+        )
+
+        // 4. Auto screen skips both alias path and content-matched relocated file even outside self-mutation window
+        assertTrue(
+            PrivacyVaultService.shouldSkipAutoScreen(
+                path = sdcardAlias,
+                size = 512_000L,
+                modifiedMs = 999L,
+                vaultOriginalPaths = emptySet(),
+                restoredExemptPaths = setOf(PrivacyVaultService.normalizeMatchPath(canonical)),
+                screenedFingerprints = emptySet(),
+                selfMutatingUntilMs = null,
+                nowMs = 2_000_000_000_000L,
+                restoredExemptRecords = records
+            )
+        )
+        assertTrue(
+            PrivacyVaultService.shouldSkipAutoScreen(
+                path = "/storage/emulated/0/Download/renamed_copy.jpg",
+                size = 512_000L,
+                modifiedMs = 999L,
+                vaultOriginalPaths = emptySet(),
+                restoredExemptPaths = emptySet(),
+                screenedFingerprints = emptySet(),
+                selfMutatingUntilMs = null,
+                nowMs = 2_000_000_000_000L,
+                restoredExemptRecords = records,
+                fileMd5Provider = { "a1b2c3d4e5f60708090a0b0c0d0e0f10" }
+            )
         )
     }
 }

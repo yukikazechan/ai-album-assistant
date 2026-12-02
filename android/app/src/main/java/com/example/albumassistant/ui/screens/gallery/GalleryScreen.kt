@@ -11,6 +11,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.statusBars
@@ -231,6 +232,9 @@ fun GalleryScreen(
     }
 
     var showViewModeMenu by remember { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(uiState.currentPath, uiState.hasSelection) {
+        showViewModeMenu = false
+    }
 
     var folderImmersiveEnabled by androidx.compose.runtime.saveable.rememberSaveable {
         mutableStateOf(displayPreferences.getBoolean("folder_immersive_enabled", true))
@@ -254,10 +258,17 @@ fun GalleryScreen(
         stableStatusBarTopPx = liveStatusBarTopPx
     }
     val stableStatusBarTopDp = with(density) { stableStatusBarTopPx.toDp() }
+    var measuredTopBarHeightPx by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    val measuredTopBarHeightDp = with(density) { measuredTopBarHeightPx.toDp() }
+    val fallbackOverlayTopPaddingDp = when {
+        !isImmersiveEligible -> 0.dp
+        isInSubfolder && !uiState.hasSelection -> stableStatusBarTopDp + 114.dp
+        else -> stableStatusBarTopDp + 64.dp
+    }
     val floatingOverlayTopPaddingDp = when {
         !isImmersiveEligible -> 0.dp
-        isInSubfolder && !uiState.hasSelection -> stableStatusBarTopDp + 118.dp
-        else -> stableStatusBarTopDp + 64.dp
+        measuredTopBarHeightPx > 0 -> measuredTopBarHeightDp
+        else -> fallbackOverlayTopPaddingDp
     }
 
     // 下拉顶部进入隐私空间（橡胶阻尼偏移）
@@ -616,10 +627,17 @@ fun GalleryScreen(
 
     val galleryTopBarContent: @Composable () -> Unit = {
         Column(
-            modifier = Modifier.background(
-                if (isImmersiveEligible) MaterialTheme.colorScheme.background.copy(alpha = 0.92f)
-                else MaterialTheme.colorScheme.background
-            )
+            modifier = Modifier
+                .background(
+                    if (isImmersiveEligible) MaterialTheme.colorScheme.background.copy(alpha = 0.96f)
+                    else MaterialTheme.colorScheme.background
+                )
+                .onGloballyPositioned { coords ->
+                    val h = coords.size.height
+                    if (h > 0 && h != measuredTopBarHeightPx) {
+                        measuredTopBarHeightPx = h
+                    }
+                }
         ) {
             val isEnTop = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
             TopAppBar(
@@ -820,100 +838,42 @@ fun GalleryScreen(
                                         // 精简视图切换：
                                         // - 根目录「照片」：时间轴 ↔ 瀑布流（2 选 1 秒切）
                                         // - 根目录「文件夹」或纯目录层：宫格 ↔ 列表（2 选 1 秒切）
-                                        // - 含图片的子目录：现代横向悬浮分段胶囊（宫格 / 瀑布流 / 时间轴 / 列表）
-                                        val popupOffsetY = with(density) { 42.dp.roundToPx() }
-                                        Box {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(34.dp)
-                                                    .clip(CircleShape)
-                                                    .clickable {
-                                                        if (!isInSubfolder && isPhotoStream) {
-                                                            viewModel.setViewMode(
-                                                                if (normalizedMode == ViewMode.TIMELINE) ViewMode.WATERFALL else ViewMode.TIMELINE
-                                                            )
-                                                        } else if (!isInSubfolder || isPureFolderDir) {
-                                                            viewModel.setViewMode(
-                                                                if (normalizedMode == ViewMode.LIST) ViewMode.GALLERY else ViewMode.LIST
-                                                            )
-                                                        } else {
-                                                            showViewModeMenu = !showViewModeMenu
-                                                        }
-                                                        lastImmersiveWakeMs = System.currentTimeMillis()
-                                                    },
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    viewIcon,
-                                                    contentDescription = viewDesc,
-                                                    tint = if (showViewModeMenu) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    modifier = Modifier.size(17.dp)
+                                        // - 含图片的子目录：在顶栏内平滑展开 4 等分齐平切换条（宫格 / 瀑布流 / 时间轴 / 列表）
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (showViewModeMenu && isInSubfolder && !isPureFolderDir) {
+                                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f)
+                                                    } else Color.Transparent
                                                 )
-                                            }
-                                            if (showViewModeMenu) {
-                                                androidx.compose.ui.window.Popup(
-                                                    alignment = Alignment.TopEnd,
-                                                    offset = androidx.compose.ui.unit.IntOffset(x = 0, y = popupOffsetY),
-                                                    onDismissRequest = { showViewModeMenu = false },
-                                                    properties = androidx.compose.ui.window.PopupProperties(focusable = true)
-                                                ) {
-                                                    Surface(
-                                                        shape = CircleShape,
-                                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                                        tonalElevation = 6.dp,
-                                                        shadowElevation = 10.dp,
-                                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
-                                                    ) {
-                                                        Row(
-                                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-                                                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                                            verticalAlignment = Alignment.CenterVertically
-                                                        ) {
-                                                            listOf(
-                                                                Triple(ViewMode.GALLERY, Icons.Default.GridView, if (isEnTop) "Grid" else "宫格"),
-                                                                Triple(ViewMode.WATERFALL, Icons.Default.Dashboard, if (isEnTop) "Waterfall" else "瀑布流"),
-                                                                Triple(ViewMode.TIMELINE, Icons.Default.DateRange, if (isEnTop) "Timeline" else "时间轴"),
-                                                                Triple(ViewMode.LIST, Icons.AutoMirrored.Filled.ViewList, if (isEnTop) "List" else "列表")
-                                                            ).forEach { (mode, icon, label) ->
-                                                                val active = normalizedMode == mode
-                                                                Surface(
-                                                                    onClick = {
-                                                                        showViewModeMenu = false
-                                                                        viewModel.setViewMode(mode)
-                                                                        lastImmersiveWakeMs = System.currentTimeMillis()
-                                                                    },
-                                                                    shape = CircleShape,
-                                                                    color = if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                                                                    border = if (active) {
-                                                                        BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
-                                                                    } else null
-                                                                ) {
-                                                                    Row(
-                                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                                                        verticalAlignment = Alignment.CenterVertically,
-                                                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                                                                    ) {
-                                                                        Icon(
-                                                                            imageVector = icon,
-                                                                            contentDescription = null,
-                                                                            tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                                            modifier = Modifier.size(14.dp)
-                                                                        )
-                                                                        Text(
-                                                                            text = label,
-                                                                            style = MaterialTheme.typography.labelMedium,
-                                                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                                                            color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                                                                            maxLines = 1,
-                                                                            softWrap = false
-                                                                        )
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
+                                                .clickable {
+                                                    if (!isInSubfolder && isPhotoStream) {
+                                                        viewModel.setViewMode(
+                                                            if (normalizedMode == ViewMode.TIMELINE) ViewMode.WATERFALL else ViewMode.TIMELINE
+                                                        )
+                                                    } else if (!isInSubfolder || isPureFolderDir) {
+                                                        viewModel.setViewMode(
+                                                            if (normalizedMode == ViewMode.LIST) ViewMode.GALLERY else ViewMode.LIST
+                                                        )
+                                                    } else {
+                                                        showViewModeMenu = !showViewModeMenu
                                                     }
-                                                }
-                                            }
+                                                    lastImmersiveWakeMs = System.currentTimeMillis()
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                viewIcon,
+                                                contentDescription = viewDesc,
+                                                tint = if (showViewModeMenu && isInSubfolder && !isPureFolderDir) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                modifier = Modifier.size(17.dp)
+                                            )
                                         }
                                         Box {
                                             Box(
@@ -1100,6 +1060,80 @@ fun GalleryScreen(
                         scrolledContainerColor = Color.Transparent
                     )
                 )
+
+                val showSubfolderViewDock = showViewModeMenu && isInSubfolder &&
+                    !uiState.hasSelection && !(uiState.images.isEmpty() && uiState.folders.isNotEmpty())
+                val normalizedDockMode = when (uiState.viewMode) {
+                    ViewMode.GRID -> ViewMode.GALLERY
+                    else -> uiState.viewMode
+                }
+                AnimatedVisibility(
+                    visible = showSubfolderViewDock,
+                    enter = androidx.compose.animation.expandVertically(
+                        androidx.compose.animation.core.tween(180)
+                    ) + fadeIn(androidx.compose.animation.core.tween(150)),
+                    exit = androidx.compose.animation.shrinkVertically(
+                        androidx.compose.animation.core.tween(150)
+                    ) + fadeOut(androidx.compose.animation.core.tween(120))
+                ) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            listOf(
+                                Triple(ViewMode.GALLERY, Icons.Default.GridView, if (isEnTop) "Grid" else "宫格"),
+                                Triple(ViewMode.WATERFALL, Icons.Default.Dashboard, if (isEnTop) "Waterfall" else "瀑布流"),
+                                Triple(ViewMode.TIMELINE, Icons.Default.DateRange, if (isEnTop) "Timeline" else "时间轴"),
+                                Triple(ViewMode.LIST, Icons.AutoMirrored.Filled.ViewList, if (isEnTop) "List" else "列表")
+                            ).forEach { (mode, icon, label) ->
+                                val active = normalizedDockMode == mode
+                                Surface(
+                                    onClick = {
+                                        showViewModeMenu = false
+                                        viewModel.setViewMode(mode)
+                                        lastImmersiveWakeMs = System.currentTimeMillis()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = null,
+                                            tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if (!uiState.hasSelection && uiState.currentPath.isNotEmpty()) {
                     val breadcrumbs = remember(uiState.currentPath) { buildBreadcrumbs(uiState.currentPath) }

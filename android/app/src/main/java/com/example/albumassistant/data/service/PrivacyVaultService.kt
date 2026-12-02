@@ -41,7 +41,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.UUID
@@ -206,7 +208,7 @@ class PrivacyVaultService @Inject constructor(
         private const val KEY_RESTORED_DIRS = "shield_restored_dirs"
         private const val KEY_RESTORED_EXEMPT_PATHS = "shield_restored_exempt_paths"
         private const val KEY_SCREENED_FINGERPRINTS = "shield_screened_fingerprints"
-        private const val MAX_RESTORED_EXEMPT_ENTRIES = 200
+        private const val MAX_RESTORED_EXEMPT_ENTRIES = 1000
         private const val MAX_SCREENED_FINGERPRINT_ENTRIES = 300
         private const val SELF_MUTATION_SUPPRESS_MS = 8_000L
         const val DEFAULT_TEMP_RELEASE_MS = 60_000L
@@ -218,15 +220,66 @@ class PrivacyVaultService @Inject constructor(
         private val entryListType = object : TypeToken<List<VaultEntry>>() {}.type
         private val stringListType = object : TypeToken<List<String>>() {}.type
 
+        /** 移出隐私空间后的永久豁免记录（同时记录路径与文件大小/MD5，防重扫描/移动/换路径后被自动抓回） */
+        data class RestoredExemptRecord(
+            @SerializedName("path") val path: String,
+            @SerializedName("size") val size: Long = 0L,
+            @SerializedName("md5") val md5: String? = null,
+            @SerializedName("restoredAtMs") val restoredAtMs: Long = 0L
+        )
+
+        /** 统一路径归一化（兼容 `/sdcard/` 与 `/storage/self/primary/` 软链别名、大小写、尾部斜杠） */
+        fun normalizeMatchPath(path: String?): String {
+            val raw = path?.trim()?.replace('\\', '/')?.trimEnd('/') ?: return ""
+            if (raw.isEmpty()) return ""
+            val canonicalPrefix = when {
+                raw.equals("/sdcard", ignoreCase = true) -> "/storage/emulated/0"
+                raw.startsWith("/sdcard/", ignoreCase = true) -> "/storage/emulated/0/" + raw.substring("/sdcard/".length)
+                raw.equals("/storage/self/primary", ignoreCase = true) -> "/storage/emulated/0"
+                raw.startsWith("/storage/self/primary/", ignoreCase = true) ->
+                    "/storage/emulated/0/" + raw.substring("/storage/self/primary/".length)
+                else -> raw
+            }
+            return canonicalPrefix.lowercase(Locale.ROOT)
+        }
+
+        /**
+         * 判断候选图片是否命中永久移出豁免（优先 O(1) 路径比对；仅在存在同体积指纹记录时才按需计算 MD5）。
+         */
+        fun isPathOrContentExempt(
+            path: String,
+            fileSize: Long,
+            fileMd5Provider: () -> String?,
+            records: Collection<RestoredExemptRecord>
+        ): Boolean {
+            if (records.isEmpty()) return false
+            val normPath = normalizeMatchPath(path)
+            if (normPath.isNotEmpty() && records.any { normalizeMatchPath(it.path) == normPath }) {
+                return true
+            }
+            if (fileSize > 0L) {
+                val sizeMatches = records.filter { it.size == fileSize && !it.md5.isNullOrBlank() }
+                if (sizeMatches.isNotEmpty()) {
+                    val actualMd5 = fileMd5Provider()?.trim()?.lowercase(Locale.ROOT)
+                    if (!actualMd5.isNullOrEmpty() &&
+                        sizeMatches.any { it.md5?.trim()?.lowercase(Locale.ROOT) == actualMd5 }
+                    ) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
         /** 构造防重复首筛的文件指纹（path|size|mtime） */
         fun buildScreenFingerprint(path: String, size: Long, modifiedMs: Long): String =
-            "${path.trim().lowercase(Locale.ROOT)}|$size|$modifiedMs"
+            "${normalizeMatchPath(path)}|$size|$modifiedMs"
 
         /**
          * 纯 Kotlin 自动首筛跳过判定：
          * 1. 当前处于隐私空间安全舱（含临时显示/占位）
          * 2. 正处于本服务自身写盘/删除触发的 8 秒防自毁窗口内
-         * 3. 曾由用户主动从隐私空间移出还原（永久豁免，除非用户再次手动移入）
+         * 3. 曾由用户主动从隐私空间移出还原（永久路径 + 内容指纹豁免，除非用户再次手动移入）
          * 4. 同路径+体积+mtime 已完成过首筛（防止应用重启/冷启动反复对旧图重复触发）
          */
         fun shouldSkipAutoScreen(
@@ -237,13 +290,16 @@ class PrivacyVaultService @Inject constructor(
             restoredExemptPaths: Set<String>,
             screenedFingerprints: Set<String>,
             selfMutatingUntilMs: Long?,
-            nowMs: Long = System.currentTimeMillis()
+            nowMs: Long = System.currentTimeMillis(),
+            restoredExemptRecords: Collection<RestoredExemptRecord> = emptyList(),
+            fileMd5Provider: () -> String? = { null }
         ): Boolean {
-            val lower = path.trim().lowercase(Locale.ROOT)
+            val lower = normalizeMatchPath(path)
             if (lower.isEmpty()) return true
-            if (lower in vaultOriginalPaths) return true
+            if (lower in vaultOriginalPaths || vaultOriginalPaths.any { normalizeMatchPath(it) == lower }) return true
             if (selfMutatingUntilMs != null && nowMs < selfMutatingUntilMs) return true
-            if (lower in restoredExemptPaths) return true
+            if (lower in restoredExemptPaths || restoredExemptPaths.any { normalizeMatchPath(it) == lower }) return true
+            if (isPathOrContentExempt(path, size, fileMd5Provider, restoredExemptRecords)) return true
             if (size > 0L && buildScreenFingerprint(lower, size, modifiedMs) in screenedFingerprints) return true
             return false
         }
@@ -355,6 +411,11 @@ class PrivacyVaultService @Inject constructor(
     private val indexFile: File
         get() = File(vaultRootDir, "vault_index.json")
 
+    private val exemptFile: File
+        get() = File(vaultRootDir, "vault_exempt.json")
+
+    private val exemptLock = Any()
+
     private val _config = MutableStateFlow(readConfigFromPrefs())
     val configFlow: StateFlow<PrivacyShieldConfig> = _config.asStateFlow()
 
@@ -403,7 +464,7 @@ class PrivacyVaultService @Inject constructor(
 
     /** 安全舱清单中登记的全部原始路径集合（含临时显示中），供存储死链清理做白名单保护 */
     fun allVaultOriginalPaths(): Set<String> =
-        _entries.value.map { it.originalPath.lowercase(Locale.ROOT) }.toSet()
+        _entries.value.map { normalizeMatchPath(it.originalPath) }.filter { it.isNotEmpty() }.toSet()
 
     /** 历史移出还原过的父目录集合，供本地相册补充扫描确保早期/非标准目录还原后 100% 可见 */
     fun restoredDirectories(): Set<String> =
@@ -586,26 +647,127 @@ class PrivacyVaultService @Inject constructor(
         inspectNewMediaStoreImages(null)
     }
 
-    private fun readRestoredExemptPaths(): Set<String> =
-        prefs.getStringSet(KEY_RESTORED_EXEMPT_PATHS, emptySet()).orEmpty()
-
-    private fun addRestoredExemptPaths(vararg paths: String) {
-        val clean = paths.mapNotNull { it.trim().takeIf { p -> p.isNotEmpty() }?.lowercase(Locale.ROOT) }
-        if (clean.isEmpty()) return
-        val next = (prefs.getStringSet(KEY_RESTORED_EXEMPT_PATHS, emptySet()).orEmpty() + clean)
-            .toList()
-            .takeLast(MAX_RESTORED_EXEMPT_ENTRIES)
-            .toSet()
-        prefs.edit().putStringSet(KEY_RESTORED_EXEMPT_PATHS, next).apply()
+    private fun computeFileMd5(file: File): String? {
+        if (!file.isFile) return null
+        return runCatching {
+            val digest = MessageDigest.getInstance("MD5")
+            val buffer = ByteArray(64 * 1024)
+            FileInputStream(file).use { input ->
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n <= 0) break
+                    digest.update(buffer, 0, n)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        }.getOrNull()
     }
 
-    private fun removeRestoredExemptPath(path: String) {
-        val lower = path.trim().lowercase(Locale.ROOT)
-        if (lower.isEmpty()) return
-        val existing = prefs.getStringSet(KEY_RESTORED_EXEMPT_PATHS, emptySet()).orEmpty()
-        if (lower in existing) {
-            prefs.edit().putStringSet(KEY_RESTORED_EXEMPT_PATHS, existing - lower).apply()
+    private fun readRestoredExemptRecordsLocked(): MutableList<RestoredExemptRecord> {
+        val byPath = LinkedHashMap<String, RestoredExemptRecord>()
+        if (exemptFile.isFile) {
+            runCatching {
+                val raw = exemptFile.readText(Charsets.UTF_8)
+                gson.fromJson(raw, Array<RestoredExemptRecord>::class.java)?.forEach { rec ->
+                    val norm = normalizeMatchPath(rec?.path)
+                    if (norm.isNotEmpty()) {
+                        byPath[norm] = rec.copy(
+                            path = norm,
+                            md5 = rec.md5?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+                        )
+                    }
+                }
+            }
         }
+        // 兼容迁移旧版 SharedPreferences 豁免路径，确保历史已移出图片不丢失豁免
+        prefs.getStringSet(KEY_RESTORED_EXEMPT_PATHS, emptySet()).orEmpty().forEach { legacy ->
+            val norm = normalizeMatchPath(legacy)
+            if (norm.isNotEmpty() && norm !in byPath) {
+                byPath[norm] = RestoredExemptRecord(path = norm)
+            }
+        }
+        return byPath.values.toMutableList()
+    }
+
+    private fun saveRestoredExemptRecordsLocked(records: List<RestoredExemptRecord>) {
+        val trimmed = records
+            .filter { normalizeMatchPath(it.path).isNotEmpty() }
+            .sortedBy { it.restoredAtMs }
+            .takeLast(MAX_RESTORED_EXEMPT_ENTRIES)
+        val tmp = File(vaultRootDir, "vault_exempt.json.tmp")
+        tmp.writeText(gson.toJson(trimmed), Charsets.UTF_8)
+        if (!tmp.renameTo(exemptFile)) {
+            tmp.copyTo(exemptFile, overwrite = true)
+            tmp.delete()
+        }
+        val pathSet = trimmed.map { normalizeMatchPath(it.path) }.filter { it.isNotEmpty() }.toSet()
+        prefs.edit().putStringSet(KEY_RESTORED_EXEMPT_PATHS, pathSet).commit()
+    }
+
+    private fun readRestoredExemptRecords(): List<RestoredExemptRecord> =
+        synchronized(exemptLock) { readRestoredExemptRecordsLocked() }
+
+    private fun readRestoredExemptPaths(): Set<String> =
+        readRestoredExemptRecords().map { normalizeMatchPath(it.path) }.filter { it.isNotEmpty() }.toSet()
+
+    private fun addRestoredExemptRecord(vararg paths: String, size: Long = 0L, md5: String? = null) {
+        val cleanPaths = paths.map { normalizeMatchPath(it) }.filter { it.isNotEmpty() }.distinct()
+        if (cleanPaths.isEmpty()) return
+        val cleanMd5 = md5?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+        val now = System.currentTimeMillis()
+        synchronized(exemptLock) {
+            val list = readRestoredExemptRecordsLocked()
+            val byPath = LinkedHashMap<String, RestoredExemptRecord>()
+            list.forEach { rec ->
+                val norm = normalizeMatchPath(rec.path)
+                if (norm.isNotEmpty()) byPath[norm] = rec
+            }
+            for (p in cleanPaths) {
+                val prev = byPath[p]
+                byPath[p] = RestoredExemptRecord(
+                    path = p,
+                    size = if (size > 0L) size else (prev?.size ?: 0L),
+                    md5 = cleanMd5 ?: prev?.md5,
+                    restoredAtMs = now
+                )
+            }
+            saveRestoredExemptRecordsLocked(byPath.values.toList())
+        }
+    }
+
+    private fun removeRestoredExemptRecord(path: String, size: Long = 0L, md5: String? = null) {
+        val normPath = normalizeMatchPath(path)
+        val normMd5 = md5?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+        if (normPath.isEmpty() && normMd5 == null) return
+        synchronized(exemptLock) {
+            val list = readRestoredExemptRecordsLocked()
+            val filtered = list.filterNot { rec ->
+                val pathMatch = normPath.isNotEmpty() && normalizeMatchPath(rec.path) == normPath
+                val contentMatch = normMd5 != null && size > 0L &&
+                    rec.size == size && rec.md5?.trim()?.lowercase(Locale.ROOT) == normMd5
+                pathMatch || contentMatch
+            }
+            if (filtered.size != list.size) {
+                saveRestoredExemptRecordsLocked(filtered)
+            }
+        }
+    }
+
+    private fun isPathOrContentRestoredExempt(path: String, fileSize: Long = -1L): Boolean {
+        val records = readRestoredExemptRecords()
+        if (records.isEmpty()) return false
+        val file = File(path)
+        val actualSize = when {
+            fileSize > 0L -> fileSize
+            file.isFile -> file.length()
+            else -> 0L
+        }
+        return isPathOrContentExempt(
+            path = path,
+            fileSize = actualSize,
+            fileMd5Provider = { computeFileMd5(file) },
+            records = records
+        )
     }
 
     private fun readScreenedFingerprints(): Set<String> =
@@ -621,7 +783,7 @@ class PrivacyVaultService @Inject constructor(
     }
 
     private fun markSelfMutatingPath(path: String) {
-        val lower = path.trim().lowercase(Locale.ROOT)
+        val lower = normalizeMatchPath(path)
         if (lower.isNotEmpty()) {
             selfMutatingPaths[lower] = System.currentTimeMillis() + SELF_MUTATION_SUPPRESS_MS
         }
@@ -721,17 +883,20 @@ class PrivacyVaultService @Inject constructor(
     private suspend fun screenSingleNewPhoto(latestPath: String, cfg: PrivacyShieldConfig) {
         val file = File(latestPath)
         if (!file.isFile) return
-        val normKey = latestPath.lowercase(Locale.ROOT)
+        val normKey = normalizeMatchPath(latestPath)
         val initialSize = file.length()
         val initialMtime = file.lastModified()
+        val initialExemptRecords = readRestoredExemptRecords()
         if (shouldSkipAutoScreen(
                 path = latestPath,
                 size = initialSize,
                 modifiedMs = initialMtime,
                 vaultOriginalPaths = allVaultOriginalPaths(),
-                restoredExemptPaths = readRestoredExemptPaths(),
+                restoredExemptPaths = initialExemptRecords.map { normalizeMatchPath(it.path) }.toSet(),
                 screenedFingerprints = readScreenedFingerprints(),
-                selfMutatingUntilMs = selfMutatingPaths[normKey]
+                selfMutatingUntilMs = selfMutatingPaths[normKey],
+                restoredExemptRecords = initialExemptRecords,
+                fileMd5Provider = { computeFileMd5(file) }
             )
         ) {
             return
@@ -757,14 +922,17 @@ class PrivacyVaultService @Inject constructor(
             val finalSize = file.length()
             val finalMtime = file.lastModified()
             // 等待落盘后再二次复核跳过表，防止等待期间恰好被用户操作
+            val finalExemptRecords = readRestoredExemptRecords()
             if (shouldSkipAutoScreen(
                     path = latestPath,
                     size = finalSize,
                     modifiedMs = finalMtime,
                     vaultOriginalPaths = allVaultOriginalPaths(),
-                    restoredExemptPaths = readRestoredExemptPaths(),
+                    restoredExemptPaths = finalExemptRecords.map { normalizeMatchPath(it.path) }.toSet(),
                     screenedFingerprints = readScreenedFingerprints(),
-                    selfMutatingUntilMs = selfMutatingPaths[normKey]
+                    selfMutatingUntilMs = selfMutatingPaths[normKey],
+                    restoredExemptRecords = finalExemptRecords,
+                    fileMd5Provider = { computeFileMd5(file) }
                 )
             ) {
                 return
@@ -781,7 +949,7 @@ class PrivacyVaultService @Inject constructor(
                 val (shouldHide, effScore) = evaluateAutoHideDecision(rowTags, existingRow.nsfw, threshold, cfg.phantomTankPolicy)
                 val elapsed = System.currentTimeMillis() - t0
                 if (shouldHide) {
-                    val qRes = quarantineImage(latestPath, effScore)
+                    val qRes = quarantineImage(latestPath, effScore, isManualAction = false)
                     if (qRes.isSuccess) {
                         recordScreenedFingerprint(latestPath, finalSize, finalMtime)
                         appendScreenLog(FastScreenLogEntry(System.currentTimeMillis(), file.name, "已有分析记录", elapsed, effScore, "已自动隐藏"))
@@ -803,7 +971,7 @@ class PrivacyVaultService @Inject constructor(
             } else false
 
             if (phantomDetected && cfg.phantomTankPolicy == PhantomTankHidePolicy.HIDE_ALL) {
-                val qRes = quarantineImage(latestPath, threshold)
+                val qRes = quarantineImage(latestPath, threshold, isManualAction = false)
                 if (qRes.isSuccess) {
                     recordScreenedFingerprint(latestPath, finalSize, finalMtime)
                 }
@@ -880,7 +1048,7 @@ class PrivacyVaultService @Inject constructor(
             recordScreenedFingerprint(latestPath, finalSize, finalMtime)
             if (fastScore >= threshold) {
                 Log.i(TAG, "Fast ONNX shield (${screenerPkg.name}) intercepted NSFW ($fastScore, ${elapsed}ms): ${file.name}")
-                val qRes = quarantineImage(latestPath, fastScore)
+                val qRes = quarantineImage(latestPath, fastScore, isManualAction = false)
                 appendScreenLog(
                     FastScreenLogEntry(
                         System.currentTimeMillis(),
@@ -909,10 +1077,11 @@ class PrivacyVaultService @Inject constructor(
     ): Boolean {
         val cfg = _config.value
         if (!cfg.enabled || imagePath.startsWith("alist://")) return false
+        if (isPathOrContentRestoredExempt(imagePath)) return false
         val threshold = resolveEffectiveThreshold()
         val (shouldHide, effScore) = evaluateAutoHideDecision(tags, nsfwScore, threshold, cfg.phantomTankPolicy)
         if (!shouldHide) return false
-        return quarantineImage(imagePath, effScore).isSuccess
+        return quarantineImage(imagePath, effScore, isManualAction = false).isSuccess
     }
 
     /**
@@ -923,7 +1092,8 @@ class PrivacyVaultService @Inject constructor(
     suspend fun quarantineImage(
         sourcePath: String,
         nsfwScore: Float,
-        modeOverride: VaultIsolationMode? = null
+        modeOverride: VaultIsolationMode? = null,
+        isManualAction: Boolean = true
     ): Result<VaultEntry> = withContext(NonCancellable + Dispatchers.IO) {
         val res = mutex.withLock {
             runCatching {
@@ -932,8 +1102,17 @@ class PrivacyVaultService @Inject constructor(
                 require(srcFile.exists() && srcFile.isFile) { "源文件不存在：$sourcePath" }
                 val mode = modeOverride ?: _config.value.isolationMode
 
-                // 手动或确认重新移入时，移除历史移出豁免标记
-                removeRestoredExemptPath(srcFile.absolutePath)
+                val srcSize = srcFile.length()
+                if (isManualAction) {
+                    // 仅当用户显式手动移入时，才撤销历史移出豁免标记
+                    val needMd5 = srcSize > 0L && readRestoredExemptRecords().any { it.size == srcSize && !it.md5.isNullOrBlank() }
+                    val md5 = if (needMd5) computeFileMd5(srcFile) else null
+                    removeRestoredExemptRecord(srcFile.absolutePath, srcSize, md5)
+                } else {
+                    require(!isPathOrContentRestoredExempt(srcFile.absolutePath, srcSize)) {
+                        "该图片曾由用户从隐私空间移出，已永久豁免自动隐藏"
+                    }
+                }
 
                 val current = loadEntriesInternal().toMutableList()
                 current.firstOrNull { it.originalPath.equals(sourcePath, ignoreCase = true) }?.let { existing ->
@@ -1016,14 +1195,19 @@ class PrivacyVaultService @Inject constructor(
         val threshold = (thresholdOverride ?: resolveEffectiveThreshold()).coerceIn(0.10f, 0.98f)
         val policy = _config.value.phantomTankPolicy
         val lockedPaths = allVaultOriginalPaths()
+        val exemptRecords = readRestoredExemptRecords()
         val candidates = runCatching {
             database.imageResultDao().getAllImages()
         }.getOrDefault(emptyList())
             .mapNotNull { row ->
                 if (row.imagePath.startsWith("alist://") ||
-                    row.imagePath.lowercase(Locale.ROOT) in lockedPaths ||
+                    normalizeMatchPath(row.imagePath) in lockedPaths ||
                     !File(row.imagePath).isFile
                 ) return@mapNotNull null
+                val f = File(row.imagePath)
+                if (isPathOrContentExempt(row.imagePath, f.length(), { computeFileMd5(f) }, exemptRecords)) {
+                    return@mapNotNull null
+                }
                 val tags = parseTagsJson(row.tagsJson)
                 val (shouldHide, effScore) = evaluateAutoHideDecision(tags, row.nsfw, threshold, policy)
                 if (shouldHide) row.imagePath to effScore else null
@@ -1031,7 +1215,7 @@ class PrivacyVaultService @Inject constructor(
 
         var count = 0
         for ((path, score) in candidates) {
-            if (quarantineImage(path, score).isSuccess) {
+            if (quarantineImage(path, score, isManualAction = false).isSuccess) {
                 count++
             }
         }
@@ -1134,6 +1318,10 @@ class PrivacyVaultService @Inject constructor(
                     "安全舱备份文件不存在或为空，已保留记录以防丢失"
                 }
                 val expectedSize = vaultFile.length()
+                val contentMd5 = entry.savedMd5?.takeIf { it.isNotBlank() } ?: computeFileMd5(vaultFile)
+                // 写入公有存储之前即刻写入持久豁免，避免文件刚落地瞬间被 MediaStore 监听误抓回
+                markSelfMutatingPath(entry.originalPath)
+                addRestoredExemptRecord(entry.originalPath, size = expectedSize, md5 = contentMd5)
 
                 val desiredTarget = File(entry.originalPath)
                 val actualTarget: File = run {
@@ -1173,9 +1361,14 @@ class PrivacyVaultService @Inject constructor(
                     }
                 }
 
-                // 在调用 MediaScanner 之前登记防自毁窗 + 永久移出豁免，杜绝刚移出就被首筛抓回！
+                // 在调用 MediaScanner 之前登记防自毁窗 + 永久路径与内容指纹豁免，杜绝新图落地触发补扫时二次隐藏！
                 markSelfMutatingPath(actualTarget.absolutePath)
-                addRestoredExemptPaths(entry.originalPath, actualTarget.absolutePath)
+                addRestoredExemptRecord(
+                    entry.originalPath,
+                    actualTarget.absolutePath,
+                    size = expectedSize,
+                    md5 = contentMd5
+                )
                 rememberRestoredDirectory(actualTarget.parentFile?.absolutePath)
 
                 // 先同步元数据快照（按实际落盘路径，保证在相册中立即可见原标签/描述）

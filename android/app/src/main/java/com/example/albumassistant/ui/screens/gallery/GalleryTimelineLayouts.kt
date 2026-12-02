@@ -564,8 +564,8 @@ fun GalleryTimelineView(
         }
     }
 
-    // 冻结顶部内边距：绝不因 showStickyControls 显隐增减 32dp，彻底消除进入/退出沉浸瞬间的画面跳动
-    val stickyReserveDp = if (images.isNotEmpty() && (onToggleMonthCollapse != null || sections.isNotEmpty())) 36.dp else 4.dp
+    // 冻结顶部内边距：与下方不透明停靠控制栏高度严格对齐，避免任何照片缩略图或标题被年月胶囊遮挡
+    val stickyReserveDp = if (images.isNotEmpty() && (onToggleMonthCollapse != null || sections.isNotEmpty())) 44.dp else 4.dp
     val gridGapDp = when {
         isYearOverview -> 1.dp
         isDenseOverview -> 1.5.dp
@@ -874,119 +874,130 @@ fun GalleryTimelineView(
             }
         }
 
-        // 顶部悬浮年/月快速跳转胶囊 + 一键折叠 + 年度缩放快捷切换（沉浸态丝滑淡出，网格几何位移严格为 0）
+        // 顶部停靠年/月快速跳转栏 + 一键折叠 + 年度缩放快捷切换（自带不透明底栏，彻底杜绝滚屏时照片透出或被胶囊遮挡）
         AnimatedVisibility(
             visible = showStickyControls && currentStickyTitle.isNotEmpty() && images.isNotEmpty(),
-            enter = slideInVertically(tween(220, easing = FastOutSlowInEasing)) { -it / 2 } + fadeIn(tween(200)),
-            exit = slideOutVertically(tween(190, easing = FastOutSlowInEasing)) { -it / 2 } + fadeOut(tween(160)),
+            enter = slideInVertically(tween(220, easing = FastOutSlowInEasing)) { -it } + fadeIn(tween(200)),
+            exit = slideOutVertically(tween(190, easing = FastOutSlowInEasing)) { -it } + fadeOut(tween(160)),
             modifier = Modifier
                 .align(Alignment.TopStart)
-                .padding(start = 10.dp, top = topContentPadding + 4.dp)
+                .padding(top = topContentPadding)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.background.copy(alpha = 0.96f)
             ) {
-                // 点击顶部年/月胶囊 → 打开「年月快速跳转面板」，不再与下方月份折叠重复
-                Surface(
-                    onClick = { showJumpPickerSheet = true },
-                    enabled = monthSections.isNotEmpty(),
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
-                    border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
-                    shadowElevation = 2.dp
-                ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            text = currentStickyTitle,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                        Icon(
-                            imageVector = Icons.Default.KeyboardArrowDown,
-                            contentDescription = if (isEn) "Jump to month" else "跳转年月",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
-                }
-
-                if (onToggleCollapseAll != null && sections.size >= 2) {
-                    Surface(
-                        onClick = { onToggleCollapseAll.invoke(allSectionKeys) },
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.86f),
-                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
-                        shadowElevation = 2.dp
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        // 点击顶部年/月胶囊 → 打开「年月快速跳转面板」，不再与下方月份折叠重复
+                        Surface(
+                            onClick = { showJumpPickerSheet = true },
+                            enabled = monthSections.isNotEmpty(),
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.50f))
                         ) {
-                            Icon(
-                                imageVector = if (allCollapsed) Icons.Default.UnfoldMore else Icons.Default.UnfoldLess,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp)
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = currentStickyTitle,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardArrowDown,
+                                    contentDescription = if (isEn) "Jump to month" else "跳转年月",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+
+                        if (onToggleCollapseAll != null && sections.size >= 2) {
+                            Surface(
+                                onClick = { onToggleCollapseAll.invoke(allSectionKeys) },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.50f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (allCollapsed) Icons.Default.UnfoldMore else Icons.Default.UnfoldLess,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = if (allCollapsed) {
+                                            if (isEn) "Expand" else "展开"
+                                        } else {
+                                            if (isEn) "Fold" else "折叠"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+
+                        // 单手快捷缩放档位切换胶囊（常规 ↔ 8列 ↔ 16列年视图）
+                        Surface(
+                            onClick = {
+                                val nextQuickCols = when {
+                                    safeCols >= 12 -> 8
+                                    safeCols >= 6 -> 4
+                                    else -> 16
+                                }
+                                triggerZoomColumns(nextQuickCols)
+                            },
+                            shape = CircleShape,
+                            color = if (isDenseOverview) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            border = BorderStroke(
+                                0.6.dp,
+                                if (isDenseOverview) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.50f)
                             )
+                        ) {
                             Text(
-                                text = if (allCollapsed) {
-                                    if (isEn) "Expand" else "展开"
-                                } else {
-                                    if (isEn) "Fold" else "折叠"
+                                text = when {
+                                    isYearOverview -> if (isEn) "Year · 16" else "年 · 16列"
+                                    isDenseOverview -> if (isEn) "8 cols" else "8列"
+                                    else -> if (isEn) "Year" else "年视图"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontWeight = if (isDenseOverview) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isDenseOverview) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
-                                softWrap = false
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
                             )
                         }
                     }
-                }
-
-                // 单手快捷缩放档位切换胶囊（常规 ↔ 8列 ↔ 16列年视图）
-                Surface(
-                    onClick = {
-                        val nextQuickCols = when {
-                            safeCols >= 12 -> 8
-                            safeCols >= 6 -> 4
-                            else -> 16
-                        }
-                        triggerZoomColumns(nextQuickCols)
-                    },
-                    shape = CircleShape,
-                    color = if (isDenseOverview) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.90f)
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.86f)
-                    },
-                    border = BorderStroke(
-                        0.6.dp,
-                        if (isDenseOverview) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                    ),
-                    shadowElevation = 2.dp
-                ) {
-                    Text(
-                        text = when {
-                            isYearOverview -> if (isEn) "Year · 16" else "年 · 16列"
-                            isDenseOverview -> if (isEn) "8 cols" else "8列"
-                            else -> if (isEn) "Year" else "年视图"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = if (isDenseOverview) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (isDenseOverview) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    androidx.compose.material3.HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
                     )
                 }
             }

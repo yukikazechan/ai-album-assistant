@@ -127,47 +127,74 @@ fun ConversionSizeEstimateCard(
         color = accent.copy(alpha = 0.10f),
         border = BorderStroke(0.8.dp, accent.copy(alpha = 0.35f))
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 9.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                val baseTitle = if (isBatch) {
-                    if (isEn) "Estimated Batch Output (${estimate.itemCount} items)"
-                    else "预计批量输出（${estimate.itemCount} 项）"
-                } else {
-                    if (isEn) "Estimated Output Size" else "转换前体积预估"
-                }
+            val baseTitle = if (isBatch) {
+                if (isEn) "Estimated Batch Output (${estimate.itemCount} items)"
+                else "预计批量输出（${estimate.itemCount} 项）"
+            } else {
+                if (isEn) "Estimated Output Size" else "转换前体积预估"
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    text = if (!statusHint.isNullOrBlank()) "$baseTitle · $statusHint" else baseTitle,
+                    text = baseTitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false).padding(end = 8.dp)
                 )
-                Text(
-                    text = "$beforeStr  →  ~$estStr",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                if (!statusHint.isNullOrBlank()) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+                    ) {
+                        Text(
+                            text = statusHint,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
             }
-            Surface(
-                shape = CircleShape,
-                color = accent.copy(alpha = 0.16f)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = deltaStr,
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = accent,
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                    maxLines = 1,
-                    softWrap = false
+                    text = "$beforeStr → ~$estStr",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f)
                 )
+                Surface(
+                    shape = CircleShape,
+                    color = accent.copy(alpha = 0.16f)
+                ) {
+                    Text(
+                        text = deltaStr,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = accent,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
             }
         }
     }

@@ -976,53 +976,63 @@ class ImageTransformService @Inject constructor(
                     if (decoder != null) {
                         try {
                             if (decoder.width == sourceWidth && decoder.height == sourceHeight) {
-                                val srcPatchSide = (360.0 * downscale).roundToInt().coerceIn(64, minOf(cropW, cropH))
-                                val dstPatchW = (srcPatchSide / downscale).roundToInt().coerceIn(48, 360)
-                                val dstPatchH = dstPatchW
+                                // 四象限均衡采样（兼顾边缘留白与主体中心细节），避免 2 块中心裁片对留白插画产生严重高估
+                                val srcPatchSide = (280.0 * downscale).roundToInt().coerceIn(64, minOf(cropW, cropH))
+                                val dstPatchSide = (srcPatchSide / downscale).roundToInt().coerceIn(48, 280)
 
-                                // 兼顾边缘留白区与主体细节区，避免纯白边缘低估或纯密集中心高估
-                                val cx1 = (cropBounds.left + cropW * 0.22f - srcPatchSide * 0.5f).roundToInt()
-                                    .coerceIn(cropBounds.left, (cropBounds.right - srcPatchSide).coerceAtLeast(cropBounds.left))
-                                val cy1 = (cropBounds.top + cropH * 0.22f - srcPatchSide * 0.5f).roundToInt()
-                                    .coerceIn(cropBounds.top, (cropBounds.bottom - srcPatchSide).coerceAtLeast(cropBounds.top))
-
-                                val cx2 = (cropBounds.left + cropW * 0.52f - srcPatchSide * 0.5f).roundToInt()
-                                    .coerceIn(cropBounds.left, (cropBounds.right - srcPatchSide).coerceAtLeast(cropBounds.left))
-                                val cy2 = (cropBounds.top + cropH * 0.56f - srcPatchSide * 0.5f).roundToInt()
-                                    .coerceIn(cropBounds.top, (cropBounds.bottom - srcPatchSide).coerceAtLeast(cropBounds.top))
-
+                                val centers = listOf(
+                                    0.18f to 0.20f, // 左上象限
+                                    0.80f to 0.22f, // 右上象限
+                                    0.22f to 0.78f, // 左下象限
+                                    0.54f to 0.52f  // 中央主体
+                                )
                                 val opts = android.graphics.BitmapFactory.Options().apply {
                                     inSampleSize = inSample
                                     inPreferredConfig = Bitmap.Config.ARGB_8888
                                 }
-                                val r1 = runCatching {
-                                    decoder.decodeRegion(android.graphics.Rect(cx1, cy1, cx1 + srcPatchSide, cy1 + srcPatchSide), opts)
-                                }.getOrNull()
-                                val r2 = runCatching {
-                                    decoder.decodeRegion(android.graphics.Rect(cx2, cy2, cx2 + srcPatchSide, cy2 + srcPatchSide), opts)
-                                }.getOrNull()
-
-                                if (r1 != null && r2 != null) {
-                                    val combined = Bitmap.createBitmap(dstPatchW * 2, dstPatchH, Bitmap.Config.ARGB_8888)
-                                    val canvas = Canvas(combined)
-                                    canvas.drawColor(Color.WHITE)
-                                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                                    val needsColor = edit.filterPreset != ImageFilterPreset.NONE ||
-                                        kotlin.math.abs(edit.brightness) > 0.01f ||
-                                        kotlin.math.abs(edit.contrast - 1f) > 0.01f ||
-                                        kotlin.math.abs(edit.saturation - 1f) > 0.01f
-                                    if (needsColor) {
-                                        paint.colorFilter = ColorMatrixColorFilter(buildColorMatrix(edit))
-                                    }
-                                    canvas.drawBitmap(r1, null, android.graphics.Rect(0, 0, dstPatchW, dstPatchH), paint)
-                                    canvas.drawBitmap(r2, null, android.graphics.Rect(dstPatchW, 0, dstPatchW * 2, dstPatchH), paint)
-                                    combined.setHasAlpha(false)
-                                    sampleBitmap = combined
-                                    ownsSample = true
-                                    isNativeScaleProbe = true
+                                val decodedPatches = centers.mapNotNull { (fx, fy) ->
+                                    val cx = (cropBounds.left + cropW * fx - srcPatchSide * 0.5f).roundToInt()
+                                        .coerceIn(cropBounds.left, (cropBounds.right - srcPatchSide).coerceAtLeast(cropBounds.left))
+                                    val cy = (cropBounds.top + cropH * fy - srcPatchSide * 0.5f).roundToInt()
+                                        .coerceIn(cropBounds.top, (cropBounds.bottom - srcPatchSide).coerceAtLeast(cropBounds.top))
+                                    runCatching {
+                                        decoder.decodeRegion(
+                                            android.graphics.Rect(cx, cy, cx + srcPatchSide, cy + srcPatchSide),
+                                            opts
+                                        )
+                                    }.getOrNull()
                                 }
-                                r1?.let { if (!it.isRecycled) it.recycle() }
-                                r2?.let { if (!it.isRecycled) it.recycle() }
+
+                                try {
+                                    if (decodedPatches.size == 4) {
+                                        val combined = Bitmap.createBitmap(dstPatchSide * 2, dstPatchSide * 2, Bitmap.Config.ARGB_8888)
+                                        val canvas = Canvas(combined)
+                                        canvas.drawColor(Color.WHITE)
+                                        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                                        val needsColor = edit.filterPreset != ImageFilterPreset.NONE ||
+                                            kotlin.math.abs(edit.brightness) > 0.01f ||
+                                            kotlin.math.abs(edit.contrast - 1f) > 0.01f ||
+                                            kotlin.math.abs(edit.saturation - 1f) > 0.01f
+                                        if (needsColor) {
+                                            paint.colorFilter = ColorMatrixColorFilter(buildColorMatrix(edit))
+                                        }
+                                        val slots = listOf(
+                                            android.graphics.Rect(0, 0, dstPatchSide, dstPatchSide),
+                                            android.graphics.Rect(dstPatchSide, 0, dstPatchSide * 2, dstPatchSide),
+                                            android.graphics.Rect(0, dstPatchSide, dstPatchSide, dstPatchSide * 2),
+                                            android.graphics.Rect(dstPatchSide, dstPatchSide, dstPatchSide * 2, dstPatchSide * 2)
+                                        )
+                                        decodedPatches.forEachIndexed { idx, patch ->
+                                            canvas.drawBitmap(patch, null, slots[idx], paint)
+                                        }
+                                        combined.setHasAlpha(false)
+                                        sampleBitmap = combined
+                                        ownsSample = true
+                                        isNativeScaleProbe = true
+                                    }
+                                } finally {
+                                    decodedPatches.forEach { if (!it.isRecycled) it.recycle() }
+                                }
                             }
                         } finally {
                             runCatching { decoder.recycle() }
@@ -1056,7 +1066,7 @@ class ImageTransformService @Inject constructor(
                     }
                 }
 
-                val activeSample = sampleBitmap ?: return@withContext null
+                val activeSample = sampleBitmap
                 val fastEffort = outPixels > 4_000_000L
                 val encoded = NativeImageDecodeGuard.withBlockingNativePermit {
                     encodeBitmapForFormat(
@@ -1086,13 +1096,16 @@ class ImageTransformService @Inject constructor(
                     if (effLossless) {
                         Math.pow(ratio, 0.06).coerceIn(0.75, 1.0)
                     } else {
-                        Math.pow(ratio, 0.16).coerceIn(0.45, 1.0)
+                        Math.pow(ratio, 0.18).coerceIn(0.45, 1.0)
                     }
+                } else if (isNativeScaleProbe && !effLossless && outPixels > samplePixels) {
+                    // 四宫格拼接会产生人工十字边界与小分辨率帧级码控轻微开销，按 0.94/0.96 轻度抵消拼接余量
+                    if (outPixels > samplePixels * 6L) 0.94 else 0.96
                 } else 1.0
 
                 val tiledOverhead = if (resolvedFormat == TargetImageFormat.AVIF &&
                     (outPixels > 12_000_000L || maxOf(effOutW, effOutH) > 4096)
-                ) 1.035 else 1.0
+                ) 1.01 else 1.0
 
                 val finalEst = (rawScaledBytes * scaleCorrection * tiledOverhead).toLong()
                     .coerceAtLeast(2L * 1024L)
