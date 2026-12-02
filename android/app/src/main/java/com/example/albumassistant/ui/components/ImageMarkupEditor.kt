@@ -104,6 +104,7 @@ fun ConversionSizeEstimateCard(
     estimate: ConversionSizeEstimate,
     isEn: Boolean,
     isBatch: Boolean = false,
+    statusHint: String? = null,
     modifier: Modifier = Modifier
 ) {
     if (estimate.beforeBytes <= 0L || estimate.estimatedBytes <= 0L) return
@@ -134,15 +135,18 @@ fun ConversionSizeEstimateCard(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                val baseTitle = if (isBatch) {
+                    if (isEn) "Estimated Batch Output (${estimate.itemCount} items)"
+                    else "预计批量输出（${estimate.itemCount} 项）"
+                } else {
+                    if (isEn) "Estimated Output Size" else "转换前体积预估"
+                }
                 Text(
-                    text = if (isBatch) {
-                        if (isEn) "Estimated Batch Output (${estimate.itemCount} items)"
-                        else "预计批量输出（${estimate.itemCount} 项）"
-                    } else {
-                        if (isEn) "Estimated Output Size" else "转换前体积预估"
-                    },
+                    text = if (!statusHint.isNullOrBlank()) "$baseTitle · $statusHint" else baseTitle,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                 )
                 Text(
                     text = "$beforeStr  →  ~$estStr",

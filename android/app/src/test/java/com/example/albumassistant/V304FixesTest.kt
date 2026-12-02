@@ -254,4 +254,25 @@ class V304FixesTest {
         assertEquals(270 + 96 + 7, count)
         assertEquals(275_300_000L + 76_510_000L + 9_550_000L, bytes)
     }
+
+    @Test
+    fun staticHighBitrateJpgToAvifEstimate_tracksOutputPixelsNotInputBloat() {
+        // Real case from user report: 152693202_p0.jpg (4044x5911, 5.46 MB) -> AVIF Q72 exported 688.7 KB
+        val est = ImageTransformService.estimateConvertedSize(
+            beforeBytes = 5_725_000L,
+            sourceExt = "jpg",
+            targetFormat = TargetImageFormat.AVIF,
+            quality = 72,
+            lossless = false,
+            sourceWidth = 4044,
+            sourceHeight = 5911,
+            outputWidth = 4044,
+            outputHeight = 5911,
+            isVideoSource = false
+        )
+        assertTrue(
+            "Expected high-bitrate 24MP JPG -> AVIF Q72 around 450KB..1.05MB, got ${est.estimatedBytes}",
+            est.estimatedBytes in (450L * 1024L)..(1050L * 1024L)
+        )
+    }
 }

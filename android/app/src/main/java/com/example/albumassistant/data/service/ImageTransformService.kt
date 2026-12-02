@@ -853,27 +853,52 @@ class ImageTransformService @Inject constructor(
                 Math.pow(ratio, 0.82).toFloat()
             } else 1.0f
 
-            val ratioEst = (beforeBytes.toDouble() * baseRatio * qualityMultiplier * areaMultiplier).toLong()
+            val hasDims = sourceWidth > 0 && sourceHeight > 0
+            val srcPixels = if (hasDims) sourceWidth.toDouble() * sourceHeight.toDouble() else 0.0
+            val effOutPixels = when {
+                outputWidth > 0 && outputHeight > 0 -> outputWidth.toDouble() * outputHeight.toDouble()
+                hasDims -> srcPixels
+                else -> 0.0
+            }
+
+            // 针对高码率 JPG / WebP（如 Q95~100 Pixiv 原图），先抑制输入过饱和码率再算 ratio，防止 5.4MB JPG 被机械乘以 0.48 算成 2.6MB
+            val cappedSourceBefore = if (!lossless && !isUncompressedLike && !isAlreadyHighEff && hasDims && srcPixels > 0.0) {
+                val nominalSrcBpp = if (isWebp) 0.095 else 0.115
+                minOf(beforeBytes.toDouble(), srcPixels * nominalSrcBpp)
+            } else beforeBytes.toDouble()
+
+            val ratioEst = (cappedSourceBefore * baseRatio * qualityMultiplier * areaMultiplier).toLong()
             val est = if (
-                isUncompressedLike && !lossless &&
-                sourceWidth > 0 && sourceHeight > 0
+                !lossless && resolved != TargetImageFormat.PNG && resolved != TargetImageFormat.GIF &&
+                hasDims && effOutPixels > 0.0
             ) {
-                val effOutPixels = if (outputWidth > 0 && outputHeight > 0) {
-                    outputWidth.toDouble() * outputHeight.toDouble()
-                } else {
-                    sourceWidth.toDouble() * sourceHeight.toDouble()
-                }
-                val bppAtDefault = when (resolved) {
-                    TargetImageFormat.AVIF -> 0.030
-                    TargetImageFormat.JXL -> 0.038
-                    TargetImageFormat.HEIC -> 0.036
-                    TargetImageFormat.WEBP -> 0.048
-                    TargetImageFormat.JPEG -> 0.072
+                val baseBppAtDefault = when (resolved) {
+                    TargetImageFormat.AVIF -> 0.031
+                    TargetImageFormat.JXL -> 0.039
+                    TargetImageFormat.HEIC -> 0.037
+                    TargetImageFormat.WEBP -> 0.050
+                    TargetImageFormat.JPEG -> 0.076
                     else -> 0.0
                 }
-                if (bppAtDefault > 0.0 && beforeBytes.toDouble() / effOutPixels >= 0.14) {
-                    val pixelEst = (effOutPixels * bppAtDefault * qualityMultiplier).toLong()
-                    ((ratioEst * 0.35 + pixelEst * 0.65).toLong()).coerceAtLeast(4L * 1024L)
+                if (baseBppAtDefault > 0.0) {
+                    // 高分辨率大图块间相关性更高，单位像素所需码率略降
+                    val resEffFactor = Math.pow(2_000_000.0 / effOutPixels.coerceAtLeast(100_000.0), 0.12)
+                        .coerceIn(0.84, 1.40)
+                    val pixelEst = effOutPixels * baseBppAtDefault * resEffFactor * qualityMultiplier
+                    val srcBpp = beforeBytes.toDouble() / effOutPixels
+                    val pixelAnchorWeight = when {
+                        isUncompressedLike && srcBpp >= 0.14 -> 0.72
+                        !isAlreadyHighEff && srcBpp >= 0.09 -> {
+                            (0.28 + ((srcBpp - 0.09) / 0.14).coerceIn(0.0, 1.0) * 0.56).coerceIn(0.28, 0.84)
+                        }
+                        else -> 0.0
+                    }
+                    if (pixelAnchorWeight > 0.0) {
+                        ((ratioEst * (1.0 - pixelAnchorWeight) + pixelEst * pixelAnchorWeight).toLong())
+                            .coerceAtLeast(4L * 1024L)
+                    } else {
+                        ratioEst.coerceAtLeast(4L * 1024L)
+                    }
                 } else {
                     ratioEst.coerceAtLeast(4L * 1024L)
                 }
@@ -883,6 +908,326 @@ class ImageTransformService @Inject constructor(
             val saved = beforeBytes - est
             val pct = (saved.toFloat() / beforeBytes.toFloat()) * 100f
             return ConversionSizeEstimate(beforeBytes, est, saved, pct)
+        }
+
+        /**
+         * 静态图片转换前实样探测预估：
+         * 对高分辨率图（JPG/PNG/WebP）优先通过 BitmapRegionDecoder 提取双区域等比例采样块直接走真实编码器测算，
+         * 对 JXL/AVIF/旋转涂鸦等场景复用预览位图并做尺度熵补偿，数十毫秒内获得贴近真机的体积预估。
+         */
+        suspend fun probeStaticConversionEstimate(
+            context: Context,
+            sourcePath: String,
+            beforeBytes: Long,
+            targetFormat: TargetImageFormat,
+            quality: Int,
+            lossless: Boolean,
+            edit: ImageEditSpec,
+            sourceWidth: Int,
+            sourceHeight: Int,
+            outputWidth: Int,
+            outputHeight: Int,
+            previewBitmap: Bitmap?
+        ): ConversionSizeEstimate? = withContext(Dispatchers.IO) {
+            if (beforeBytes <= 0L) return@withContext null
+            val srcFile = File(sourcePath)
+            if (!srcFile.isFile) return@withContext null
+            val srcExt = srcFile.extension.lowercase()
+            if (SupportedImageFormats.isVideoName(srcFile.name)) return@withContext null
+
+            val resolvedFormat = TargetImageFormat.resolveForSource(targetFormat, srcExt)
+            val effQuality = quality.coerceIn(40, 100)
+            val effLossless = lossless && resolvedFormat.supportsLossless
+            val effOutW = if (outputWidth > 0) outputWidth else sourceWidth
+            val effOutH = if (outputHeight > 0) outputHeight else sourceHeight
+            if (effOutW <= 0 || effOutH <= 0) return@withContext null
+            val outPixels = effOutW.toLong() * effOutH.toLong()
+
+            var sampleBitmap: Bitmap? = null
+            var ownsSample = false
+            var isNativeScaleProbe = false
+
+            try {
+                val hasRotateOrFlip = ((edit.rotateDegrees % 360) != 0) || edit.flipHorizontal || edit.flipVertical
+                val canRegionSample = !hasRotateOrFlip &&
+                    edit.markups.isEmpty() &&
+                    sourceWidth > 0 &&
+                    sourceHeight > 0 &&
+                    maxOf(effOutW, effOutH) >= 1024 &&
+                    srcExt in setOf("jpg", "jpeg", "png", "webp")
+
+                if (canRegionSample) {
+                    val cropBounds = computeNormalizedCropRect(sourceWidth, sourceHeight, edit)
+                    val cropW = cropBounds.width().coerceAtLeast(2)
+                    val cropH = cropBounds.height().coerceAtLeast(2)
+                    val downscale = (cropW.toDouble() / effOutW.toDouble()).coerceAtLeast(1.0)
+                    var inSample = 1
+                    while (inSample * 2 <= downscale.toInt()) inSample *= 2
+
+                    val decoder = runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            android.graphics.BitmapRegionDecoder.newInstance(srcFile.absolutePath)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            android.graphics.BitmapRegionDecoder.newInstance(srcFile.absolutePath, false)
+                        }
+                    }.getOrNull()
+
+                    if (decoder != null) {
+                        try {
+                            if (decoder.width == sourceWidth && decoder.height == sourceHeight) {
+                                val srcPatchSide = (360.0 * downscale).roundToInt().coerceIn(64, minOf(cropW, cropH))
+                                val dstPatchW = (srcPatchSide / downscale).roundToInt().coerceIn(48, 360)
+                                val dstPatchH = dstPatchW
+
+                                // 兼顾边缘留白区与主体细节区，避免纯白边缘低估或纯密集中心高估
+                                val cx1 = (cropBounds.left + cropW * 0.22f - srcPatchSide * 0.5f).roundToInt()
+                                    .coerceIn(cropBounds.left, (cropBounds.right - srcPatchSide).coerceAtLeast(cropBounds.left))
+                                val cy1 = (cropBounds.top + cropH * 0.22f - srcPatchSide * 0.5f).roundToInt()
+                                    .coerceIn(cropBounds.top, (cropBounds.bottom - srcPatchSide).coerceAtLeast(cropBounds.top))
+
+                                val cx2 = (cropBounds.left + cropW * 0.52f - srcPatchSide * 0.5f).roundToInt()
+                                    .coerceIn(cropBounds.left, (cropBounds.right - srcPatchSide).coerceAtLeast(cropBounds.left))
+                                val cy2 = (cropBounds.top + cropH * 0.56f - srcPatchSide * 0.5f).roundToInt()
+                                    .coerceIn(cropBounds.top, (cropBounds.bottom - srcPatchSide).coerceAtLeast(cropBounds.top))
+
+                                val opts = android.graphics.BitmapFactory.Options().apply {
+                                    inSampleSize = inSample
+                                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                                }
+                                val r1 = runCatching {
+                                    decoder.decodeRegion(android.graphics.Rect(cx1, cy1, cx1 + srcPatchSide, cy1 + srcPatchSide), opts)
+                                }.getOrNull()
+                                val r2 = runCatching {
+                                    decoder.decodeRegion(android.graphics.Rect(cx2, cy2, cx2 + srcPatchSide, cy2 + srcPatchSide), opts)
+                                }.getOrNull()
+
+                                if (r1 != null && r2 != null) {
+                                    val combined = Bitmap.createBitmap(dstPatchW * 2, dstPatchH, Bitmap.Config.ARGB_8888)
+                                    val canvas = Canvas(combined)
+                                    canvas.drawColor(Color.WHITE)
+                                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+                                    val needsColor = edit.filterPreset != ImageFilterPreset.NONE ||
+                                        kotlin.math.abs(edit.brightness) > 0.01f ||
+                                        kotlin.math.abs(edit.contrast - 1f) > 0.01f ||
+                                        kotlin.math.abs(edit.saturation - 1f) > 0.01f
+                                    if (needsColor) {
+                                        paint.colorFilter = ColorMatrixColorFilter(buildColorMatrix(edit))
+                                    }
+                                    canvas.drawBitmap(r1, null, android.graphics.Rect(0, 0, dstPatchW, dstPatchH), paint)
+                                    canvas.drawBitmap(r2, null, android.graphics.Rect(dstPatchW, 0, dstPatchW * 2, dstPatchH), paint)
+                                    combined.setHasAlpha(false)
+                                    sampleBitmap = combined
+                                    ownsSample = true
+                                    isNativeScaleProbe = true
+                                }
+                                r1?.let { if (!it.isRecycled) it.recycle() }
+                                r2?.let { if (!it.isRecycled) it.recycle() }
+                            }
+                        } finally {
+                            runCatching { decoder.recycle() }
+                        }
+                    }
+                }
+
+                if (sampleBitmap == null) {
+                    val base = if (previewBitmap != null && !previewBitmap.isRecycled) {
+                        previewBitmap
+                    } else {
+                        val dec = ImageDecodeCompat.decodeBitmapFromFile(srcFile, maxSide = 640) ?: return@withContext null
+                        val edited = try {
+                            applyEditsToBitmap(dec, edit.copy(maxSide = 0))
+                        } finally {
+                            if (!dec.isRecycled) dec.recycle()
+                        }
+                        ownsSample = true
+                        edited
+                    }
+
+                    val basePixels = base.width.toLong() * base.height.toLong()
+                    if (outPixels < basePixels && (effOutW < base.width || effOutH < base.height)) {
+                        val scaled = Bitmap.createScaledBitmap(base, effOutW.coerceAtLeast(2), effOutH.coerceAtLeast(2), true)
+                        if (ownsSample && scaled !== base && !base.isRecycled) base.recycle()
+                        sampleBitmap = scaled
+                        ownsSample = true
+                        isNativeScaleProbe = true
+                    } else {
+                        sampleBitmap = base
+                    }
+                }
+
+                val activeSample = sampleBitmap ?: return@withContext null
+                val fastEffort = outPixels > 4_000_000L
+                val encoded = NativeImageDecodeGuard.withBlockingNativePermit {
+                    encodeBitmapForFormat(
+                        context = context,
+                        bitmap = activeSample,
+                        format = resolvedFormat,
+                        quality = effQuality,
+                        lossless = effLossless,
+                        fastEffort = fastEffort
+                    )
+                }
+
+                val samplePixels = (activeSample.width.toLong() * activeSample.height.toLong()).coerceAtLeast(1L)
+                val containerOverhead = when (resolvedFormat) {
+                    TargetImageFormat.AVIF, TargetImageFormat.HEIC -> 450L
+                    TargetImageFormat.JXL -> 96L
+                    TargetImageFormat.WEBP, TargetImageFormat.PNG -> 120L
+                    TargetImageFormat.JPEG -> 260L
+                    else -> 120L
+                }
+                val payloadBytes = (encoded.size.toLong() - containerOverhead)
+                    .coerceAtLeast((encoded.size * 0.65).toLong())
+                val rawScaledBytes = containerOverhead + (payloadBytes.toDouble() / samplePixels.toDouble()) * outPixels.toDouble()
+
+                val scaleCorrection = if (!isNativeScaleProbe && outPixels > samplePixels) {
+                    val ratio = samplePixels.toDouble() / outPixels.toDouble()
+                    if (effLossless) {
+                        Math.pow(ratio, 0.06).coerceIn(0.75, 1.0)
+                    } else {
+                        Math.pow(ratio, 0.16).coerceIn(0.45, 1.0)
+                    }
+                } else 1.0
+
+                val tiledOverhead = if (resolvedFormat == TargetImageFormat.AVIF &&
+                    (outPixels > 12_000_000L || maxOf(effOutW, effOutH) > 4096)
+                ) 1.035 else 1.0
+
+                val finalEst = (rawScaledBytes * scaleCorrection * tiledOverhead).toLong()
+                    .coerceAtLeast(2L * 1024L)
+                val saved = beforeBytes - finalEst
+                val pct = (saved.toFloat() / beforeBytes.toFloat()) * 100f
+                ConversionSizeEstimate(beforeBytes, finalEst, saved, pct)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            } finally {
+                if (ownsSample && sampleBitmap != null && !sampleBitmap.isRecycled) {
+                    sampleBitmap.recycle()
+                }
+            }
+        }
+
+        private fun computeNormalizedCropRect(srcW: Int, srcH: Int, edit: ImageEditSpec): android.graphics.Rect {
+            var left = 0
+            var top = 0
+            var cropW = srcW
+            var cropH = srcH
+            if (edit.hasCustomCrop) {
+                val nl = edit.cropLeft.coerceIn(0f, 0.98f)
+                val nt = edit.cropTop.coerceIn(0f, 0.98f)
+                val nr = edit.cropRight.coerceIn(nl + 0.02f, 1f)
+                val nb = edit.cropBottom.coerceIn(nt + 0.02f, 1f)
+                left = (srcW * nl).roundToInt().coerceIn(0, srcW - 2)
+                top = (srcH * nt).roundToInt().coerceIn(0, srcH - 2)
+                val right = (srcW * nr).roundToInt().coerceIn(left + 2, srcW)
+                val bottom = (srcH * nb).roundToInt().coerceIn(top + 2, srcH)
+                cropW = (right - left).coerceAtLeast(2)
+                cropH = (bottom - top).coerceAtLeast(2)
+            } else if (edit.cropAspect.ratio != null) {
+                val targetRatio = edit.cropAspect.ratio
+                val curRatio = srcW.toFloat() / srcH.toFloat()
+                if (kotlin.math.abs(curRatio - targetRatio) > 0.01f) {
+                    if (curRatio > targetRatio) {
+                        cropH = srcH
+                        cropW = (cropH * targetRatio).roundToInt().coerceIn(2, srcW)
+                    } else {
+                        cropW = srcW
+                        cropH = (cropW / targetRatio).roundToInt().coerceIn(2, srcH)
+                    }
+                    left = ((srcW - cropW) / 2).coerceAtLeast(0)
+                    top = ((srcH - cropH) / 2).coerceAtLeast(0)
+                }
+            }
+            return android.graphics.Rect(left, top, left + cropW, top + cropH)
+        }
+
+        internal fun encodeBitmapForFormat(
+            context: Context,
+            bitmap: Bitmap,
+            format: TargetImageFormat,
+            quality: Int,
+            lossless: Boolean,
+            fastEffort: Boolean = false
+        ): ByteArray {
+            val hasAlpha = bitmap.hasAlpha()
+            val pixels = bitmap.width.toLong() * bitmap.height.toLong()
+            return when (format) {
+                TargetImageFormat.KEEP_ORIGINAL, TargetImageFormat.PNG -> {
+                    val baos = ByteArrayOutputStream()
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)) { "PNG 编码失败" }
+                    baos.toByteArray()
+                }
+                TargetImageFormat.JXL -> {
+                    val channels = if (hasAlpha) JxlChannelsConfiguration.RGBA else JxlChannelsConfiguration.RGB
+                    val compression = if (lossless) JxlCompressionOption.LOSSLESS else JxlCompressionOption.LOSSY
+                    val effort = when {
+                        pixels > 12_000_000L || (lossless && pixels > 4_000_000L) -> JxlEffort.LIGHTNING
+                        fastEffort || pixels > 4_000_000L -> JxlEffort.THUNDER
+                        else -> JxlEffort.FALCON
+                    }
+                    JxlCoder.encode(
+                        bitmap = bitmap,
+                        channelsConfiguration = channels,
+                        compressionOption = compression,
+                        effort = effort,
+                        quality = quality,
+                        decodingSpeed = JxlDecodingSpeed.FAST
+                    )
+                }
+                TargetImageFormat.AVIF -> {
+                    val mode = if (lossless) PreciseMode.LOSSLESS else PreciseMode.LOSSY
+                    val speed = if (fastEffort || lossless || pixels > 4_000_000L) AvifSpeed.NINE else AvifSpeed.EIGHT
+                    HeifCoder(context).encodeAvif(
+                        bitmap = bitmap,
+                        quality = quality,
+                        preciseMode = mode,
+                        speed = speed
+                    )
+                }
+                TargetImageFormat.HEIC -> {
+                    val mode = if (lossless) PreciseMode.LOSSLESS else PreciseMode.LOSSY
+                    HeifCoder(context).encodeHeic(
+                        bitmap = bitmap,
+                        quality = quality,
+                        preciseMode = mode
+                    )
+                }
+                TargetImageFormat.WEBP -> {
+                    val baos = ByteArrayOutputStream()
+                    val compressFmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        if (lossless) Bitmap.CompressFormat.WEBP_LOSSLESS else Bitmap.CompressFormat.WEBP_LOSSY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        Bitmap.CompressFormat.WEBP
+                    }
+                    check(bitmap.compress(compressFmt, quality, baos)) { "WebP 编码失败" }
+                    baos.toByteArray()
+                }
+                TargetImageFormat.GIF -> {
+                    AnimatedImageTranscoder.encodeAnimatedGif(
+                        listOf(AnimatedImageTranscoder.AnimatedFrame(bitmap, 100))
+                    )
+                }
+                TargetImageFormat.JPEG -> {
+                    val rgbBmp = if (hasAlpha) {
+                        val flat = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+                        val c = Canvas(flat)
+                        c.drawColor(Color.WHITE)
+                        c.drawBitmap(bitmap, 0f, 0f, null)
+                        flat
+                    } else bitmap
+                    try {
+                        val baos = ByteArrayOutputStream()
+                        check(rgbBmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)) { "JPEG 编码失败" }
+                        baos.toByteArray()
+                    } finally {
+                        if (rgbBmp !== bitmap && !rgbBmp.isRecycled) rgbBmp.recycle()
+                    }
+                }
+            }
         }
 
         fun formatBytesShort(bytes: Long): String {
@@ -1760,85 +2105,14 @@ class ImageTransformService @Inject constructor(
         quality: Int,
         lossless: Boolean,
         fastEffort: Boolean = false
-    ): ByteArray {
-        val hasAlpha = bitmap.hasAlpha()
-        val pixels = bitmap.width.toLong() * bitmap.height.toLong()
-        return when (format) {
-            TargetImageFormat.KEEP_ORIGINAL, TargetImageFormat.PNG -> {
-                val baos = ByteArrayOutputStream()
-                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, baos)) { "PNG 编码失败" }
-                baos.toByteArray()
-            }
-            TargetImageFormat.JXL -> {
-                val channels = if (hasAlpha) JxlChannelsConfiguration.RGBA else JxlChannelsConfiguration.RGB
-                val compression = if (lossless) JxlCompressionOption.LOSSLESS else JxlCompressionOption.LOSSY
-                val effort = when {
-                    pixels > 12_000_000L || (lossless && pixels > 4_000_000L) -> JxlEffort.LIGHTNING
-                    fastEffort || pixels > 4_000_000L -> JxlEffort.THUNDER
-                    else -> JxlEffort.FALCON
-                }
-                JxlCoder.encode(
-                    bitmap = bitmap,
-                    channelsConfiguration = channels,
-                    compressionOption = compression,
-                    effort = effort,
-                    quality = quality,
-                    decodingSpeed = JxlDecodingSpeed.FAST
-                )
-            }
-            TargetImageFormat.AVIF -> {
-                val mode = if (lossless) PreciseMode.LOSSLESS else PreciseMode.LOSSY
-                // AV1 软件编码优先用极速档位（NINE 比 SEVEN 快 4~8 倍，画质几乎无损），避免移动端卡死
-                val speed = if (fastEffort || lossless || pixels > 4_000_000L) AvifSpeed.NINE else AvifSpeed.EIGHT
-                HeifCoder(context).encodeAvif(
-                    bitmap = bitmap,
-                    quality = quality,
-                    preciseMode = mode,
-                    speed = speed
-                )
-            }
-            TargetImageFormat.HEIC -> {
-                val mode = if (lossless) PreciseMode.LOSSLESS else PreciseMode.LOSSY
-                HeifCoder(context).encodeHeic(
-                    bitmap = bitmap,
-                    quality = quality,
-                    preciseMode = mode
-                )
-            }
-            TargetImageFormat.WEBP -> {
-                val baos = ByteArrayOutputStream()
-                val compressFmt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    if (lossless) Bitmap.CompressFormat.WEBP_LOSSLESS else Bitmap.CompressFormat.WEBP_LOSSY
-                } else {
-                    @Suppress("DEPRECATION")
-                    Bitmap.CompressFormat.WEBP
-                }
-                check(bitmap.compress(compressFmt, quality, baos)) { "WebP 编码失败" }
-                baos.toByteArray()
-            }
-            TargetImageFormat.GIF -> {
-                AnimatedImageTranscoder.encodeAnimatedGif(
-                    listOf(AnimatedImageTranscoder.AnimatedFrame(bitmap, 100))
-                )
-            }
-            TargetImageFormat.JPEG -> {
-                val rgbBmp = if (hasAlpha) {
-                    val flat = Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
-                    val c = Canvas(flat)
-                    c.drawColor(Color.WHITE)
-                    c.drawBitmap(bitmap, 0f, 0f, null)
-                    flat
-                } else bitmap
-                try {
-                    val baos = ByteArrayOutputStream()
-                    check(rgbBmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)) { "JPEG 编码失败" }
-                    baos.toByteArray()
-                } finally {
-                    if (rgbBmp !== bitmap && !rgbBmp.isRecycled) rgbBmp.recycle()
-                }
-            }
-        }
-    }
+    ): ByteArray = encodeBitmapForFormat(
+        context = context,
+        bitmap = bitmap,
+        format = format,
+        quality = quality,
+        lossless = lossless,
+        fastEffort = fastEffort
+    )
 
     /**
      * 格式转换/修图落盘后同步 Room AI 标签、分类与收藏状态：

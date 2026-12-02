@@ -82,6 +82,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -399,8 +400,9 @@ fun ImageEditConvertSheet(
         label = "previewStageHeight"
     )
 
-    // 转换前实时预计输出体积（随格式、画质、无损、裁剪与缩放实时联动）
-    val liveSizeEstimate = remember(
+    // 转换前实时预计输出体积：先即时计算启发式预估，再对静态图异步执行轻量实样编码校准
+    val context = LocalContext.current
+    val heuristicSizeEstimate = remember(
         sourceSizeBytes, sourceExt, targetFormat, quality, lossless,
         rotatedSrcDims, finalOutputDims, isVideoSource, videoMeta, videoFps, videoMaxSide,
         videoMaxSec, enableAdaptiveVfr
@@ -422,6 +424,50 @@ fun ImageEditConvertSheet(
             videoMaxSec = videoMaxSec,
             enableAdaptiveVfr = enableAdaptiveVfr
         )
+    }
+    var probedSizeEstimate by remember(sourcePath) {
+        mutableStateOf<com.example.albumassistant.data.service.ConversionSizeEstimate?>(null)
+    }
+    var isProbingSize by remember(sourcePath) { mutableStateOf(false) }
+
+    LaunchedEffect(
+        sourcePath, targetFormat, quality, lossless, editSpec,
+        rotatedSrcDims, finalOutputDims, isVideoSource, isActualAnimatedImage, renderedPreviewBitmap
+    ) {
+        if (isVideoSource || isActualAnimatedImage) {
+            probedSizeEstimate = null
+            isProbingSize = false
+            return@LaunchedEffect
+        }
+        probedSizeEstimate = null
+        kotlinx.coroutines.delay(200L)
+        isProbingSize = true
+        try {
+            val probed = ImageTransformService.probeStaticConversionEstimate(
+                context = context,
+                sourcePath = sourcePath,
+                beforeBytes = sourceSizeBytes,
+                targetFormat = targetFormat,
+                quality = quality.roundToInt(),
+                lossless = lossless,
+                edit = editSpec,
+                sourceWidth = rotatedSrcDims.first,
+                sourceHeight = rotatedSrcDims.second,
+                outputWidth = finalOutputDims.first,
+                outputHeight = finalOutputDims.second,
+                previewBitmap = renderedPreviewBitmap
+            )
+            probedSizeEstimate = probed
+        } finally {
+            isProbingSize = false
+        }
+    }
+    val liveSizeEstimate = probedSizeEstimate ?: heuristicSizeEstimate
+    val estimateStatusHint = when {
+        isVideoSource || isActualAnimatedImage -> null
+        isProbingSize -> if (isEn) "Sampling..." else "实样测算中..."
+        probedSizeEstimate != null -> if (isEn) "Sampled" else "实样测算"
+        else -> null
     }
 
     ModalBottomSheet(
@@ -1203,11 +1249,12 @@ fun ImageEditConvertSheet(
                 }
             }
 
-            // 转换前预计输出体积卡片（实时随格式/画质/无损/裁剪/缩放更新）
+            // 转换前预计输出体积卡片（实时随格式/画质/无损/裁剪/缩放更新，静态图自动实样测算校准）
             ConversionSizeEstimateCard(
                 estimate = liveSizeEstimate,
                 isEn = isEn,
-                isBatch = false
+                isBatch = false,
+                statusHint = estimateStatusHint
             )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
