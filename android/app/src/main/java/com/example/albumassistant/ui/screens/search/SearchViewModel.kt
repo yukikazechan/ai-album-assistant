@@ -46,6 +46,7 @@ data class SearchUiState(
     val enableSearchPoster: Boolean = true,
     val enableSlideshow: Boolean = true,
     val posterHideNsfw: Boolean = true,
+    val posterIncludeAlist: Boolean = false,
     val randomImages: List<ImageAsset> = emptyList(),
     val currentSlideIndex: Int = 0,
     val slideshowInterval: Long = 5000L,
@@ -220,6 +221,7 @@ class SearchViewModel @Inject constructor(
                         enableSearchPoster = config.enableSearchPoster,
                         enableSlideshow = config.enableSlideshow,
                         posterHideNsfw = config.posterHideNsfw,
+                        posterIncludeAlist = config.posterIncludeAlist,
                         alistUrl = config.alistUrl,
                         alistToken = config.alistToken,
                         sourceMode = config.sourceMode,
@@ -232,6 +234,7 @@ class SearchViewModel @Inject constructor(
                     config.enableSearchPoster,
                     config.enableSlideshow,
                     config.posterHideNsfw,
+                    config.posterIncludeAlist,
                     config.nsfwThreshold,
                     config.sourceMode,
                     config.alistUrl,
@@ -272,7 +275,8 @@ class SearchViewModel @Inject constructor(
     private fun loadRandomImages() {
         viewModelScope.launch {
             try {
-                val allImages = searchRepository.getRandomImages(50)
+                val includeAlist = _uiState.value.posterIncludeAlist
+                val allImages = searchRepository.getRandomImages(50, includeAlist = includeAlist)
                 val validImages = allImages.filter { img ->
                     fileRepository.isImagePathValid(img.path)
                 }
@@ -322,6 +326,21 @@ class SearchViewModel @Inject constructor(
             runCatching {
                 val cfg = configRepository.loadConfig()
                 configRepository.saveConfig(cfg.copy(viewerBackground = next))
+            }
+        }
+    }
+
+    /**
+     * 切换搜索页画报是否包含 AList 远程图库（默认仅本机，避免海量 AList 远程加载卡顿）
+     */
+    fun togglePosterIncludeAlist() {
+        val next = !_uiState.value.posterIncludeAlist
+        _uiState.update { it.copy(posterIncludeAlist = next) }
+        loadRandomImages()
+        viewModelScope.launch {
+            runCatching {
+                val cfg = configRepository.loadConfig()
+                configRepository.saveConfig(cfg.copy(posterIncludeAlist = next))
             }
         }
     }

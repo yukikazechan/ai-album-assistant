@@ -180,6 +180,7 @@ class DataStoreManagerImpl(
         val TILE_STREAM_DENSITY = stringPreferencesKey("tile_stream_density")
         val APP_LANGUAGE = stringPreferencesKey("app_language")
         val POSTER_HIDE_NSFW = booleanPreferencesKey("poster_hide_nsfw")
+        val POSTER_INCLUDE_ALIST = booleanPreferencesKey("poster_include_alist")
         val AI_BACKGROUND = stringPreferencesKey("ai_background")
         val TIMEOUT_SECONDS = intPreferencesKey("timeout_seconds")
         val MAX_RETRIES = intPreferencesKey("max_retries")
@@ -300,6 +301,7 @@ class DataStoreManagerImpl(
                 tileStreamDensity = prefs[Keys.TILE_STREAM_DENSITY] ?: "auto",
                 appLanguage = prefs[Keys.APP_LANGUAGE] ?: "system",
                 posterHideNsfw = prefs[Keys.POSTER_HIDE_NSFW] ?: true,
+                posterIncludeAlist = prefs[Keys.POSTER_INCLUDE_ALIST] ?: false,
                 aiBackground = prefs[Keys.AI_BACKGROUND] ?: "white",
                 timeoutSeconds = prefs[Keys.TIMEOUT_SECONDS] ?: 120,
                 maxRetries = prefs[Keys.MAX_RETRIES] ?: 2,
@@ -379,6 +381,7 @@ class DataStoreManagerImpl(
             prefs[Keys.TILE_STREAM_DENSITY] = config.tileStreamDensity
             prefs[Keys.APP_LANGUAGE] = config.appLanguage
             prefs[Keys.POSTER_HIDE_NSFW] = config.posterHideNsfw
+            prefs[Keys.POSTER_INCLUDE_ALIST] = config.posterIncludeAlist
             prefs[Keys.AI_BACKGROUND] = config.aiBackground
             prefs[Keys.TIMEOUT_SECONDS] = config.timeoutSeconds
             prefs[Keys.MAX_RETRIES] = config.maxRetries
@@ -492,6 +495,7 @@ class DataStoreManagerImpl(
                 tileStreamDensity = prefs[Keys.TILE_STREAM_DENSITY] ?: "auto",
                 appLanguage = prefs[Keys.APP_LANGUAGE] ?: "system",
                 posterHideNsfw = prefs[Keys.POSTER_HIDE_NSFW] ?: true,
+                posterIncludeAlist = prefs[Keys.POSTER_INCLUDE_ALIST] ?: false,
                 aiBackground = prefs[Keys.AI_BACKGROUND] ?: "white",
                 timeoutSeconds = prefs[Keys.TIMEOUT_SECONDS] ?: 120,
                 maxRetries = prefs[Keys.MAX_RETRIES] ?: 2,

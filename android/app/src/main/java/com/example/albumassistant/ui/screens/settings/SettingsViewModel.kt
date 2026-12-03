@@ -124,6 +124,7 @@ data class SettingsUiState(
     val enableSlideshow: Boolean = true,
     val slideshowInterval: Long = 5000L,
     val posterHideNsfw: Boolean = true,
+    val posterIncludeAlist: Boolean = false,
     val viewerBackground: String = "white", // white, black, system, schedule
     val themePalette: String = "sky", // sky, cobalt, violet, emerald, sakura, amber, dynamic
     val tileStreamDensity: String = "auto", // auto, fast, balanced, fine
@@ -1640,6 +1641,7 @@ class SettingsViewModel @Inject constructor(
                         tileStreamDensity = config.tileStreamDensity,
                         appLanguage = config.appLanguage,
                         posterHideNsfw = config.posterHideNsfw,
+                        posterIncludeAlist = config.posterIncludeAlist,
                         aiBackground = config.aiBackground,
                         gifSampleFps = config.gifSampleFps,
                         videoSampleFrames = com.example.albumassistant.data.service.VideoMediaHelper.normalizeFrameCount(config.videoSampleFrames),
@@ -1861,6 +1863,11 @@ class SettingsViewModel @Inject constructor(
     
     fun updatePosterHideNsfw(value: Boolean) {
         _uiState.update { it.copy(posterHideNsfw = value) }
+        saveConfig()
+    }
+
+    fun updatePosterIncludeAlist(value: Boolean) {
+        _uiState.update { it.copy(posterIncludeAlist = value) }
         saveConfig()
     }
 
@@ -2267,6 +2274,7 @@ class SettingsViewModel @Inject constructor(
         enableSlideshow = enableSlideshow,
         slideshowInterval = slideshowInterval,
         posterHideNsfw = posterHideNsfw,
+        posterIncludeAlist = posterIncludeAlist,
         viewerBackground = viewerBackground,
         themePalette = themePalette,
         tileStreamDensity = tileStreamDensity,
@@ -2475,6 +2483,7 @@ data class AppConfig(
     val tileStreamDensity: String = "auto", // auto, fast, balanced, fine
     val appLanguage: String = "system", // system, zh, en
     val posterHideNsfw: Boolean = true,
+    val posterIncludeAlist: Boolean = false,
     val aiBackground: String = "white",
     val enablePhantomTankDetection: Boolean = false,
     val gifSampleFps: Float = 2f,

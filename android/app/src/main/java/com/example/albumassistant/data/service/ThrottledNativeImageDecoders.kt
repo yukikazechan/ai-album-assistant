@@ -535,11 +535,13 @@ class ThrottledHeifAvifDecoder(
                     // AVIF/HEIC 缩略图统一使用 RGBA_8888 避免 RGB_565 色带与细节糊化
                     val preferredColor = PreferredColorConfig.RGBA_8888
 
-                    // 1. 本地文件优先走 Android 硬件加速 ImageDecoder（剥离 .vault 后缀识别真实扩展名，使隐藏相册 AVIF 同享硬件清晰解码）
+                    // 1. 仅 HEIC/HEIF 本地文件优先走 Android 硬件加速 ImageDecoder；
+                    //    AVIF 在部分机型系统 ImageDecoder 下会丢失 auxl Alpha 透明通道（透明底变黑），
+                    //    因此统一改走内置 libavif/libheif（HeifCoder + FileChannel.map 零拷贝 mmap）完整保留透明图层。
                     if (localFile != null && localFile.exists() && localFile.canRead() && localFile.length() > 0L) {
                         val ext = NativeImageDecodeGuard.effectiveMediaExtension(localFile.name)
-                        val canUseSystemHw = (ext in setOf("heic", "heif") && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) ||
-                            (ext == "avif" && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S)
+                        val canUseSystemHw = ext in setOf("heic", "heif") &&
+                            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P
                         if (canUseSystemHw && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
                             var wasSampled = false
                             val hwBmp = runCatching {
@@ -571,6 +573,10 @@ class ThrottledHeifAvifDecoder(
                         }
 
                         // 2. 零拷贝 FileChannel.map (MappedByteBuffer) + HeifCoder.decodeSampled（先精确探测真实宽高，杜绝盲用 420×420 FIT 缩糊）
+                        var mappedRealW = 0
+                        var mappedRealH = 0
+                        var mappedTargetW = 0
+                        var mappedTargetH = 0
                         val mappedBmp = runCatching {
                             val coder = HeifCoder()
                             java.io.RandomAccessFile(localFile, "r").use { raf ->
@@ -600,15 +606,21 @@ class ThrottledHeifAvifDecoder(
                                         val safeMin = maxOf(fallbackSide, 640)
                                         safeMin to safeMin
                                     }
+                                    mappedRealW = realW
+                                    mappedRealH = realH
+                                    mappedTargetW = targetW
+                                    mappedTargetH = targetH
                                     coder.decodeSampled(buf, targetW, targetH, preferredColor, ScaleMode.FIT)
                                 }
                             }
                         }.getOrNull()
                         if (mappedBmp != null) {
                             NativeThumbDiskCache.putAsync(options.context, localFile, maxSide, mappedBmp)
+                            val wasMappedSampled = mappedRealW <= 0 || mappedRealH <= 0 ||
+                                mappedTargetW < mappedRealW || mappedTargetH < mappedRealH
                             return@withBlockingNativePermit DecodeResult(
                                 drawable = BitmapDrawable(options.context.resources, mappedBmp),
-                                isSampled = true
+                                isSampled = wasMappedSampled
                             )
                         }
                     }

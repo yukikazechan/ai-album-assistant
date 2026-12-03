@@ -76,6 +76,7 @@ data class AppStrings(
     val searchPosterLabel: String,
     val slideshowLabel: String,
     val posterHideNsfwLabel: String,
+    val posterIncludeAlistLabel: String,
     // Common TopBar / Actions
     val galleryTitle: String,
     val searchTitle: String,
@@ -139,6 +140,7 @@ val ZhAppStrings = AppStrings(
     searchPosterLabel = "启用搜索页画报功能",
     slideshowLabel = "启用搜索页随机轮播",
     posterHideNsfwLabel = "画报隐藏 NSFW 内容",
+    posterIncludeAlistLabel = "搜索页画报包含 AList 图片",
     galleryTitle = "相册",
     searchTitle = "搜索",
     searchHint = "搜索标签、分类、文件名或路径…",
@@ -200,6 +202,7 @@ val EnAppStrings = AppStrings(
     searchPosterLabel = "Enable Search Poster",
     slideshowLabel = "Enable Poster Slideshow",
     posterHideNsfwLabel = "Hide NSFW in Poster",
+    posterIncludeAlistLabel = "Include AList Images in Poster",
     galleryTitle = "Gallery",
     searchTitle = "Search",
     searchHint = "Search tags, categories, filenames or paths…",

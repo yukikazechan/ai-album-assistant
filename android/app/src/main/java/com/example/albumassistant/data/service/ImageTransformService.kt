@@ -1110,7 +1110,7 @@ class ImageTransformService @Inject constructor(
                 } else 1.0
 
                 val tiledOverhead = if (resolvedFormat == TargetImageFormat.AVIF &&
-                    (outPixels > 12_000_000L || maxOf(effOutW, effOutH) > 4096)
+                    (outPixels > 36_000_000L || maxOf(effOutW, effOutH) > 8192)
                 ) 1.01 else 1.0
 
                 val finalEst = (rawScaledBytes * scaleCorrection * tiledOverhead).toLong()
@@ -1164,37 +1164,42 @@ class ImageTransformService @Inject constructor(
         }
 
         /**
-         * 判断位图是否包含真正半透明/全透明像素（快速网格式抽样 < 0.3ms），避免把带过滤镜的 JPG
-         * 或全 255 Alpha 的 PNG 错当透明图去额外编一条无用 Alpha 轨道，同时严格守护真透明图层不丢失。
+         * 逐像素检查 ARGB 像素数组中是否存在任意透明像素（Alpha < 254），杜绝粗网格抽样漏检。
+         */
+        internal fun hasAnyTransparentPixelExact(pixels: IntArray): Boolean {
+            for (i in pixels.indices) {
+                if ((pixels[i] ushr 24) < 254) return true
+            }
+            return false
+        }
+
+        /**
+         * 判断位图是否包含真正半透明/全透明像素：逐行分块零盲区扫描，避免把全 255 Alpha 的 PNG
+         * 错当透明图去额外编一条无用 Alpha 轨道，同时严格守护边缘/角落等局部真透明图层不丢失。
          */
         internal fun hasMeaningfulAlpha(bitmap: Bitmap): Boolean {
             if (!bitmap.hasAlpha()) return false
             val w = bitmap.width
             val h = bitmap.height
             if (w <= 0 || h <= 0) return false
-            val stepX = (w / 32).coerceAtLeast(1)
-            val stepY = (h / 32).coerceAtLeast(1)
+            val chunkRows = 64.coerceAtMost(h)
+            val rowBuffer = IntArray(w * chunkRows)
             var y = 0
             while (y < h) {
-                var x = 0
-                while (x < w) {
-                    if (Color.alpha(bitmap.getPixel(x, y)) < 254) return true
-                    x += stepX
+                val rows = (h - y).coerceAtMost(chunkRows)
+                bitmap.getPixels(rowBuffer, 0, w, 0, y, w, rows)
+                val count = w * rows
+                for (i in 0 until count) {
+                    if ((rowBuffer[i] ushr 24) < 254) return true
                 }
-                if (Color.alpha(bitmap.getPixel(w - 1, y)) < 254) return true
-                y += stepY
+                y += rows
             }
-            var x = 0
-            while (x < w) {
-                if (Color.alpha(bitmap.getPixel(x, h - 1)) < 254) return true
-                x += stepX
-            }
-            return Color.alpha(bitmap.getPixel(w - 1, h - 1)) < 254
+            return false
         }
 
         internal fun sourceHasMeaningfulAlpha(srcFile: File, srcExt: String): Boolean {
             if (srcExt in setOf("jpg", "jpeg")) return false
-            val sample = ImageDecodeCompat.decodeBitmapFromFile(srcFile, maxSide = 256) ?: return false
+            val sample = ImageDecodeCompat.decodeBitmapFromFile(srcFile, maxSide = 512) ?: return false
             return try {
                 hasMeaningfulAlpha(sample)
             } finally {
@@ -1500,7 +1505,7 @@ class ImageTransformService @Inject constructor(
                         } else if (
                             resolvedFormat == TargetImageFormat.AVIF &&
                             srcW > 0 && srcH > 0 &&
-                            ((srcW.toLong() * srcH.toLong() > 12_000_000L) || maxOf(srcW, srcH) > 4096) &&
+                            ((srcW.toLong() * srcH.toLong() > 36_000_000L) || maxOf(srcW, srcH) > 8192) &&
                             !sourceHasMeaningfulAlpha(srcFile, srcExt)
                         ) {
                             // 3B. 不透明超清/2亿像素 AVIF 走原生 HEIF `grid` 分块流式编码；若含透明图层则跳过分块，完整保留 RGBA 透明轨！
@@ -1725,8 +1730,8 @@ class ImageTransformService @Inject constructor(
         }
 
         val outPixels = outW.toLong() * outH.toLong()
-        if (outPixels <= 12_000_000L && maxOf(outW, outH) <= 4096) {
-            return null // 常规尺寸走单帧 AVIF 即可
+        if (outPixels <= 36_000_000L && maxOf(outW, outH) <= 8192) {
+            return null // 常规及常见超高清尺寸统一走单帧 AVIF，保留完整水波渐进动效与透明通道
         }
 
         // 200MP(>48MP) 用 2048×2048 网格（约 48 块，每块仅 16MB 位图）；12~48MP 用 1024×1024 网格
@@ -1853,6 +1858,11 @@ class ImageTransformService @Inject constructor(
                             if (scaled !== region && !region.isRecycled) region.recycle()
                             scaled
                         } else region
+                    }
+
+                    if (hasMeaningfulAlpha(rawTile)) {
+                        if (!rawTile.isRecycled) rawTile.recycle()
+                        return null
                     }
 
                     // 统一对齐到严格 tileSide×tileSide 不透明画布（边缘块以末行末列像素外扩防振铃，同时可选叠加调色）

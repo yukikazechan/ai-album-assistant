@@ -431,4 +431,44 @@ class V304FixesTest {
         assertEquals(255, rgba[6].toInt() and 0xFF)
         assertEquals(128, rgba[7].toInt() and 0xFF)
     }
+
+    @Test
+    fun avifAlphaExactPixelScan_detectsSingleEdgeTransparentPixel() {
+        val opaque = IntArray(4096) { 0xFF336699.toInt() }
+        assertFalse(ImageTransformService.hasAnyTransparentPixelExact(opaque))
+
+        // 单个非网格点透明像素 (Alpha=0 或 128) 也必须检出
+        val withEdgeAlpha = opaque.copyOf()
+        withEdgeAlpha[137] = 0x00000000
+        assertTrue(ImageTransformService.hasAnyTransparentPixelExact(withEdgeAlpha))
+
+        val withSemiAlpha = opaque.copyOf()
+        withSemiAlpha[4095] = 0x80FFFFFF.toInt()
+        assertTrue(ImageTransformService.hasAnyTransparentPixelExact(withSemiAlpha))
+    }
+
+    @Test
+    fun avifBaseProgressiveTiling_disabledSoWaterRippleIsUsedInsteadOfBigBlocks() {
+        val avif4kTiled = com.example.albumassistant.data.service.MediaResolutionInfo(
+            width = 4044,
+            height = 5911,
+            format = "avif",
+            tiled = true,
+            gridCols = 8,
+            gridRows = 12
+        )
+        assertFalse(
+            com.example.albumassistant.data.service.MediaRegionDecoder.supportsProgressiveBaseTiling(
+                "/fake/4044x5911.avif",
+                avif4kTiled
+            )
+        )
+    }
+
+    @Test
+    fun searchPosterIncludeAlist_defaultsToFalseAcrossConfigAndUiStates() {
+        assertFalse(com.example.albumassistant.ui.screens.settings.AppConfig().posterIncludeAlist)
+        assertFalse(com.example.albumassistant.ui.screens.settings.SettingsUiState().posterIncludeAlist)
+        assertFalse(com.example.albumassistant.ui.screens.search.SearchUiState().posterIncludeAlist)
+    }
 }

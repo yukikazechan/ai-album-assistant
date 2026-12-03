@@ -546,7 +546,9 @@ object MediaRegionDecoder {
         val fmt = info.format.lowercase()
         val pixels = info.width.toLong() * info.height.toLong()
         return when {
-            fmt == "avif" && info.tiled && info.gridCols > 0 && info.gridRows > 0 && RustAlbumCore.isAvailable() -> true
+            // AVIF 1x 基底同 JXL 一样关闭大块栅格渐进渲染，统一走水波渐进加载与水波揭示动画；
+            // 放大至 >= 1.55x 时仍按需走真实 1:1 ROI 超清细节流式锐化
+            fmt == "avif" -> false
             fmt in setOf("jpg", "jpeg", "png", "webp") && pixels >= 12_000_000L -> {
                 val ori = runCatching {
                     ExifInterface(path).getAttributeInt(

@@ -1788,6 +1788,13 @@ fun SettingsScreen(
                             checked = uiState.posterHideNsfw,
                             onCheckedChange = { viewModel.updatePosterHideNsfw(it) }
                         )
+
+                        // 画报是否包含 AList 远程图库
+                        SettingsSwitch(
+                            label = strings.posterIncludeAlistLabel,
+                            checked = uiState.posterIncludeAlist,
+                            onCheckedChange = { viewModel.updatePosterIncludeAlist(it) }
+                        )
                     }
                 }
             }

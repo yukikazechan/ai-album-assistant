@@ -62,6 +62,8 @@ import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.InvertColors
 import androidx.compose.material.icons.filled.LightMode
@@ -85,6 +87,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -553,12 +556,14 @@ fun SearchScreen(
                                 autoPlay = uiState.enableSlideshow, // Use auto-play setting
                                 isInfinite = true, // Infinite loop for random
                                 isRandomDeck = true,
+                                posterIncludeAlist = uiState.posterIncludeAlist,
                                 alistUrl = uiState.alistUrl,
                                 alistToken = uiState.alistToken,
                                 resolvedAlistMedia = uiState.resolvedAlistMedia,
                                 onResolveAlist = { path, force -> viewModel.resolveAlistMediaForPath(path, force) },
                                 onToggleBackground = { viewModel.toggleViewerBackground() },
                                 onShuffle = { viewModel.shuffleRandomPoster() },
+                                onToggleIncludeAlist = { viewModel.togglePosterIncludeAlist() },
                                 onImageClick = { image ->
                                     viewModel.onImageClick(image.path, posterRandomImages)
                                     onNavigateToViewer(image)
@@ -566,7 +571,10 @@ fun SearchScreen(
                             )
                         } else {
                             Box(modifier = Modifier.fillMaxWidth().height(300.dp), contentAlignment = Alignment.Center) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier.padding(horizontal = 24.dp)
+                                ) {
                                     Icon(
                                         imageVector = Icons.Default.Search,
                                         contentDescription = null,
@@ -580,6 +588,23 @@ fun SearchScreen(
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                    if (uiState.enableSearchPoster && !uiState.posterIncludeAlist) {
+                                        Spacer(modifier = Modifier.height(14.dp))
+                                        OutlinedButton(
+                                            onClick = { viewModel.togglePosterIncludeAlist() },
+                                            shape = CircleShape
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Cloud,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = if (isEnIdle) "Include AList Images in Poster" else "允许画报包含 AList 图片"
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -931,12 +956,14 @@ private fun PosterSlideshow(
     autoPlay: Boolean = true,
     isInfinite: Boolean = true,
     isRandomDeck: Boolean = false,
+    posterIncludeAlist: Boolean = false,
     alistUrl: String,
     alistToken: String,
     resolvedAlistMedia: Map<String, com.example.albumassistant.data.repository.FileRepository.AlistResolvedMedia> = emptyMap(),
     onResolveAlist: (String, Boolean) -> Unit = { _, _ -> },
     onToggleBackground: () -> Unit = {},
     onShuffle: (() -> Unit)? = null,
+    onToggleIncludeAlist: (() -> Unit)? = null,
     onImageClick: (ImageAsset) -> Unit,
     onPageChanged: ((Int) -> Unit)? = null
 ) {
@@ -1127,8 +1154,8 @@ private fun PosterSlideshow(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .padding(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
@@ -1148,61 +1175,125 @@ private fun PosterSlideshow(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         softWrap = false,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
 
-                if (images.size > 1) {
-                    val dotCount = minOf(images.size, 7)
-                    val activeDot = currentRealIndex % dotCount
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (images.size > 1) {
+                        val dotCount = minOf(images.size, if (isRandomDeck) 4 else 7)
+                        val activeDot = currentRealIndex % dotCount
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            repeat(dotCount) { idx ->
+                                val active = idx == activeDot
+                                Box(
+                                    modifier = Modifier
+                                        .height(5.dp)
+                                        .width(if (active) 16.dp else 5.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (active) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                                        )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (isRandomDeck && (onShuffle != null || onToggleIncludeAlist != null)) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        repeat(dotCount) { idx ->
-                            val active = idx == activeDot
-                            Box(
-                                modifier = Modifier
-                                    .height(5.dp)
-                                    .width(if (active) 20.dp else 5.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (active) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                        if (onToggleIncludeAlist != null) {
+                            Surface(
+                                onClick = onToggleIncludeAlist,
+                                shape = CircleShape,
+                                color = if (posterIncludeAlist) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.78f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f)
+                                },
+                                border = BorderStroke(
+                                    0.75.dp,
+                                    if (posterIncludeAlist) MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (posterIncludeAlist) {
+                                            Icons.Default.Cloud
+                                        } else {
+                                            Icons.Default.CloudOff
+                                        },
+                                        contentDescription = null,
+                                        tint = if (posterIncludeAlist) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.size(13.dp)
                                     )
-                            )
+                                    Text(
+                                        text = when {
+                                            isEnDeck && posterIncludeAlist -> "AList"
+                                            isEnDeck -> "Local"
+                                            posterIncludeAlist -> "含 AList"
+                                            else -> "仅本机"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (posterIncludeAlist) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
                         }
-                    }
-                } else {
-                    Spacer(modifier = Modifier.width(8.dp))
-                }
-
-                if (isRandomDeck && onShuffle != null) {
-                    Surface(
-                        onClick = onShuffle,
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
-                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(
-                                imageVector = androidx.compose.material.icons.Icons.Default.Shuffle,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = if (isEnDeck) "Shuffle" else "换一批",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 1,
-                                softWrap = false
-                            )
+                        if (onShuffle != null) {
+                            Surface(
+                                onClick = onShuffle,
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                                border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = androidx.compose.material.icons.Icons.Default.Shuffle,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = if (isEnDeck) "Shuffle" else "换一批",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
                         }
                     }
                 } else {
@@ -1722,15 +1813,12 @@ private fun PosterFullFitImage(
                 fullState is coil.compose.AsyncImagePainter.State.Loading ||
                 fullModel == null)
         if (isStillLoading) {
-            com.example.albumassistant.ui.components.TileGridLoadingBackdrop(
-                isJxl = true,
-                gridCount = 4,
-                aspectMatched = true,
-                baseColor = stageColor,
+            com.example.albumassistant.ui.components.LiquidWaveLoadingBackdrop(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(6.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(14.dp)),
+                tintColor = if (stageColor == Color.Black) Color.White else MaterialTheme.colorScheme.onSurface
             )
         } else if (retainedThumbPainter == null && retainedFullPainter == null &&
             fullState is coil.compose.AsyncImagePainter.State.Error &&

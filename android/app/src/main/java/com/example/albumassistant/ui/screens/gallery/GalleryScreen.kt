@@ -3512,17 +3512,8 @@ private fun GalleryPhotoTile(
             )
     ) {
         var isTileLoaded by remember(imageUrl) { mutableStateOf(false) }
-        val isJxlFile = remember(image.name, image.path) {
-            image.name.endsWith(".jxl", ignoreCase = true) ||
-                image.path.endsWith(".jxl", ignoreCase = true) ||
-                image.name.endsWith(".avif", ignoreCase = true) ||
-                image.path.endsWith(".avif", ignoreCase = true)
-        }
         if (!isTileLoaded) {
-            com.example.albumassistant.ui.components.TileGridLoadingBackdrop(
-                isJxl = isJxlFile,
-                gridCount = 3
-            )
+            com.example.albumassistant.ui.components.LiquidWaveLoadingBackdrop()
         }
         AsyncImage(
             model = remember(imageUrl, alistUrl, alistToken, isAlist) {

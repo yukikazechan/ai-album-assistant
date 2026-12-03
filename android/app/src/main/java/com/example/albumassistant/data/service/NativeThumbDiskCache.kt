@@ -108,8 +108,8 @@ object NativeThumbDiskCache {
     fun putAsync(context: Context, sourceFile: File, maxTargetSide: Int, bitmap: Bitmap) {
         val bucket = selectBucketSide(maxTargetSide) ?: return
         if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return
-        // 带透明通道的 PNG/带 Alpha 的 JXL 不转有损 JPEG，避免透明底变黑
-        if (bitmap.hasAlpha() && hasNonOpaqueCorner(bitmap)) return
+        // 带透明通道的 PNG/AVIF/JXL 不转有损 JPEG，避免透明底变黑
+        if (ImageTransformService.hasMeaningfulAlpha(bitmap)) return
 
         val len = sourceFile.length()
         val mtime = sourceFile.lastModified()
@@ -144,32 +144,6 @@ object NativeThumbDiskCache {
                 Log.w(TAG, "Write thumb cache failed: ${it.message}")
             }
         }
-    }
-
-    private fun hasNonOpaqueCorner(bitmap: Bitmap): Boolean {
-        return runCatching {
-            val w = bitmap.width
-            val h = bitmap.height
-            if (w <= 0 || h <= 0) return false
-            val stepX = (w / 16).coerceAtLeast(1)
-            val stepY = (h / 16).coerceAtLeast(1)
-            var y = 0
-            while (y < h) {
-                var x = 0
-                while (x < w) {
-                    if ((bitmap.getPixel(x, y) ushr 24) < 254) return true
-                    x += stepX
-                }
-                if ((bitmap.getPixel(w - 1, y) ushr 24) < 254) return true
-                y += stepY
-            }
-            var x = 0
-            while (x < w) {
-                if ((bitmap.getPixel(x, h - 1) ushr 24) < 254) return true
-                x += stepX
-            }
-            (bitmap.getPixel(w - 1, h - 1) ushr 24) < 254
-        }.getOrDefault(false)
     }
 
     private fun trimIfNeeded(dir: File) {

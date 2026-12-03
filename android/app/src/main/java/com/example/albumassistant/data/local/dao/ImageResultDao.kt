@@ -25,6 +25,9 @@ interface ImageResultDao {
     @Query("SELECT * FROM image_results WHERE status IN ('completed', 'success') ORDER BY RANDOM() LIMIT :limit")
     suspend fun getRandomImages(limit: Int = 20): List<ImageResultEntity>
 
+    @Query("SELECT * FROM image_results WHERE status IN ('completed', 'success') AND imagePath NOT LIKE 'alist://%' ORDER BY RANDOM() LIMIT :limit")
+    suspend fun getRandomLocalImages(limit: Int = 20): List<ImageResultEntity>
+
     @Query("SELECT * FROM image_results WHERE taskId = :taskId AND status = 'error'")
     suspend fun getFailedResultsByTaskId(taskId: String): List<ImageResultEntity>
     

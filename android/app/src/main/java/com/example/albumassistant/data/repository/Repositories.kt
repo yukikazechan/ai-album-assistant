@@ -1463,12 +1463,17 @@ class SearchRepository @Inject constructor(
     }
     
     /**
-     * 获取随机图片 (用于搜索页空闲轮播，自动排除隐私空间已锁定条目与失效本地路径)
+     * 获取随机图片 (用于搜索页空闲轮播，自动排除隐私空间已锁定条目与失效本地路径，并可按需过滤 AList 远程图库)
      */
-    suspend fun getRandomImages(limit: Int = 20): List<ImageAsset> {
+    suspend fun getRandomImages(limit: Int = 20, includeAlist: Boolean = true): List<ImageAsset> {
         val lockedPaths = privacyVaultService.activeLockedPaths()
         val fetchLimit = (limit * 2).coerceAtLeast(limit + 12)
-        return resultDao.getRandomImages(fetchLimit)
+        val raw = if (includeAlist) {
+            resultDao.getRandomImages(fetchLimit)
+        } else {
+            resultDao.getRandomLocalImages(fetchLimit)
+        }
+        return raw
             .asSequence()
             .filter { entity ->
                 entity.imagePath.lowercase() !in lockedPaths &&
