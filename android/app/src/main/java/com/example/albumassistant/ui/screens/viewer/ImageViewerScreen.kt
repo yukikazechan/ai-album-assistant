@@ -2447,7 +2447,7 @@ private fun ZoomableImagePage(
             } else {
                 var fullRevealSettled by remember(path) { mutableStateOf(false) }
                 val hasVisibleThumbBackdrop = hasDistinctThumb && retainedThumbPainter != null
-                if (hasDistinctThumb && (retainedFullPainter == null || !fullRevealSettled)) {
+                if (hasDistinctThumb && !fullLoaded && retainedFullPainter == null) {
                     val displayThumb = retainedThumbPainter ?: thumbPainter
                     Image(
                         painter = displayThumb,
@@ -2496,6 +2496,18 @@ private fun ZoomableImagePage(
             // 1:1 放大视口双缓冲中心优先子块叠加层
             val tileInfo = mediaResInfo
             if ((activeRoiSubTiles.isNotEmpty() || previousRoiSubTiles.isNotEmpty()) && tileInfo != null && (rotation % 360f) == 0f) {
+                val roiBackdropPaint = remember(pageBackdropColor) {
+                    android.graphics.Paint().apply {
+                        color = android.graphics.Color.argb(
+                            (pageBackdropColor.alpha * 255f + 0.5f).toInt().coerceIn(0, 255),
+                            (pageBackdropColor.red * 255f + 0.5f).toInt().coerceIn(0, 255),
+                            (pageBackdropColor.green * 255f + 0.5f).toInt().coerceIn(0, 255),
+                            (pageBackdropColor.blue * 255f + 0.5f).toInt().coerceIn(0, 255)
+                        )
+                        style = android.graphics.Paint.Style.FILL
+                        isAntiAlias = false
+                    }
+                }
                 androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
                     val w = size.width
                     val h = size.height
@@ -2511,7 +2523,9 @@ private fun ZoomableImagePage(
                             boxW = w,
                             boxH = h
                         )
-                        drawRectF.set(pr.leftPx, pr.topPx, pr.leftPx + pr.widthPx + 0.8f, pr.topPx + pr.heightPx + 0.8f)
+                        val snapped = snapRoiTileBounds(pr.leftPx, pr.topPx, pr.widthPx, pr.heightPx)
+                        drawRectF.set(snapped[0], snapped[1], snapped[2], snapped[3])
+                        native.drawRect(drawRectF, roiBackdropPaint)
                         native.drawBitmap(prev.bitmap, null, drawRectF, bitmapPaint)
                     }
                     for (cur in activeRoiSubTiles) {
@@ -2523,7 +2537,9 @@ private fun ZoomableImagePage(
                             boxW = w,
                             boxH = h
                         )
-                        drawRectF.set(cr.leftPx, cr.topPx, cr.leftPx + cr.widthPx + 0.8f, cr.topPx + cr.heightPx + 0.8f)
+                        val snapped = snapRoiTileBounds(cr.leftPx, cr.topPx, cr.widthPx, cr.heightPx)
+                        drawRectF.set(snapped[0], snapped[1], snapped[2], snapped[3])
+                        native.drawRect(drawRectF, roiBackdropPaint)
                         native.drawBitmap(cur.bitmap, null, drawRectF, bitmapPaint)
                     }
                 }
@@ -2540,6 +2556,19 @@ private fun ZoomableImagePage(
         }
         }
     }
+}
+
+internal fun snapRoiTileBounds(
+    leftPx: Float,
+    topPx: Float,
+    widthPx: Float,
+    heightPx: Float
+): FloatArray {
+    val left = Math.round(leftPx).toFloat()
+    val top = Math.round(topPx).toFloat()
+    val right = maxOf(left + 1f, Math.round(leftPx + widthPx).toFloat())
+    val bottom = maxOf(top + 1f, Math.round(topPx + heightPx).toFloat())
+    return floatArrayOf(left, top, right, bottom)
 }
 
 private data class ViewerZoomTarget(

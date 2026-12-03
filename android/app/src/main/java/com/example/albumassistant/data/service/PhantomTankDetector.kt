@@ -30,8 +30,19 @@ object PhantomTankDetector {
 
     private const val DEFAULT_GIF_SAMPLE_FPS = 2f
     private const val MAX_GIF_SAMPLE_FRAMES = 12
-    private const val SCORE_MAX_SIDE = 1024
-    private const val SCORE_TARGET_PIXELS = 160_000
+    private const val SCORE_MAX_SIDE = 384
+
+    data class PhantomTankMetrics(
+        val isPhantomTank: Boolean,
+        val confidence: Float,
+        val carrierBlockRatio: Float,
+        val stdWhite: Double,
+        val stdBlack: Double,
+        val gradWhite: Double,
+        val gradBlack: Double,
+        val lumCorr: Double,
+        val gradCos: Double
+    )
 
     fun detect(
         imageBytes: ByteArray,
@@ -60,25 +71,25 @@ object PhantomTankDetector {
             )
 
         return bitmap.useBitmap {
-            val score = computeFrameDifferenceScore(it)
-            val isTank = score >= 0.03f
+            val metrics = analyzeBitmap(it)
+            val isTank = metrics.isPhantomTank
             PhantomTankDetectionResult(
                 isPhantomTank = isTank,
-                confidence = score.coerceIn(0f, 1f),
+                confidence = metrics.confidence.coerceIn(0f, 1f),
                 sampledFrames = 1,
-                details = "静态图差异分=${"%.3f".format(score)}",
+                details = "carrier=${"%.2f".format(metrics.carrierBlockRatio)}, std=${"%.1f".format(metrics.stdWhite)}/${"%.1f".format(metrics.stdBlack)}, grad=${"%.1f".format(metrics.gradWhite)}/${"%.1f".format(metrics.gradBlack)}, corr=${"%.2f".format(metrics.lumCorr)}, gradCos=${"%.2f".format(metrics.gradCos)}",
                 mode = "静态",
                 blackTag = if (isTank) "黑底显影" else "普通黑底",
                 whiteTag = if (isTank) "白底显影" else "普通白底",
                 blackDescription = if (isTank) {
-                    "检测到黑底下存在显著可见层，建议在查看器切到黑底观察主体。"
+                    "检测到黑底下存在显著独立显影层，建议在查看器切到黑底观察主体。"
                 } else {
-                    "黑底下未检测到明显额外显影层。"
+                    "黑底下未检测到明显独立显影层。"
                 },
                 whiteDescription = if (isTank) {
-                    "检测到白底下存在差异层，建议切换白底对比查看。"
+                    "检测到白底下存在独立显影层，建议切换白底对比查看。"
                 } else {
-                    "白底下未检测到明显额外显影层。"
+                    "白底下未检测到明显独立显影层。"
                 }
             )
         }
@@ -98,30 +109,37 @@ object PhantomTankDetector {
                 whiteDescription = "GIF 解码失败，无法完成白底差异检测。"
             )
 
-        val scores = sampled.frames.map { computeFrameDifferenceScore(it) }
+        val metricsList = try {
+            sampled.frames.map { analyzeBitmap(it) }
+        } finally {
+            sampled.frames.forEach { frame ->
+                if (!frame.isRecycled) frame.recycle()
+            }
+        }
 
+        val scores = metricsList.map { it.confidence }
         val avg = if (scores.isNotEmpty()) scores.average().toFloat() else 0f
         val peak = scores.maxOrNull() ?: 0f
-        val combined = (avg * 0.7f + peak * 0.3f).coerceIn(0f, 1f)
-        val isTank = combined >= 0.03f
+        val isTank = metricsList.any { it.isPhantomTank }
+        val combined = if (isTank) maxOf(avg, peak).coerceIn(0f, 1f) else minOf(avg, peak).coerceIn(0f, 0.25f)
 
         return PhantomTankDetectionResult(
             isPhantomTank = isTank,
             confidence = combined,
             sampledFrames = sampled.frames.size,
-            details = "GIF抽帧=${sampled.frames.size}, fps=$fps, 时长=${sampled.durationMs}ms, 平均差异=${"%.3f".format(avg)}, 峰值差异=${"%.3f".format(peak)}",
+            details = "GIF抽帧=${sampled.frames.size}, fps=$fps, 时长=${sampled.durationMs}ms, 命中=${metricsList.count { it.isPhantomTank }}, 峰值分=${"%.3f".format(peak)}",
             mode = "GIF",
             blackTag = if (isTank) "GIF黑底显影" else "普通GIF黑底",
             whiteTag = if (isTank) "GIF白底显影" else "普通GIF白底",
             blackDescription = if (isTank) {
-                "GIF 多帧检测显示黑底存在显影层（已抽帧 ${sampled.frames.size} 帧），建议黑底逐帧查看。"
+                "GIF 多帧检测显示黑底存在独立显影层（已抽帧 ${sampled.frames.size} 帧），建议黑底逐帧查看。"
             } else {
-                "GIF 多帧检测下黑底未见显著额外显影层。"
+                "GIF 多帧检测下黑底未见显著独立显影层。"
             },
             whiteDescription = if (isTank) {
-                "GIF 多帧检测显示白底也存在差异层（已抽帧 ${sampled.frames.size} 帧），建议白底逐帧查看。"
+                "GIF 多帧检测显示白底也存在独立显影层（已抽帧 ${sampled.frames.size} 帧），建议白底逐帧查看。"
             } else {
-                "GIF 多帧检测下白底未见显著额外显影层。"
+                "GIF 多帧检测下白底未见显著独立显影层。"
             }
         )
     }
@@ -244,14 +262,14 @@ object PhantomTankDetector {
 
     fun isPotentialPhantomCarrier(imageBytes: ByteArray?, fileName: String): Boolean {
         val ext = fileName.substringAfterLast('.', "").lowercase()
-        if (ext == "png" || ext == "webp" || ext == "apng") return true
+        if (ext == "png" || ext == "webp" || ext == "apng" || ext == "avif" || ext == "jxl") return true
         val bytes = imageBytes ?: return false
 
         return try {
             val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
             val mime = options.outMimeType?.lowercase().orEmpty()
-            if (mime.contains("png") || mime.contains("webp")) return true
+            if (mime.contains("png") || mime.contains("webp") || mime.contains("avif") || mime.contains("jxl")) return true
 
             val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return false
             bitmap.useBitmap { it.hasAlpha() }
@@ -300,12 +318,20 @@ object PhantomTankDetector {
     }
 
     /**
-     * 核心：同一帧在黑底/白底下的平均亮度差异
+     * 核心：双层结构独立性 + 半透明/棋盘格载体分析
+     *
+     * 用 2×2 块均值原生同时解调“连续透明混合型”和“棋盘格像素交替型”幻影坦克，
+     * 并在白底显影层 lumW 与黑底显影层 lumB 之间严格要求：
+     * 1. 半透明载体块数量与占比充足；
+     * 2. 白底层与黑底层各自拥有真实纹理对比度与空间边缘梯度；
+     * 3. 白底层与黑底层的梯度方向余弦 |gradCos| 与亮度相关 |lumCorr| 均低，排除普通透明贴纸、半透单图与纯色阴影/高光。
      */
-    private fun computeFrameDifferenceScore(bitmap: Bitmap): Float {
+    private fun analyzeBitmap(bitmap: Bitmap): PhantomTankMetrics {
         val w = bitmap.width
         val h = bitmap.height
-        if (w <= 0 || h <= 0) return 0f
+        if (w <= 0 || h <= 0) {
+            return PhantomTankMetrics(false, 0f, 0f, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        }
 
         val (targetW, targetH) = fitSize(w, h, SCORE_MAX_SIDE)
         val scoreBitmap = if (targetW != w || targetH != h) {
@@ -315,57 +341,173 @@ object PhantomTankDetector {
         }
 
         return try {
-            val total = (scoreBitmap.width * scoreBitmap.height).coerceAtLeast(1)
-            val stride = kotlin.math.sqrt(total.toDouble() / SCORE_TARGET_PIXELS.toDouble())
-                .toInt()
-                .coerceAtLeast(1)
-
-            var weightedDiffSum = 0.0
-            var weightSum = 0.0
-            var peakDiff = 0.0
-
-            var y = 0
-            while (y < scoreBitmap.height) {
-                var x = 0
-                while (x < scoreBitmap.width) {
-                    val p = scoreBitmap.getPixel(x, y)
-                    val a = ((p ushr 24) and 0xFF) / 255.0
-                    val r = (p ushr 16) and 0xFF
-                    val g = (p ushr 8) and 0xFF
-                    val b = p and 0xFF
-
-                    val wr = r * a + 255.0 * (1 - a)
-                    val wg = g * a + 255.0 * (1 - a)
-                    val wb = b * a + 255.0 * (1 - a)
-
-                    val br = r * a
-                    val bg = g * a
-                    val bb = b * a
-
-                    val lumW = 0.299 * wr + 0.587 * wg + 0.114 * wb
-                    val lumB = 0.299 * br + 0.587 * bg + 0.114 * bb
-                    val diff = abs(lumW - lumB) / 255.0
-
-                    // 只在透明/半透明像素上显著放大权重，避免被大面积实心背景稀释
-                    val alphaWeight = (1.0 - a).coerceIn(0.0, 1.0)
-                    val weight = 0.2 + alphaWeight * 2.8
-
-                    weightedDiffSum += diff * weight
-                    weightSum += weight
-                    if (diff > peakDiff) peakDiff = diff
-
-                    x += stride
-                }
-                y += stride
-            }
-
-            if (weightSum <= 0.0) return 0f
-            val weightedAvg = (weightedDiffSum / weightSum).coerceIn(0.0, 1.0)
-            // 峰值补偿：提升“局部隐藏层很明显，但面积小”的命中率
-            (weightedAvg * 0.75 + peakDiff * 0.25).toFloat().coerceIn(0f, 1f)
+            val sw = scoreBitmap.width
+            val sh = scoreBitmap.height
+            val pixels = IntArray(sw * sh)
+            scoreBitmap.getPixels(pixels, 0, sw, 0, 0, sw, sh)
+            analyzePhantomTankPixels(pixels, sw, sh)
         } finally {
             if (scoreBitmap !== bitmap && !scoreBitmap.isRecycled) scoreBitmap.recycle()
         }
+    }
+
+    fun analyzePhantomTankPixels(pixels: IntArray, width: Int, height: Int): PhantomTankMetrics {
+        if (width <= 0 || height <= 0 || pixels.size < width * height) {
+            return PhantomTankMetrics(false, 0f, 0f, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        }
+
+        val step = if (width >= 4 && height >= 4) 2 else 1
+        val bw = width / step
+        val bh = height / step
+        val totalBlocks = bw * bh
+        if (totalBlocks <= 0) {
+            return PhantomTankMetrics(false, 0f, 0f, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        }
+
+        val wPlane = DoubleArray(totalBlocks)
+        val bPlane = DoubleArray(totalBlocks)
+        val isCarrier = BooleanArray(totalBlocks)
+        var nonEmptyBlocks = 0
+        var carrierBlocks = 0
+
+        val blockPixels = (step * step).toDouble()
+        for (by in 0 until bh) {
+            val baseY = by * step
+            for (bx in 0 until bw) {
+                val baseX = bx * step
+                var sumW = 0.0
+                var sumB = 0.0
+                var sumA255 = 0.0
+                for (dy in 0 until step) {
+                    val rowOff = (baseY + dy) * width + baseX
+                    for (dx in 0 until step) {
+                        val p = pixels[rowOff + dx]
+                        val a255 = (p ushr 24) and 0xFF
+                        val a = a255 / 255.0
+                        val r = (p ushr 16) and 0xFF
+                        val g = (p ushr 8) and 0xFF
+                        val b = p and 0xFF
+                        val lumB = (0.299 * r + 0.587 * g + 0.114 * b) * a
+                        val lumW = lumB + 255.0 * (1.0 - a)
+                        sumW += lumW
+                        sumB += lumB
+                        sumA255 += a255
+                    }
+                }
+                val idx = by * bw + bx
+                val avgA = sumA255 / blockPixels
+                wPlane[idx] = sumW / blockPixels
+                bPlane[idx] = sumB / blockPixels
+                if (avgA >= 4.0) nonEmptyBlocks++
+                if (avgA in 12.0..243.0) {
+                    isCarrier[idx] = true
+                    carrierBlocks++
+                }
+            }
+        }
+
+        val carrierRatio = if (nonEmptyBlocks > 0) carrierBlocks.toFloat() / nonEmptyBlocks.toFloat() else 0f
+        if (carrierBlocks < 64) {
+            return PhantomTankMetrics(false, 0.02f, carrierRatio, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        }
+
+        var sumW = 0.0
+        var sumB = 0.0
+        for (i in 0 until totalBlocks) {
+            if (!isCarrier[i]) continue
+            sumW += wPlane[i]
+            sumB += bPlane[i]
+        }
+        val meanW = sumW / carrierBlocks
+        val meanB = sumB / carrierBlocks
+
+        var varW = 0.0
+        var varB = 0.0
+        var covWB = 0.0
+        for (i in 0 until totalBlocks) {
+            if (!isCarrier[i]) continue
+            val dw = wPlane[i] - meanW
+            val db = bPlane[i] - meanB
+            varW += dw * dw
+            varB += db * db
+            covWB += dw * db
+        }
+        val stdW = kotlin.math.sqrt(varW / carrierBlocks)
+        val stdB = kotlin.math.sqrt(varB / carrierBlocks)
+        val lumCorr = if (varW > 1e-6 && varB > 1e-6) {
+            (covWB / kotlin.math.sqrt(varW * varB)).coerceIn(-1.0, 1.0)
+        } else 1.0
+
+        var gradWSum = 0.0
+        var gradBSum = 0.0
+        var gradWSq = 0.0
+        var gradBSq = 0.0
+        var gradDot = 0.0
+        var gradEdges = 0
+
+        for (by in 0 until bh - 1) {
+            for (bx in 0 until bw - 1) {
+                val idx = by * bw + bx
+                if (!isCarrier[idx]) continue
+                val right = idx + 1
+                val down = idx + bw
+                if (isCarrier[right] && isCarrier[down]) {
+                    val gxW = wPlane[right] - wPlane[idx]
+                    val gyW = wPlane[down] - wPlane[idx]
+                    val gxB = bPlane[right] - bPlane[idx]
+                    val gyB = bPlane[down] - bPlane[idx]
+                    gradWSum += kotlin.math.sqrt(gxW * gxW + gyW * gyW)
+                    gradBSum += kotlin.math.sqrt(gxB * gxB + gyB * gyB)
+                    gradWSq += gxW * gxW + gyW * gyW
+                    gradBSq += gxB * gxB + gyB * gyB
+                    gradDot += gxW * gxB + gyW * gyB
+                    gradEdges++
+                }
+            }
+        }
+
+        val gradW = if (gradEdges > 0) gradWSum / gradEdges else 0.0
+        val gradB = if (gradEdges > 0) gradBSum / gradEdges else 0.0
+        val gradCos = if (gradWSq > 1e-6 && gradBSq > 1e-6) {
+            (gradDot / kotlin.math.sqrt(gradWSq * gradBSq)).coerceIn(-1.0, 1.0)
+        } else 1.0
+
+        val passesCarrier = carrierRatio >= 0.25f && gradEdges >= 32
+        val passesContrast = stdW >= 10.0 && stdB >= 10.0 && gradW >= 2.2 && gradB >= 2.2
+        val passesIndependence = abs(gradCos) <= 0.62 && abs(lumCorr) <= 0.72
+
+        if (passesCarrier && passesContrast && passesIndependence) {
+            val carrierScore = (carrierRatio / 0.85f).coerceIn(0f, 1f)
+            val dualContrastScore = (minOf(stdW, stdB) / 36.0).toFloat().coerceIn(0f, 1f)
+            val independenceScore = ((1.0 - abs(gradCos)) * 0.65 + (1.0 - abs(lumCorr)) * 0.35).toFloat().coerceIn(0f, 1f)
+            val conf = (0.50f + 0.16f * carrierScore + 0.17f * dualContrastScore + 0.16f * independenceScore)
+                .coerceIn(0.50f, 0.99f)
+            return PhantomTankMetrics(
+                isPhantomTank = true,
+                confidence = conf,
+                carrierBlockRatio = carrierRatio,
+                stdWhite = stdW,
+                stdBlack = stdB,
+                gradWhite = gradW,
+                gradBlack = gradB,
+                lumCorr = lumCorr,
+                gradCos = gradCos
+            )
+        }
+
+        val rejectedScore = (0.04f + 0.07f * minOf(carrierRatio, 1f) * (1.0 - abs(gradCos)).toFloat().coerceIn(0f, 1f))
+            .coerceIn(0f, 0.11f)
+        return PhantomTankMetrics(
+            isPhantomTank = false,
+            confidence = rejectedScore,
+            carrierBlockRatio = carrierRatio,
+            stdWhite = stdW,
+            stdBlack = stdB,
+            gradWhite = gradW,
+            gradBlack = gradB,
+            lumCorr = lumCorr,
+            gradCos = gradCos
+        )
     }
 
     private inline fun <T> Bitmap.useBitmap(block: (Bitmap) -> T): T {

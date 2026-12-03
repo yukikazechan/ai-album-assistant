@@ -471,4 +471,187 @@ class V304FixesTest {
         assertFalse(com.example.albumassistant.ui.screens.settings.SettingsUiState().posterIncludeAlist)
         assertFalse(com.example.albumassistant.ui.screens.search.SearchUiState().posterIncludeAlist)
     }
+
+    @Test
+    fun phantomTankDetector_rejectsOpaqueStickerAndMonochromeTransparentImages() {
+        val w = 64
+        val h = 64
+        fun argb(a: Int, r: Int, g: Int, b: Int): Int =
+            ((a and 0xFF) shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+        // 1. 普通实心贴纸抠图：内部完全不透明、外部完全透明、边缘 1px 半透明抗锯齿
+        val sticker = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            when {
+                x in 16..47 && y in 16..47 -> argb(255, (x * 4) % 255, (y * 5) % 255, 180)
+                x in 15..48 && y in 15..48 -> argb(128, 120, 140, 160)
+                else -> argb(0, 0, 0, 0)
+            }
+        }
+        assertFalse(
+            "Ordinary cutout PNG sticker must NOT be flagged as Mirage Tank",
+            com.example.albumassistant.data.service.PhantomTankDetector.analyzePhantomTankPixels(sticker, w, h).isPhantomTank
+        )
+
+        // 2. 均匀半透明单图 (alpha=128)
+        val translucentSingle = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            val v = (((x * 13) xor (y * 7)) and 0xFF)
+            argb(128, v, (v * 3) % 255, 255 - v)
+        }
+        assertFalse(
+            "Single semi-transparent image must NOT be flagged (high +corr/+gradCos)",
+            com.example.albumassistant.data.service.PhantomTankDetector.analyzePhantomTankPixels(translucentSingle, w, h).isPhantomTank
+        )
+
+        // 3. 黑色阴影 / 白色光晕 / 纯灰变透明轮廓 (|lumCorr| == 1 / |gradCos| == 1)
+        val blackShadow = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            argb(30 + ((x * 5 + y * 3) % 180), 0, 0, 0)
+        }
+        assertFalse(
+            "Black drop shadow must NOT be flagged",
+            com.example.albumassistant.data.service.PhantomTankDetector.analyzePhantomTankPixels(blackShadow, w, h).isPhantomTank
+        )
+
+        val monoGray = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            argb(40 + (((x * 9) xor (y * 11)) % 180), 128, 128, 128)
+        }
+        assertFalse(
+            "Monochrome gray with varying alpha must NOT be flagged (|corr|==1)",
+            com.example.albumassistant.data.service.PhantomTankDetector.analyzePhantomTankPixels(monoGray, w, h).isPhantomTank
+        )
+    }
+
+    @Test
+    fun phantomTankDetector_detectsAlphaBlendedAndCheckerboardMirageTanks() {
+        val w = 64
+        val h = 64
+        fun argb(a: Int, r: Int, g: Int, b: Int): Int =
+            ((a and 0xFF) shl 24) or ((r and 0xFF) shl 16) or ((g and 0xFF) shl 8) or (b and 0xFF)
+
+        // 1. 经典连续混合幻影坦克：W 为水平条纹亮图 (160..248)，B 为垂直高频棋盘文字暗图 (10..95)
+        val alphaTank = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            val lumW = if ((y / 4) % 2 == 0) 244.0 else 162.0
+            val lumB = if ((x / 4) % 2 == 0) 92.0 else 14.0
+            val a = (255.0 - (lumW - lumB)).coerceIn(1.0, 254.0)
+            val c = ((lumB * 255.0) / a).toInt().coerceIn(0, 255)
+            argb(a.toInt().coerceIn(1, 254), c, c, c)
+        }
+        val alphaMetrics = com.example.albumassistant.data.service.PhantomTankDetector.analyzePhantomTankPixels(alphaTank, w, h)
+        assertTrue("Continuous alpha Mirage Tank should be detected: $alphaMetrics", alphaMetrics.isPhantomTank)
+        assertTrue(alphaMetrics.confidence >= 0.50f)
+
+        // 2. 棋盘格像素交替型幻影坦克：偶像素存表图 (rgb=0, alpha=255-W)，奇像素存里图 (rgb=255, alpha=B)
+        val checkerTank = IntArray(w * h) { idx ->
+            val x = idx % w
+            val y = idx / w
+            if (((x + y) and 1) == 0) {
+                val wVal = if ((y / 4) % 2 == 0) 235 else 130
+                argb(255 - wVal, 0, 0, 0)
+            } else {
+                val bVal = if ((x / 4) % 2 == 0) 140 else 25
+                argb(bVal, 255, 255, 255)
+            }
+        }
+        val checkerMetrics = com.example.albumassistant.data.service.PhantomTankDetector.analyzePhantomTankPixels(checkerTank, w, h)
+        assertTrue("Checkerboard Mirage Tank should be detected: $checkerMetrics", checkerMetrics.isPhantomTank)
+    }
+
+    @Test
+    fun timelineMonthIndex_includesMultiYearEntriesBeyondFirstPage() {
+        val epochs = mutableListOf<Long>()
+        val cal = java.util.Calendar.getInstance()
+        cal.set(2026, java.util.Calendar.NOVEMBER, 10, 12, 0, 0)
+        repeat(300) { epochs.add(cal.timeInMillis) }
+        cal.set(2025, java.util.Calendar.AUGUST, 5, 12, 0, 0)
+        repeat(15) { epochs.add(cal.timeInMillis) }
+        cal.set(2024, java.util.Calendar.JANUARY, 2, 12, 0, 0)
+        repeat(5) { epochs.add(cal.timeInMillis) }
+        epochs.add(0L)
+
+        val index = com.example.albumassistant.domain.model.buildTimelineMonthIndexFromEpochMs(epochs, isEnglish = false)
+        assertEquals(4, index.size)
+        assertEquals("2026-11", index[0].key)
+        assertEquals(300, index[0].count)
+        assertEquals("2025-08", index[1].key)
+        assertEquals(15, index[1].count)
+        assertEquals("2024-01", index[2].key)
+        assertEquals(5, index[2].count)
+        assertEquals("0000-00", index[3].key)
+        assertEquals(1, index[3].count)
+        assertEquals(321, index.sumOf { it.count })
+    }
+
+    @Test
+    fun recoveryDirectory_andOneDriveSyncBadgesBehaveAccurately() {
+        assertTrue(PrivacyVaultService.isInternalRecoveryDirName("AIAlbumRecovered"))
+        assertTrue(PrivacyVaultService.isInternalRecoveryDirName("aialbumrestored"))
+        assertFalse(PrivacyVaultService.isInternalRecoveryDirName("Screenshots"))
+
+        assertTrue(com.example.albumassistant.data.service.AlistAutoSyncService.isInternalRecoveryPath("/storage/emulated/0/Pictures/AIAlbumRecovered/x.png"))
+        assertFalse(com.example.albumassistant.data.service.AlistAutoSyncService.isInternalRecoveryPath("/storage/emulated/0/Pictures/Screenshots/x.png"))
+
+        val cfg = com.example.albumassistant.data.service.AlistSyncConfig(enabled = true)
+        val localSynced = "/storage/emulated/0/Pictures/a.jpg"
+        val localPending = "/storage/emulated/0/Pictures/b.jpg"
+        val localCurrent = "/storage/emulated/0/Pictures/c.jpg"
+        val state = com.example.albumassistant.data.service.AlistSyncRuntimeState(
+            isSyncing = true,
+            currentLocalPath = localCurrent,
+            syncedLocalPaths = setOf(PrivacyVaultService.normalizeMatchPath(localSynced)),
+            pendingLocalPaths = setOf(PrivacyVaultService.normalizeMatchPath(localPending)),
+            syncedRemotePaths = setOf("/backup/a.jpg"),
+            syncedDirPaths = setOf(PrivacyVaultService.normalizeMatchPath("/storage/emulated/0/DCIM/Camera")),
+            pendingDirPaths = setOf(PrivacyVaultService.normalizeMatchPath("/storage/emulated/0/Pictures"))
+        )
+
+        assertEquals(
+            com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCING,
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveFileSyncBadge(localCurrent, true, cfg, state)
+        )
+        assertEquals(
+            com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCED,
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveFileSyncBadge(localSynced, true, cfg, state)
+        )
+        assertEquals(
+            com.example.albumassistant.data.service.CloudSyncBadgeState.PENDING_UPLOAD,
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveFileSyncBadge(localPending, true, cfg, state)
+        )
+        assertEquals(
+            com.example.albumassistant.data.service.CloudSyncBadgeState.CLOUD_ONLY,
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveFileSyncBadge("alist:///backup/remote_only.png", true, cfg, state)
+        )
+        assertEquals(
+            com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCED,
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveFileSyncBadge("alist:///backup/a.jpg", true, cfg, state)
+        )
+        assertEquals(
+            com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCED,
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveFolderSyncBadge("/storage/emulated/0/DCIM/Camera", true, cfg, state)
+        )
+    }
+
+    @Test
+    fun formatBadgeAndRoiTileSnap_produceCleanCompactOutputs() {
+        assertEquals("AVIF", com.example.albumassistant.ui.components.resolveCompactFormatLabel("photo.avif", "/sdcard/photo.avif", ""))
+        assertEquals("JXL", com.example.albumassistant.ui.components.resolveCompactFormatLabel("anim.jxl", "/sdcard/anim.jxl", ""))
+        assertEquals("PNG", com.example.albumassistant.ui.components.resolveCompactFormatLabel("sticker.PNG", "/sdcard/sticker.PNG", ""))
+        assertEquals("JPG", com.example.albumassistant.ui.components.resolveCompactFormatLabel("cam.jpeg", "/sdcard/cam.jpeg", ""))
+        assertEquals("MP4", com.example.albumassistant.ui.components.resolveCompactFormatLabel("clip.mp4", "/sdcard/clip.mp4", ""))
+
+        val tileA = com.example.albumassistant.ui.screens.viewer.snapRoiTileBounds(10.3f, 20.4f, 100.2f, 50.1f)
+        val tileB = com.example.albumassistant.ui.screens.viewer.snapRoiTileBounds(110.5f, 20.4f, 100.0f, 50.1f)
+        // Adjacent tiles share exact integer edge with zero overlap
+        assertEquals(10f, tileA[0])
+        assertEquals(111f, tileA[2])
+        assertEquals(111f, tileB[0])
+    }
 }

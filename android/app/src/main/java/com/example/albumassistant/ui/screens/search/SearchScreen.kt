@@ -2234,16 +2234,8 @@ private fun SearchResultCard(
                     )
             ) {
                 var searchThumbState by remember(effectiveModel) { mutableStateOf(0) } // 0=loading, 1=loaded, 2=error
-                val isJxlSearch = remember(image.name, image.path) {
-                    image.name.endsWith(".jxl", ignoreCase = true) ||
-                        image.path.endsWith(".jxl", ignoreCase = true) ||
-                        image.name.endsWith(".avif", ignoreCase = true) ||
-                        image.path.endsWith(".avif", ignoreCase = true)
-                }
                 if (searchThumbState == 0) {
-                    com.example.albumassistant.ui.components.TileGridLoadingBackdrop(
-                        isJxl = isJxlSearch,
-                        gridCount = 3,
+                    com.example.albumassistant.ui.components.LiquidWaveLoadingBackdrop(
                         modifier = Modifier.clip(MaterialTheme.shapes.medium)
                     )
                 }
@@ -2290,8 +2282,14 @@ private fun SearchResultCard(
                     size = image.size,
                     modified = image.modified
                 )
-                if (!isSelected && searchMediaKind != com.example.albumassistant.data.service.MediaKindBadge.STATIC) {
-                    com.example.albumassistant.ui.components.MediaKindBadgePill(
+                if (!isSelected) {
+                    val searchFormatLabel = com.example.albumassistant.ui.components.resolveCompactFormatLabel(
+                        name = image.name,
+                        path = image.path,
+                        formatHint = image.format
+                    )
+                    com.example.albumassistant.ui.components.MediaFormatBadgePill(
+                        formatLabel = searchFormatLabel,
                         kind = searchMediaKind,
                         compact = true,
                         modifier = Modifier

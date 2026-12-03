@@ -275,8 +275,14 @@ fun AlistAutoSyncCard(
                             .height(5.dp)
                             .clip(RoundedCornerShape(4.dp))
                     )
+                    val directionVerb = when {
+                        runtimeState.syncDirection == "download" && isEnglish -> "Syncing to phone"
+                        runtimeState.syncDirection == "download" -> "正在从云端同步到本机"
+                        isEnglish -> "Uploading"
+                        else -> "正在上传至 AList"
+                    }
                     Text(
-                        text = "正在上传 (${runtimeState.completedInRun}/${runtimeState.totalInRun}) · ${runtimeState.currentFileName}",
+                        text = "$directionVerb (${runtimeState.completedInRun}/${runtimeState.totalInRun}) · ${runtimeState.currentFileName}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                         maxLines = 1,
@@ -549,7 +555,12 @@ fun AlistAutoSyncBottomSheet(
                         ) {
                             Text(
                                 text = if (runtimeState.isSyncing) {
-                                    "正在上传 ${runtimeState.completedInRun}/${runtimeState.totalInRun}：${runtimeState.currentFileName}"
+                                    val prefix = if (runtimeState.syncDirection == "download") {
+                                        if (isEnglish) "Syncing to phone" else "正在同步到本机"
+                                    } else {
+                                        if (isEnglish) "Uploading" else "正在上传"
+                                    }
+                                    "$prefix ${runtimeState.completedInRun}/${runtimeState.totalInRun}：${runtimeState.currentFileName}"
                                 } else {
                                     "当前范围总计 ${runtimeState.localScopeTotalCount} 项 (${AlistAutoSyncService.formatStorageBytes(runtimeState.localScopeTotalBytes)})"
                                 },
@@ -983,6 +994,7 @@ fun AlistAutoSyncBottomSheet(
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     runtimeState.recentLogs.take(8).forEach { log ->
                         val isFail = log.status == "failed"
+                        val isDownload = log.status == "downloaded"
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = if (isFail) {
@@ -1000,9 +1012,17 @@ fun AlistAutoSyncBottomSheet(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (isFail) Icons.Default.ErrorOutline else Icons.Default.CheckCircle,
+                                    imageVector = when {
+                                        isFail -> Icons.Default.ErrorOutline
+                                        isDownload -> Icons.Default.CloudDownload
+                                        else -> Icons.Default.CheckCircle
+                                    },
                                     contentDescription = null,
-                                    tint = if (isFail) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                    tint = when {
+                                        isFail -> MaterialTheme.colorScheme.error
+                                        isDownload -> androidx.compose.ui.graphics.Color(0xFF0284C7)
+                                        else -> androidx.compose.ui.graphics.Color(0xFF16A34A)
+                                    },
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Column(modifier = Modifier.weight(1f)) {

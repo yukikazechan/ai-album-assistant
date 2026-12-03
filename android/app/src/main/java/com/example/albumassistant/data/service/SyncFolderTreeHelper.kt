@@ -26,7 +26,9 @@ data class SyncFolderNode(
 internal object SyncFolderTreeHelper {
 
     private val MULTI_SLASH_REGEX = Regex("/{2,}")
-    private val IGNORED_SYSTEM_DIRS = setOf("android", "cache", "temp", "thumbnails", "obb")
+    private val IGNORED_SYSTEM_DIRS = setOf(
+        "android", "cache", "temp", "thumbnails", "obb", "aialbumrecovered", "aialbumrestored"
+    )
 
     fun normalizePath(path: String): String {
         val replaced = path.trim().replace('\\', '/').replace(MULTI_SLASH_REGEX, "/")

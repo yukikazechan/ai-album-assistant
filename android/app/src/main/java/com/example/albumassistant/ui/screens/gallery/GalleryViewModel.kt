@@ -112,7 +112,8 @@ data class GalleryUiState(
     val showFolderConvertSheet: Boolean = false,
     val batchConvertSelectedPaths: List<String> = emptyList(),
     val isBatchConvertingFolder: Boolean = false,
-    val batchConvertProgressText: String? = null
+    val batchConvertProgressText: String? = null,
+    val timelineMonthIndex: List<com.example.albumassistant.domain.model.TimelineMonthIndexItem> = emptyList()
 ) {
     val selectedCount: Int get() = selectedIds.size + selectedFolderPaths.size
     val hasSelection: Boolean get() = selectedIds.isNotEmpty() || selectedFolderPaths.isNotEmpty()
@@ -127,8 +128,12 @@ class GalleryViewModel @Inject constructor(
     private val taskRepository: TaskRepository,
     private val configRepository: ConfigRepository,
     private val imageTransformService: com.example.albumassistant.data.service.ImageTransformService,
-    private val privacyVaultService: com.example.albumassistant.data.service.PrivacyVaultService
+    private val privacyVaultService: com.example.albumassistant.data.service.PrivacyVaultService,
+    private val alistAutoSyncService: com.example.albumassistant.data.service.AlistAutoSyncService
 ) : ViewModel() {
+
+    val alistSyncConfig = alistAutoSyncService.configFlow
+    val alistSyncState = alistAutoSyncService.stateFlow
     
     private val _uiState = MutableStateFlow(GalleryUiState())
     val uiState: StateFlow<GalleryUiState> = _uiState.asStateFlow()
@@ -146,6 +151,38 @@ class GalleryViewModel @Inject constructor(
         loadRootFolder()
         observeActiveTasks()
         observeMediaMutations()
+        observeAlistSyncEvents()
+    }
+
+    private fun observeAlistSyncEvents() {
+        viewModelScope.launch {
+            alistAutoSyncService.syncEvents.collect { eventMsg ->
+                if (eventMsg.isNotBlank()) {
+                    _uiState.update { it.copy(message = eventMsg) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            alistAutoSyncService.mediaDownloadedEvents.collect {
+                if (hasCompletedInitialLoad) {
+                    refresh(silent = true)
+                }
+            }
+        }
+    }
+
+    fun triggerAlistSyncNow() {
+        alistAutoSyncService.syncNow(manual = true)
+    }
+
+    fun triggerAlistPullFromCloud() {
+        viewModelScope.launch {
+            alistAutoSyncService.syncBackFromCloud()
+        }
+    }
+
+    fun stopAlistSync() {
+        alistAutoSyncService.stopSync()
     }
 
     private fun observeMediaMutations() {
@@ -413,7 +450,8 @@ class GalleryViewModel @Inject constructor(
                         page = contents.page,
                         hasMore = contents.images.size < contents.totalCount,
                         currentPath = path,
-                        scrollToImageName = scrollToImage
+                        scrollToImageName = scrollToImage,
+                        timelineMonthIndex = contents.timelineMonthIndex
                     )
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -493,7 +531,95 @@ class GalleryViewModel @Inject constructor(
             }
         }
     }
-    
+
+    /**
+     * 按时间轴快速跳转月份自动预取后续分页，确保 2025 / 更早年份月份可一步精准到达。
+     */
+    suspend fun ensureTimelineMonthLoaded(targetMonthKey: String): Boolean {
+        if (targetMonthKey.isBlank()) return false
+        val cal = java.util.Calendar.getInstance()
+        fun containsMonth(images: List<ImageAsset>): Boolean {
+            return images.any { img ->
+                val epoch = com.example.albumassistant.domain.model.parseTimelineEpochMs(img.modified)
+                val key = if (epoch <= 0L) {
+                    "0000-00"
+                } else {
+                    cal.timeInMillis = epoch
+                    String.format(
+                        java.util.Locale.US,
+                        "%04d-%02d",
+                        cal.get(java.util.Calendar.YEAR),
+                        cal.get(java.util.Calendar.MONTH) + 1
+                    )
+                }
+                key == targetMonthKey || key.startsWith(targetMonthKey)
+            }
+        }
+
+        val initial = _uiState.value
+        if (containsMonth(initial.images)) return true
+        if (!initial.hasMore) return false
+
+        loadMoreJob?.cancel()
+        val requestToken = navigationGeneration.get()
+        val expectedPath = initial.currentPath
+        var safetyIterations = 0
+        while (safetyIterations < 40) {
+            safetyIterations++
+            val state = _uiState.value
+            if (requestToken != navigationGeneration.get() || state.currentPath != expectedPath) return false
+            if (containsMonth(state.images)) return true
+            if (!state.hasMore) return false
+
+            val flatLocalStream = shouldUseFlatLocalStream(
+                path = state.currentPath,
+                viewMode = state.viewMode,
+                includeSubfolders = state.includeSubfoldersInFolder
+            )
+            val nextPage = state.page + 1
+            _uiState.update { it.copy(isLoadingMore = true) }
+            val contents = try {
+                when {
+                    state.currentPath == FAVORITE_IMAGES_PATH ->
+                        fileRepository.listFavoriteImages(favoritePaths = state.favoriteImages, page = nextPage, pageSize = 50)
+                    flatLocalStream ->
+                        fileRepository.listFlattenedMedia(scopePath = state.currentPath, page = nextPage, pageSize = 240, forceRefresh = false)
+                    else ->
+                        fileRepository.listFolder(state.currentPath, page = nextPage, pageSize = 60)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _uiState.update { it.copy(isLoadingMore = false) }
+                return false
+            }
+
+            if (requestToken != navigationGeneration.get() || _uiState.value.currentPath != expectedPath) {
+                _uiState.update { it.copy(isLoadingMore = false) }
+                return false
+            }
+            if (contents.images.isEmpty()) {
+                _uiState.update { it.copy(isLoadingMore = false, hasMore = false) }
+                return containsMonth(_uiState.value.images)
+            }
+            var foundNow = false
+            _uiState.update { cur ->
+                val existingIds = cur.images.asSequence().map { it.path }.toHashSet()
+                val appended = cur.images + contents.images.filter { it.path !in existingIds }
+                val finalImages = if (flatLocalStream) appended else sortImages(appended, cur.sortBy, cur.sortOrder)
+                foundNow = containsMonth(finalImages)
+                cur.copy(
+                    isLoadingMore = false,
+                    images = finalImages,
+                    page = nextPage,
+                    hasMore = if (contents.pageSize <= 0) false else finalImages.size < contents.totalCount
+                )
+            }
+            if (foundNow) return true
+        }
+        return containsMonth(_uiState.value.images)
+    }
+
     /**
      * 返回上级目录
      */
@@ -598,7 +724,8 @@ class GalleryViewModel @Inject constructor(
                         folders = if (flatLocalStream) emptyList() else contents.folders,
                         images = orderedImages,
                         page = computedPage,
-                        hasMore = if (contents.pageSize <= 0) false else orderedImages.size < contents.totalCount
+                        hasMore = if (contents.pageSize <= 0) false else orderedImages.size < contents.totalCount,
+                        timelineMonthIndex = if (contents.timelineMonthIndex.isNotEmpty()) contents.timelineMonthIndex else state.timelineMonthIndex
                     )
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {

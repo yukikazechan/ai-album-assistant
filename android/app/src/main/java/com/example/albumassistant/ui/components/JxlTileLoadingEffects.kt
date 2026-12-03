@@ -15,13 +15,19 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -594,6 +600,261 @@ fun MediaKindBadgePill(
                 softWrap = false
             )
         }
+    }
+}
+
+/**
+ * 解析紧凑格式小标签文本（如 JPG / PNG / AVIF / JXL / WEBP / MP4），自动剥离 `.vault` 后缀并统一别名。
+ */
+fun resolveCompactFormatLabel(name: String, path: String, formatHint: String = ""): String {
+    val extFromPath = com.example.albumassistant.data.service.NativeImageDecodeGuard.effectiveMediaExtension(
+        name.ifBlank { path }
+    ).ifBlank {
+        com.example.albumassistant.data.service.NativeImageDecodeGuard.effectiveMediaExtension(path)
+    }
+    val raw = extFromPath.ifBlank { formatHint }.trim().trimStart('.').uppercase(java.util.Locale.ROOT)
+    if (raw.isBlank()) return ""
+    return when (raw) {
+        "JPEG" -> "JPG"
+        "HEIF" -> "HEIC"
+        "TIFF" -> "TIF"
+        "APNG" -> "PNG"
+        else -> raw.take(4)
+    }
+}
+
+/**
+ * 统一的缩略图右上角格式小标签：
+ * - 视频：`▶ MP4 / ▶ MOV`
+ * - 动图：`◎ GIF / ◎ JXL / ◎ AVIF / ◎ WEBP`
+ * - 静态图：`AVIF / JXL / PNG / WEBP / JPG / HEIC`（高对比微缩玻璃胶囊，不遮挡主体）
+ */
+@Composable
+fun MediaFormatBadgePill(
+    formatLabel: String,
+    kind: MediaKindBadge,
+    modifier: Modifier = Modifier,
+    compact: Boolean = true
+) {
+    val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
+    if (kind == MediaKindBadge.STATIC) {
+        if (formatLabel.isBlank()) return
+        val accentTint = when (formatLabel) {
+            "AVIF" -> Color(0xFF7DD3FC)
+            "JXL" -> Color(0xFFC4B5FD)
+            "PNG" -> Color(0xFF6EE7B7)
+            "WEBP" -> Color(0xFFFCD34D)
+            "HEIC" -> Color(0xFFFDA4AF)
+            else -> Color.White.copy(alpha = 0.94f)
+        }
+        val borderTint = when (formatLabel) {
+            "AVIF" -> Color(0x557DD3FC)
+            "JXL" -> Color(0x55C4B5FD)
+            "PNG" -> Color(0x556EE7B7)
+            "WEBP" -> Color(0x55FCD34D)
+            "HEIC" -> Color(0x55FDA4AF)
+            else -> Color.White.copy(alpha = 0.24f)
+        }
+        Surface(
+            modifier = modifier,
+            shape = RoundedCornerShape(if (compact) 5.dp else 6.dp),
+            color = Color(0xA60F172A),
+            border = BorderStroke(0.55.dp, borderTint)
+        ) {
+            Text(
+                text = formatLabel,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = if (compact) 8.5.sp else 10.sp,
+                    lineHeight = if (compact) 10.5.sp else 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.2.sp
+                ),
+                color = accentTint,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(
+                    horizontal = if (compact) 4.5.dp else 6.dp,
+                    vertical = if (compact) 1.5.dp else 2.5.dp
+                )
+            )
+        }
+        return
+    }
+
+    val isVideo = kind.isVideo
+    val textLabel = formatLabel.ifBlank {
+        val raw = kind.badgeLabel(isEn)
+        if (raw.contains('·')) raw.substringBefore('·').trim() else raw
+    }
+    if (textLabel.isBlank()) return
+
+    val bgColor = if (isVideo) Color(0xB80C0E14) else Color(0xC2141926)
+    val borderColor = if (isVideo) Color.White.copy(alpha = 0.26f) else Color(0x7093C5FD)
+
+    Surface(
+        modifier = modifier,
+        shape = CircleShape,
+        color = bgColor,
+        border = BorderStroke(0.6.dp, borderColor)
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                horizontal = if (compact) 5.dp else 7.5.dp,
+                vertical = if (compact) 1.5.dp else 2.5.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 3.5.dp)
+        ) {
+            if (isVideo) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(if (compact) 10.5.dp else 12.5.dp)
+                )
+            } else {
+                Canvas(modifier = Modifier.size(if (compact) 8.5.dp else 10.dp)) {
+                    val r = size.minDimension * 0.5f
+                    drawCircle(
+                        color = Color(0xFF93C5FD),
+                        radius = r * 0.42f,
+                        center = Offset(size.width * 0.62f, size.height * 0.5f)
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.85f),
+                        radius = r * 0.72f,
+                        center = Offset(size.width * 0.42f, size.height * 0.5f),
+                        style = Stroke(width = 1.1.dp.toPx())
+                    )
+                }
+            }
+            Text(
+                text = textLabel,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = if (compact) 8.8.sp else 10.5.sp,
+                    lineHeight = if (compact) 11.sp else 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = Color.White,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    }
+}
+
+/**
+ * 仿 OneDrive 四态云同步图标徽章：
+ * - `CLOUD_ONLY`：仅云端（蓝色镂空云）
+ * - `SYNCING`：同步中（旋转同步箭头）
+ * - `SYNCED`：已与云端同步一致（绿色对勾）
+ * - `PENDING_UPLOAD`：在同步作用域内待上传（琥珀云上传）
+ */
+@Composable
+fun CloudSyncStatusBadge(
+    state: com.example.albumassistant.data.service.CloudSyncBadgeState,
+    modifier: Modifier = Modifier,
+    showText: Boolean = false,
+    compact: Boolean = true,
+    onDarkMedia: Boolean = false
+) {
+    if (state == com.example.albumassistant.data.service.CloudSyncBadgeState.NONE) return
+    val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
+    val tintColor = when (state) {
+        com.example.albumassistant.data.service.CloudSyncBadgeState.CLOUD_ONLY ->
+            if (onDarkMedia) Color(0xFF38BDF8) else Color(0xFF0284C7)
+        com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCING ->
+            MaterialTheme.colorScheme.primary
+        com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCED ->
+            if (onDarkMedia) Color(0xFF4ADE80) else Color(0xFF16A34A)
+        com.example.albumassistant.data.service.CloudSyncBadgeState.PENDING_UPLOAD ->
+            if (onDarkMedia) Color(0xFFFBBF24) else Color(0xFFF59E0B)
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val icon = when (state) {
+        com.example.albumassistant.data.service.CloudSyncBadgeState.CLOUD_ONLY -> Icons.Default.CloudQueue
+        com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCING -> Icons.Default.Sync
+        com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCED -> Icons.Default.CheckCircle
+        com.example.albumassistant.data.service.CloudSyncBadgeState.PENDING_UPLOAD -> Icons.Default.CloudUpload
+        else -> Icons.Default.CloudQueue
+    }
+    val rotationDeg = if (state == com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCING) {
+        val inf = rememberInfiniteTransition(label = "sync_spin")
+        val deg by inf.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)),
+            label = "sync_deg"
+        )
+        deg
+    } else 0f
+
+    if (onDarkMedia) {
+        Surface(
+            modifier = modifier.size(if (compact) 17.dp else 20.dp),
+            shape = CircleShape,
+            color = Color(0xB20F172A),
+            border = BorderStroke(0.5.dp, tintColor.copy(alpha = 0.55f))
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tintColor,
+                    modifier = Modifier
+                        .size(if (compact) 11.dp else 13.dp)
+                        .graphicsLayer { if (rotationDeg != 0f) rotationZ = rotationDeg }
+                )
+            }
+        }
+        return
+    }
+
+    if (showText) {
+        val label = when (state) {
+            com.example.albumassistant.data.service.CloudSyncBadgeState.CLOUD_ONLY -> if (isEn) "Cloud" else "仅云端"
+            com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCING -> if (isEn) "Syncing" else "同步中"
+            com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCED -> if (isEn) "Synced" else "已同步"
+            com.example.albumassistant.data.service.CloudSyncBadgeState.PENDING_UPLOAD -> if (isEn) "Pending" else "待同步"
+            else -> ""
+        }
+        Surface(
+            modifier = modifier,
+            shape = CircleShape,
+            color = tintColor.copy(alpha = 0.12f),
+            border = BorderStroke(0.6.dp, tintColor.copy(alpha = 0.35f))
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = tintColor,
+                    modifier = Modifier
+                        .size(12.dp)
+                        .graphicsLayer { if (rotationDeg != 0f) rotationZ = rotationDeg }
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tintColor,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+    } else {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tintColor,
+            modifier = modifier
+                .size(if (compact) 14.dp else 16.dp)
+                .graphicsLayer { if (rotationDeg != 0f) rotationZ = rotationDeg }
+        )
     }
 }
 

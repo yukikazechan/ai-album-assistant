@@ -322,7 +322,8 @@ class FileRepository @Inject constructor(
             images = assets,
             totalCount = totalCount,
             page = page,
-            pageSize = pageSize
+            pageSize = pageSize,
+            timelineMonthIndex = if (page <= 1) buildTimelineMonthIndexFromEpochMs(allEntries.map { it.modifiedMs }) else emptyList()
         )
     }
 
@@ -439,8 +440,17 @@ class FileRepository @Inject constructor(
             localFileService.listDirectory(path)
         }
         
-        // 分离文件夹和图片
-        val folderList = files.filter { it.isDirectory }.map { file ->
+        // 分离文件夹和图片（过滤空的内部恢复幽灵目录，但若用户确实存放有照片则绝不隐藏或删除）
+        val folderList = files.filter { file ->
+            if (!file.isDirectory) return@filter false
+            if (PrivacyVaultService.isInternalRecoveryDirName(file.name)) {
+                val hasVisibleMedia = java.io.File(file.path).listFiles()?.any { child ->
+                    child.isFile && isImage(child.name)
+                } == true
+                return@filter hasVisibleMedia
+            }
+            true
+        }.map { file ->
             FolderNode(
                 name = file.name,
                 path = file.path,
@@ -503,7 +513,8 @@ class FileRepository @Inject constructor(
             images = pagedImages,
             totalCount = totalImages,
             page = targetPage,
-            pageSize = pageSize
+            pageSize = pageSize,
+            timelineMonthIndex = if (targetPage <= 1) buildTimelineMonthIndexFromEpochMs(allImages.map { it.modified }) else emptyList()
         )
 
     }
@@ -551,7 +562,8 @@ class FileRepository @Inject constructor(
             images = pagedImages,
             totalCount = totalImages,
             page = page,
-            pageSize = pageSize
+            pageSize = pageSize,
+            timelineMonthIndex = if (page <= 1) buildTimelineMonthIndex(allImages) else emptyList()
         )
     }
     
@@ -664,7 +676,8 @@ class FileRepository @Inject constructor(
             images = pagedImages,
             totalCount = totalImages,
             page = targetPage,
-            pageSize = pageSize
+            pageSize = pageSize,
+            timelineMonthIndex = if (targetPage <= 1) buildTimelineMonthIndexFromModified(allImages.map { it.modified }) else emptyList()
         )
     }
     

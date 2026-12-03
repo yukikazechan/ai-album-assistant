@@ -27,8 +27,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -225,12 +228,25 @@ data class LocalAlbumSyncFolder(
 )
 
 /**
+ * 仿 OneDrive 媒体/文件夹云同步四态角标
+ */
+enum class CloudSyncBadgeState {
+    NONE,
+    CLOUD_ONLY,      // 仅在 AList 云端（蓝色镂空云）
+    SYNCING,         // 正在上传或拉回（旋转同步箭头）
+    SYNCED,          // 已与 AList 云端同步一致（绿色对勾）
+    PENDING_UPLOAD   // 位于自动备份范围内等待上传（待传云标）
+}
+
+/**
  * AList 自动云同步实时运行状态与手机同步空间占用统计
  */
 data class AlistSyncRuntimeState(
     val isSyncing: Boolean = false,
     val isScanningLocal: Boolean = false,
+    val syncDirection: String = "idle", // idle, upload, download
     val currentFileName: String = "",
+    val currentLocalPath: String = "",
     val completedInRun: Int = 0,
     val totalInRun: Int = 0,
     val uploadedBytesInRun: Long = 0L,
@@ -247,7 +263,12 @@ data class AlistSyncRuntimeState(
     val isMeasuringRemote: Boolean = false,
     val lastSyncAtMs: Long = 0L,
     val lastStatusText: String = "",
-    val recentLogs: List<AlistSyncLogEntry> = emptyList()
+    val recentLogs: List<AlistSyncLogEntry> = emptyList(),
+    val syncedLocalPaths: Set<String> = emptySet(),
+    val syncedRemotePaths: Set<String> = emptySet(),
+    val pendingLocalPaths: Set<String> = emptySet(),
+    val syncedDirPaths: Set<String> = emptySet(),
+    val pendingDirPaths: Set<String> = emptySet()
 )
 
 /**
@@ -423,6 +444,86 @@ class AlistAutoSyncService @Inject constructor(
             }
         }
 
+        fun isInternalRecoveryPath(path: String): Boolean {
+            if (path.isBlank()) return false
+            return path.replace('\\', '/')
+                .split('/')
+                .any { PrivacyVaultService.isInternalRecoveryDirName(it) }
+        }
+
+        internal fun extractAncestorDirs(filePath: String): List<String> {
+            val norm = PrivacyVaultService.normalizeMatchPath(filePath)
+            val parent = norm.substringBeforeLast('/', "")
+            if (parent.isEmpty()) return emptyList()
+            val dirs = ArrayList<String>(4)
+            var cur = parent
+            while (cur.length > 1) {
+                dirs.add(cur)
+                if (cur == "/storage/emulated/0" || cur == "/sdcard" || cur == "/storage/self/primary") {
+                    break
+                }
+                val next = cur.substringBeforeLast('/', "")
+                if (next.isEmpty() || next == cur) break
+                cur = next
+            }
+            return dirs
+        }
+
+        fun resolveFileSyncBadge(
+            path: String,
+            isAlistSourceEnabled: Boolean,
+            config: AlistSyncConfig,
+            state: AlistSyncRuntimeState
+        ): CloudSyncBadgeState {
+            if (!isAlistSourceEnabled || path.isBlank()) return CloudSyncBadgeState.NONE
+            val normLower = PrivacyVaultService.normalizeMatchPath(path)
+            if (state.isSyncing && state.currentLocalPath.isNotEmpty() &&
+                PrivacyVaultService.normalizeMatchPath(state.currentLocalPath) == normLower
+            ) {
+                return CloudSyncBadgeState.SYNCING
+            }
+            if (path.startsWith("alist://", ignoreCase = true)) {
+                val remoteNorm = normalizeRemotePath(path).lowercase(Locale.ROOT)
+                return if (remoteNorm in state.syncedRemotePaths) {
+                    CloudSyncBadgeState.SYNCED
+                } else {
+                    CloudSyncBadgeState.CLOUD_ONLY
+                }
+            }
+            if (!config.enabled) return CloudSyncBadgeState.NONE
+            if (normLower in state.pendingLocalPaths) return CloudSyncBadgeState.PENDING_UPLOAD
+            if (normLower in state.syncedLocalPaths) return CloudSyncBadgeState.SYNCED
+            return CloudSyncBadgeState.NONE
+        }
+
+        fun resolveFolderSyncBadge(
+            folderPath: String,
+            isAlistSourceEnabled: Boolean,
+            config: AlistSyncConfig,
+            state: AlistSyncRuntimeState
+        ): CloudSyncBadgeState {
+            if (!isAlistSourceEnabled || folderPath.isBlank()) return CloudSyncBadgeState.NONE
+            if (folderPath.startsWith("alist://", ignoreCase = true)) {
+                if (folderPath == "alist://") return CloudSyncBadgeState.CLOUD_ONLY
+                val remoteNorm = normalizeRemotePath(folderPath).lowercase(Locale.ROOT)
+                val hasSyncedChild = state.syncedRemotePaths.any { it.startsWith("$remoteNorm/") }
+                return if (hasSyncedChild) CloudSyncBadgeState.SYNCED else CloudSyncBadgeState.CLOUD_ONLY
+            }
+            if (!config.enabled) return CloudSyncBadgeState.NONE
+            val normLower = PrivacyVaultService.normalizeMatchPath(folderPath)
+            if (state.isSyncing && state.currentLocalPath.isNotEmpty() &&
+                SyncFolderTreeHelper.isSameOrDescendantPath(
+                    PrivacyVaultService.normalizeMatchPath(state.currentLocalPath),
+                    normLower
+                )
+            ) {
+                return CloudSyncBadgeState.SYNCING
+            }
+            if (normLower in state.pendingDirPaths) return CloudSyncBadgeState.PENDING_UPLOAD
+            if (normLower in state.syncedDirPaths) return CloudSyncBadgeState.SYNCED
+            return CloudSyncBadgeState.NONE
+        }
+
         fun formatStorageBytes(bytes: Long): String {
             val safe = bytes.coerceAtLeast(0L)
             return when {
@@ -449,6 +550,12 @@ class AlistAutoSyncService @Inject constructor(
     private val _stateFlow = MutableStateFlow(loadInitialRuntimeState())
     val stateFlow: StateFlow<AlistSyncRuntimeState> = _stateFlow.asStateFlow()
 
+    private val _syncEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val syncEvents: SharedFlow<String> = _syncEvents.asSharedFlow()
+
+    private val _mediaDownloadedEvents = MutableSharedFlow<Set<String>>(extraBufferCapacity = 8)
+    val mediaDownloadedEvents: SharedFlow<Set<String>> = _mediaDownloadedEvents.asSharedFlow()
+
     @Volatile
     private var ledgerCache: MutableMap<String, AlistSyncedFileRecord> = LinkedHashMap()
 
@@ -467,10 +574,14 @@ class AlistAutoSyncService @Inject constructor(
         val loaded = loadLedgerInternal()
         ledgerCache = loaded
         val (syncedCount, syncedBytes) = summarizeLedger(loaded)
+        val (syncedLocal, syncedRemote, syncedDirs) = buildLedgerIndexSets(loaded)
         _stateFlow.update {
             it.copy(
                 syncedCount = syncedCount,
-                syncedBytes = syncedBytes
+                syncedBytes = syncedBytes,
+                syncedLocalPaths = syncedLocal,
+                syncedRemotePaths = syncedRemote,
+                syncedDirPaths = syncedDirs
             )
         }
     }
@@ -542,6 +653,26 @@ class AlistAutoSyncService @Inject constructor(
         return count to bytes
     }
 
+    private fun buildLedgerIndexSets(
+        map: Map<String, AlistSyncedFileRecord>
+    ): Triple<Set<String>, Set<String>, Set<String>> {
+        val localSet = HashSet<String>(map.size)
+        val remoteSet = HashSet<String>(map.size)
+        val dirSet = HashSet<String>()
+        for (rec in map.values) {
+            val normLocal = PrivacyVaultService.normalizeMatchPath(rec.localPath)
+            if (normLocal.isNotEmpty()) {
+                localSet.add(normLocal)
+                dirSet.addAll(extractAncestorDirs(normLocal))
+            }
+            val normRemote = normalizeRemotePath(rec.remotePath).lowercase(Locale.ROOT)
+            if (normRemote.isNotEmpty()) {
+                remoteSet.add(normRemote)
+            }
+        }
+        return Triple(localSet, remoteSet, dirSet)
+    }
+
     fun currentConfig(): AlistSyncConfig = _configFlow.value
 
     fun setAlistSourceActive(enabled: Boolean) {
@@ -553,7 +684,9 @@ class AlistAutoSyncService @Inject constructor(
             _stateFlow.update {
                 it.copy(
                     isSyncing = false,
+                    syncDirection = "idle",
                     currentFileName = "",
+                    currentLocalPath = "",
                     lastStatusText = "照片来源已关闭 AList，云同步已暂停"
                 )
             }
@@ -700,9 +833,11 @@ class AlistAutoSyncService @Inject constructor(
     private fun shouldSkipDirectory(dir: File): Boolean {
         val name = dir.name
         if (name.startsWith(".")) return true
+        if (PrivacyVaultService.isInternalRecoveryDirName(name)) return true
         val lower = name.lowercase(Locale.ROOT)
         if (lower == "thumbnails" || lower == ".thumbnails" || lower == "cache" || lower == "temp") return true
         val pathLower = dir.absolutePath.lowercase(Locale.ROOT)
+        if (isInternalRecoveryPath(pathLower)) return true
         if (pathLower.contains("/android/data/") || pathLower.contains("/android/obb/")) return true
         return false
     }
@@ -829,6 +964,8 @@ class AlistAutoSyncService @Inject constructor(
             var pendingBytes = 0L
             var scopeTotalCount = 0
             var scopeTotalBytes = 0L
+            val pendingLocal = HashSet<String>()
+            val pendingDirs = HashSet<String>()
 
             for (f in files) {
                 val len = f.length().coerceAtLeast(0L)
@@ -837,9 +974,15 @@ class AlistAutoSyncService @Inject constructor(
                 if (needsUpload(f.absolutePath, len, f.lastModified(), ledgerSnapshot)) {
                     pendingCount++
                     pendingBytes += len
+                    val normLocal = PrivacyVaultService.normalizeMatchPath(f.absolutePath)
+                    if (normLocal.isNotEmpty()) {
+                        pendingLocal.add(normLocal)
+                        pendingDirs.addAll(extractAncestorDirs(normLocal))
+                    }
                 }
             }
 
+            val (syncedLocal, syncedRemote, syncedDirs) = buildLedgerIndexSets(ledgerSnapshot)
             _stateFlow.update {
                 it.copy(
                     isScanningLocal = false,
@@ -848,7 +991,12 @@ class AlistAutoSyncService @Inject constructor(
                     pendingCount = pendingCount,
                     pendingBytes = pendingBytes,
                     localScopeTotalCount = scopeTotalCount,
-                    localScopeTotalBytes = scopeTotalBytes
+                    localScopeTotalBytes = scopeTotalBytes,
+                    syncedLocalPaths = syncedLocal,
+                    syncedRemotePaths = syncedRemote,
+                    pendingLocalPaths = pendingLocal,
+                    syncedDirPaths = syncedDirs,
+                    pendingDirPaths = pendingDirs
                 )
             }
             _stateFlow.value
@@ -879,7 +1027,9 @@ class AlistAutoSyncService @Inject constructor(
         _stateFlow.update {
             it.copy(
                 isSyncing = false,
+                syncDirection = "idle",
                 currentFileName = "",
+                currentLocalPath = "",
                 lastStatusText = "已手动暂停同步"
             )
         }
@@ -896,6 +1046,9 @@ class AlistAutoSyncService @Inject constructor(
                 syncedBytes = 0L,
                 failedCount = 0,
                 recentLogs = emptyList(),
+                syncedLocalPaths = emptySet(),
+                syncedRemotePaths = emptySet(),
+                syncedDirPaths = emptySet(),
                 lastStatusText = "已清空本机同步账本（云端已备份文件不会被删除）"
             )
         }
@@ -1067,7 +1220,9 @@ class AlistAutoSyncService @Inject constructor(
         _stateFlow.update {
             it.copy(
                 isSyncing = true,
+                syncDirection = "upload",
                 currentFileName = "正在扫描待同步媒体...",
+                currentLocalPath = "",
                 completedInRun = 0,
                 totalInRun = 0,
                 uploadedBytesInRun = 0L,
@@ -1158,6 +1313,7 @@ class AlistAutoSyncService @Inject constructor(
                 _stateFlow.update {
                     it.copy(
                         currentFileName = file.name,
+                        currentLocalPath = file.absolutePath,
                         completedInRun = idx
                     )
                 }
@@ -1320,14 +1476,30 @@ class AlistAutoSyncService @Inject constructor(
                 if (syncedTagCount > 0) append("，同步标签 $syncedTagCount 项")
                 if (failedCount > 0) append("，失败 $failedCount 项")
             }
+            val finalLedgerSnapshot = ledgerMutex.withLock { HashMap(ledgerCache) }
+            val (syncedLocal, syncedRemote, syncedDirs) = buildLedgerIndexSets(finalLedgerSnapshot)
+            val normUploadedPending = pendingFiles
+                .drop((uploadedCount + skippedRemoteCount).coerceAtMost(pendingFiles.size))
+                .mapNotNull { PrivacyVaultService.normalizeMatchPath(it.absolutePath).takeIf { p -> p.isNotEmpty() } }
+                .toSet()
             persistLastStatus(now, summary)
             _stateFlow.update {
                 it.copy(
                     isSyncing = false,
+                    syncDirection = "idle",
                     currentFileName = "",
+                    currentLocalPath = "",
                     lastSyncAtMs = now,
-                    lastStatusText = summary
+                    lastStatusText = summary,
+                    syncedLocalPaths = syncedLocal,
+                    syncedRemotePaths = syncedRemote,
+                    syncedDirPaths = syncedDirs,
+                    pendingLocalPaths = if (failedCount == 0) emptySet() else normUploadedPending,
+                    pendingDirPaths = if (failedCount == 0) emptySet() else it.pendingDirPaths
                 )
+            }
+            if (uploadedCount > 0 || manual) {
+                _syncEvents.tryEmit(summary)
             }
         } catch (ce: CancellationException) {
             ledgerMutex.withLock { saveLedgerInternal(ledgerCache) }
@@ -1335,7 +1507,9 @@ class AlistAutoSyncService @Inject constructor(
             _stateFlow.update {
                 it.copy(
                     isSyncing = false,
+                    syncDirection = "idle",
                     currentFileName = "",
+                    currentLocalPath = "",
                     lastStatusText = reason
                 )
             }
@@ -1347,7 +1521,9 @@ class AlistAutoSyncService @Inject constructor(
             _stateFlow.update {
                 it.copy(
                     isSyncing = false,
+                    syncDirection = "idle",
                     currentFileName = "",
+                    currentLocalPath = "",
                     lastStatusText = msg
                 )
             }
@@ -1526,7 +1702,9 @@ class AlistAutoSyncService @Inject constructor(
             _stateFlow.update {
                 it.copy(
                     isSyncing = true,
+                    syncDirection = "download",
                     currentFileName = "正在读取云端标签与备份清单...",
+                    currentLocalPath = "",
                     completedInRun = 0,
                     totalInRun = 0
                 )
@@ -1547,6 +1725,7 @@ class AlistAutoSyncService @Inject constructor(
             // 1. 先按清单回填本机已存在图片缺失的 AI 标签
             for (entry in entries) {
                 if (!entry.hasLabelData()) continue
+                if (isInternalRecoveryPath(entry.relativePath) || isInternalRecoveryPath(entry.remotePath)) continue
                 val directTarget = resolveLocalRestoreTarget(
                     storageRoot.absolutePath,
                     entry.relativePath,
@@ -1588,7 +1767,11 @@ class AlistAutoSyncService @Inject constructor(
                     val children = r.getOrNull() ?: return
                     for (child in children) {
                         if (child.isDirectory) {
-                            if (!child.name.startsWith(".")) collectRemote(child.path, depth + 1)
+                            if (!child.name.startsWith(".") &&
+                                !PrivacyVaultService.isInternalRecoveryDirName(child.name)
+                            ) {
+                                collectRemote(child.path, depth + 1)
+                            }
                         } else if (!child.name.startsWith(".") && child.name != CLOUD_TAG_MANIFEST_FILE_NAME) {
                             val ext = child.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
                             if (ext in SupportedImageFormats.MEDIA_EXTENSIONS) {
@@ -1601,20 +1784,34 @@ class AlistAutoSyncService @Inject constructor(
                 collectRemote(deviceRoot, 0)
                 val normDevicePrefix = deviceRoot.trimEnd('/') + "/"
                 val ledgerSnapshot = ledgerMutex.withLock { HashMap(ledgerCache) }
+                val vaultOrigPaths = if (syncCfg.skipHiddenVaultFiles) {
+                    privacyVaultService.allVaultOriginalPaths()
+                } else {
+                    emptySet()
+                }
 
                 val missingRemote = remoteFiles.filter { info ->
                     val normPath = normalizeRemotePath(info.path)
+                    if (isInternalRecoveryPath(normPath)) return@filter false
                     val rel = if (normPath.startsWith(normDevicePrefix, ignoreCase = true)) {
                         normPath.substring(normDevicePrefix.length)
                     } else {
                         info.name
                     }
                     val manifestEntry = byRemoteLower[normPath.lowercase(Locale.ROOT)]
+                    if (isInternalRecoveryPath(manifestEntry?.relativePath.orEmpty()) || isInternalRecoveryPath(rel)) {
+                        return@filter false
+                    }
                     val localTarget = resolveLocalRestoreTarget(
                         storageRoot.absolutePath,
                         manifestEntry?.relativePath ?: rel,
                         info.name
                     )
+                    if (localTarget.lowercase(Locale.ROOT) in vaultOrigPaths ||
+                        PrivacyVaultService.normalizeMatchPath(localTarget) in vaultOrigPaths
+                    ) {
+                        return@filter false
+                    }
                     val targetFile = File(localTarget)
                     val trackedElsewhere = ledgerSnapshot.values.any {
                         it.remotePath.equals(normPath, ignoreCase = true) && File(it.localPath).isFile
@@ -1624,6 +1821,7 @@ class AlistAutoSyncService @Inject constructor(
 
                 _stateFlow.update {
                     it.copy(
+                        syncDirection = "download",
                         totalInRun = missingRemote.size,
                         completedInRun = 0
                     )
@@ -1643,7 +1841,14 @@ class AlistAutoSyncService @Inject constructor(
                         manifestEntry?.relativePath ?: rel,
                         info.name
                     )
-                    _stateFlow.update { it.copy(currentFileName = info.name, completedInRun = idx) }
+                    _stateFlow.update {
+                        it.copy(
+                            syncDirection = "download",
+                            currentFileName = info.name,
+                            currentLocalPath = localTarget,
+                            completedInRun = idx
+                        )
+                    }
 
                     var dl = alistService.downloadFile(serverUrl, activeToken, normPath)
                     if (dl.isFailure && AlistService.isAuthError(dl.exceptionOrNull()?.message)) {
@@ -1676,7 +1881,20 @@ class AlistAutoSyncService @Inject constructor(
                     }
                     downloadedCount++
                     downloadedBytes += bytes.size.toLong()
-                    _stateFlow.update { it.copy(completedInRun = idx + 1) }
+                    val logEntry = AlistSyncLogEntry(
+                        timestampMs = System.currentTimeMillis(),
+                        fileName = outFile.name,
+                        remotePath = normPath,
+                        sizeBytes = bytes.size.toLong(),
+                        status = "downloaded",
+                        detail = "已同步回本机 ${outFile.parentFile?.name.orEmpty()}"
+                    )
+                    _stateFlow.update {
+                        it.copy(
+                            completedInRun = idx + 1,
+                            recentLogs = (listOf(logEntry) + it.recentLogs).take(MAX_RECENT_LOGS)
+                        )
+                    }
                 }
 
                 if (downloadedCount > 0) {
@@ -1693,36 +1911,77 @@ class AlistAutoSyncService @Inject constructor(
             }
 
             val msg = buildString {
-                append("云端回传完成：")
+                append("云端同步到本机完成：")
                 if (downloadMissingMedia) {
                     append("拉回 $downloadedCount 项")
                     if (downloadedBytes > 0L) append(" (${formatStorageBytes(downloadedBytes)})")
                     append("，")
                 }
-                append("同步 AI 标签 $restoredTagCount 项")
+                append("补全 AI 标签 $restoredTagCount 项")
             }
-            if (!silent) {
-                persistLastStatus(System.currentTimeMillis(), msg)
-                _stateFlow.update {
-                    it.copy(
+            val now = System.currentTimeMillis()
+            val hasVisibleDelta = downloadedCount > 0 || restoredTagCount > 0
+            if (!silent || hasVisibleDelta) {
+                persistLastStatus(now, msg)
+                val logNote = if (downloadedCount > 0 || restoredTagCount > 0) {
+                    listOf(
+                        AlistSyncLogEntry(
+                            timestampMs = now,
+                            fileName = if (downloadedCount > 0) "云端拉回 $downloadedCount 项" else "AI 标签同步",
+                            remotePath = deviceRoot,
+                            sizeBytes = downloadedBytes,
+                            status = "downloaded",
+                            detail = msg
+                        )
+                    )
+                } else emptyList()
+                val updatedLedger = ledgerMutex.withLock { HashMap(ledgerCache) }
+                val (syncedLocal, syncedRemote, syncedDirs) = buildLedgerIndexSets(updatedLedger)
+                _stateFlow.update { st ->
+                    st.copy(
                         isSyncing = false,
+                        syncDirection = "idle",
                         currentFileName = "",
-                        lastStatusText = msg
+                        currentLocalPath = "",
+                        lastSyncAtMs = now,
+                        lastStatusText = msg,
+                        syncedCount = updatedLedger.size,
+                        syncedBytes = summarizeLedger(updatedLedger).second,
+                        syncedLocalPaths = syncedLocal,
+                        syncedRemotePaths = syncedRemote,
+                        syncedDirPaths = syncedDirs,
+                        recentLogs = if (downloadedCount == 0 && logNote.isNotEmpty()) {
+                            (logNote + st.recentLogs).take(MAX_RECENT_LOGS)
+                        } else st.recentLogs
                     )
                 }
+                _syncEvents.tryEmit(msg)
+            } else {
+                _stateFlow.update {
+                    it.copy(syncDirection = "idle", currentLocalPath = "")
+                }
+            }
+            if (downloadedCount > 0) {
+                _mediaDownloadedEvents.tryEmit(downloadedPathsForScan.toSet())
+                scanPendingStats()
+            } else if (!silent) {
                 scanPendingStats()
             }
             Result.success(msg)
         } catch (e: Exception) {
             Log.w(TAG, "syncBackFromCloud failed", e)
+            val errMsg = "云端同步回本机失败：${e.message ?: "未知错误"}"
             if (!silent) {
                 _stateFlow.update {
                     it.copy(
                         isSyncing = false,
+                        syncDirection = "idle",
                         currentFileName = "",
-                        lastStatusText = "云端回传失败：${e.message ?: "未知错误"}"
+                        currentLocalPath = "",
+                        lastStatusText = errMsg
                     )
                 }
+                _syncEvents.tryEmit(errMsg)
             }
             Result.failure(e)
         }

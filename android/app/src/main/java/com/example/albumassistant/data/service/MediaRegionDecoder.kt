@@ -328,8 +328,14 @@ object MediaRegionDecoder {
             if (gridResult != null) return gridResult
         }
 
-        // 3. 单帧超清 AVIF / HEIC：Android ImageDecoder.setCrop 局部裁剪
-        if (fmt in setOf("avif", "heic", "heif") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        // 3. 单帧超清 AVIF：走 HeifCoder RGBA_8888 保留 auxl 透明通道并裁剪区域
+        if (fmt == "avif") {
+            val avifRegion = decodeAvifSingleFrameRegion(path, info, cropX, cropY, cropW, cropH, maxOutW, maxOutH)
+            if (avifRegion != null) return avifRegion
+        }
+
+        // 4. 单帧超清 HEIC：Android ImageDecoder.setCrop 局部裁剪
+        if (fmt in setOf("heic", "heif") && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val cropped = decodeWithImageDecoderCrop(path, cropX, cropY, cropW, cropH, maxOutW, maxOutH)
             if (cropped != null) {
                 return DecodedRegionResult(
@@ -340,7 +346,7 @@ object MediaRegionDecoder {
             }
         }
 
-        // 4. 常规超清 JPG / PNG / WebP：Android 原生 BitmapRegionDecoder 区域解码
+        // 5. 常规超清 JPG / PNG / WebP：Android 原生 BitmapRegionDecoder 区域解码
         if (fmt in setOf("jpg", "jpeg", "png", "webp", "heic", "heif")) {
             val bmp = decodeWithBitmapRegionDecoder(path, cropX, cropY, cropW, cropH, maxOutW, maxOutH)
             if (bmp != null) {
@@ -436,6 +442,76 @@ object MediaRegionDecoder {
             if (!outBitmap.isRecycled) outBitmap.recycle()
             null
         }
+    }
+
+    private val avifCacheLock = Any()
+    private var cachedAvifPath: String? = null
+    private var cachedAvifMtime: Long = -1L
+    private var cachedAvifBitmap: Bitmap? = null
+
+    private suspend fun decodeAvifSingleFrameRegion(
+        path: String,
+        info: MediaResolutionInfo,
+        cropX: Int,
+        cropY: Int,
+        cropW: Int,
+        cropH: Int,
+        maxOutW: Int,
+        maxOutH: Int
+    ): DecodedRegionResult? = withContext(NativeImageDecodeGuard.nativeDecodeDispatcher) {
+        coroutineContext.ensureActive()
+        val file = File(path)
+        if (!file.exists() || !file.isFile) return@withContext null
+        val mtime = file.lastModified()
+        val pixels = info.width.toLong() * info.height.toLong()
+        if (pixels > 32_000_000L) return@withContext null
+
+        val sourceBitmap = synchronized(avifCacheLock) {
+            val existing = cachedAvifBitmap
+            if (cachedAvifPath == path && cachedAvifMtime == mtime && existing != null && !existing.isRecycled) {
+                existing
+            } else null
+        } ?: runCatching {
+            if (file.length() > 64L * 1024L * 1024L) return@runCatching null
+            val bytes = file.readBytes()
+            val decoded = HeifCoder().decode(bytes, PreferredColorConfig.RGBA_8888)
+            synchronized(avifCacheLock) {
+                cachedAvifPath = path
+                cachedAvifMtime = mtime
+                cachedAvifBitmap = decoded
+            }
+            decoded
+        }.onFailure {
+            Log.w(TAG, "HeifCoder single-frame ROI failed for $path: ${it.message}")
+        }.getOrNull()
+
+        val bmp = sourceBitmap ?: return@withContext null
+        val fullW = bmp.width.coerceAtLeast(1)
+        val fullH = bmp.height.coerceAtLeast(1)
+        val scaleX = fullW.toFloat() / info.width.coerceAtLeast(1).toFloat()
+        val scaleY = fullH.toFloat() / info.height.coerceAtLeast(1).toFloat()
+        val left = (cropX * scaleX).toInt().coerceIn(0, fullW - 1)
+        val top = (cropY * scaleY).toInt().coerceIn(0, fullH - 1)
+        val right = ((cropX + cropW) * scaleX).roundToInt().coerceIn(left + 1, fullW)
+        val bottom = ((cropY + cropH) * scaleY).roundToInt().coerceIn(top + 1, fullH)
+        val srcW = (right - left).coerceAtLeast(1)
+        val srcH = (bottom - top).coerceAtLeast(1)
+        val scale = min(1f, min(maxOutW.toFloat() / srcW.toFloat(), maxOutH.toFloat() / srcH.toFloat())).coerceAtLeast(0.05f)
+        val outW = (srcW * scale).roundToInt().coerceAtLeast(1)
+        val outH = (srcH * scale).roundToInt().coerceAtLeast(1)
+        val outBitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(outBitmap)
+        canvas.drawBitmap(
+            bmp,
+            Rect(left, top, right, bottom),
+            Rect(0, 0, outW, outH),
+            Paint(Paint.FILTER_BITMAP_FLAG)
+        )
+        DecodedRegionResult(
+            bitmap = outBitmap,
+            engineTag = "AVIF超清",
+            engineTagEn = "AVIF HD"
+        )
     }
 
     private suspend fun decodeWithImageDecoderCrop(
@@ -550,6 +626,9 @@ object MediaRegionDecoder {
             // 放大至 >= 1.55x 时仍按需走真实 1:1 ROI 超清细节流式锐化
             fmt == "avif" -> false
             fmt in setOf("jpg", "jpeg", "png", "webp") && pixels >= 12_000_000L -> {
+                if (fmt in setOf("png", "webp") && sourceHasMeaningfulAlpha(path, info)) {
+                    return false
+                }
                 val ori = runCatching {
                     ExifInterface(path).getAttributeInt(
                         ExifInterface.TAG_ORIENTATION,
@@ -559,6 +638,28 @@ object MediaRegionDecoder {
                 ori == ExifInterface.ORIENTATION_NORMAL || ori == ExifInterface.ORIENTATION_UNDEFINED
             }
             else -> false
+        }
+    }
+
+    private fun sourceHasMeaningfulAlpha(path: String, info: MediaResolutionInfo): Boolean {
+        val sample = maxOf(1, maxOf(info.width, info.height) / 256)
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bmp = runCatching { BitmapFactory.decodeFile(path, opts) }.getOrNull() ?: return false
+        return try {
+            if (!bmp.hasAlpha()) return false
+            val w = bmp.width
+            val h = bmp.height
+            val pixels = IntArray(w * h)
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            for (p in pixels) {
+                if (((p ushr 24) and 0xFF) < 250) return true
+            }
+            false
+        } finally {
+            if (!bmp.isRecycled) bmp.recycle()
         }
     }
 

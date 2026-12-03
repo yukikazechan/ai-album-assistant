@@ -156,34 +156,8 @@ sealed class TimelineGridEntry {
 /**
  * 纯函数解析 `ImageAsset.modified` 为毫秒时间戳（支持 epoch ms / sec / 常见日期时间字符串）。
  */
-fun parseTimelineEpochMs(modified: String): Long {
-    val raw = modified.trim()
-    if (raw.isEmpty()) return 0L
-    raw.toLongOrNull()?.let { value ->
-        return when {
-            value > 1_000_000_000_000L -> value
-            value > 1_000_000_000L -> value * 1000L
-            else -> value
-        }
-    }
-    val patterns = listOf(
-        "yyyy-MM-dd HH:mm:ss",
-        "yyyy-MM-dd HH:mm",
-        "yyyy/MM/dd HH:mm:ss",
-        "yyyy/MM/dd HH:mm",
-        "yyyy-MM-dd'T'HH:mm:ss",
-        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-        "yyyy-MM-dd"
-    )
-    for (p in patterns) {
-        try {
-            val parsed = SimpleDateFormat(p, Locale.US).parse(raw)?.time
-            if (parsed != null && parsed > 0L) return parsed
-        } catch (_: Exception) {
-        }
-    }
-    return 0L
-}
+fun parseTimelineEpochMs(modified: String): Long =
+    com.example.albumassistant.domain.model.parseTimelineEpochMs(modified)
 
 /**
  * 按「年/月」将媒体列表分组并按时间倒序排列（最新月份在前）。
@@ -465,7 +439,10 @@ fun GalleryTimelineView(
     onToggleCollapseAll: ((List<String>) -> Unit)? = null,
     topContentPadding: androidx.compose.ui.unit.Dp = 0.dp,
     showStickyControls: Boolean = true,
-    itemOverlayBadge: ((ImageAsset) -> String?)? = null
+    itemOverlayBadge: ((ImageAsset) -> String?)? = null,
+    timelineMonthIndex: List<com.example.albumassistant.domain.model.TimelineMonthIndexItem> = emptyList(),
+    onEnsureTimelineMonthLoaded: (suspend (String) -> Boolean)? = null,
+    syncBadgeResolver: ((ImageAsset) -> com.example.albumassistant.data.service.CloudSyncBadgeState)? = null
 ) {
     val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
     val haptic = LocalHapticFeedback.current
@@ -477,6 +454,21 @@ fun GalleryTimelineView(
     val monthSections = remember(images, isEn) { groupImagesByTimelineMonth(images, isEn) }
     val sections = remember(images, isEn, isYearOverview, monthSections) {
         if (isYearOverview) groupImagesByTimelineYear(images, isEn) else monthSections
+    }
+    val jumpMonthItems = remember(timelineMonthIndex, monthSections) {
+        if (timelineMonthIndex.isNotEmpty()) {
+            timelineMonthIndex
+        } else {
+            monthSections.map {
+                com.example.albumassistant.domain.model.TimelineMonthIndexItem(
+                    key = it.monthKey,
+                    title = it.displayTitle,
+                    year = it.year,
+                    month = it.month,
+                    count = it.images.size
+                )
+            }
+        }
     }
     val allSectionKeys = remember(sections) { sections.map { it.monthKey } }
     val entries = remember(sections, favoriteImages, safeCols, collapsedMonths) {
@@ -837,6 +829,12 @@ fun GalleryTimelineView(
                                 else -> 3
                             },
                             overlayBadgeText = if (isDenseOverview) null else itemOverlayBadge?.invoke(entry.image),
+                            syncBadge = if (isDenseOverview) {
+                                com.example.albumassistant.data.service.CloudSyncBadgeState.NONE
+                            } else {
+                                syncBadgeResolver?.invoke(entry.image)
+                                    ?: com.example.albumassistant.data.service.CloudSyncBadgeState.NONE
+                            },
                             modifier = placementModifier,
                             onClick = {
                                 if (selectedIds.isEmpty() && tapZoomTarget != null) {
@@ -1021,9 +1019,9 @@ fun GalleryTimelineView(
             }
         }
 
-        if (showJumpPickerSheet && monthSections.isNotEmpty()) {
+        if (showJumpPickerSheet && jumpMonthItems.isNotEmpty()) {
             TimelineJumpPickerSheet(
-                monthSections = monthSections,
+                monthItems = jumpMonthItems,
                 currentKey = currentStickyMonthKey,
                 isYearOverview = isYearOverview,
                 isEn = isEn,
@@ -1041,6 +1039,12 @@ fun GalleryTimelineView(
                         onToggleMonthCollapse?.invoke(yearKey)
                     }
                     pendingJumpSectionKey = targetKey
+                    val alreadyLoaded = sections.any { it.monthKey == targetKey || it.monthKey.startsWith(targetKey) }
+                    if (!alreadyLoaded && onEnsureTimelineMonthLoaded != null) {
+                        scope.launch {
+                            onEnsureTimelineMonthLoaded.invoke(targetKey)
+                        }
+                    }
                 }
             )
         }
@@ -1162,7 +1166,8 @@ fun GalleryWaterfallView(
     onImageSelect: (ImageAsset) -> Unit,
     onColumnsChange: (Int) -> Unit,
     topContentPadding: androidx.compose.ui.unit.Dp = 0.dp,
-    itemOverlayBadge: ((ImageAsset) -> String?)? = null
+    itemOverlayBadge: ((ImageAsset) -> String?)? = null,
+    syncBadgeResolver: ((ImageAsset) -> com.example.albumassistant.data.service.CloudSyncBadgeState)? = null
 ) {
     val haptic = LocalHapticFeedback.current
     val safeCols = columns.coerceIn(2, 4)
@@ -1246,6 +1251,8 @@ fun GalleryWaterfallView(
                     alistToken = alistToken,
                     cornerRadiusDp = 6,
                     overlayBadgeText = itemOverlayBadge?.invoke(image),
+                    syncBadge = syncBadgeResolver?.invoke(image)
+                        ?: com.example.albumassistant.data.service.CloudSyncBadgeState.NONE,
                     onClick = { onImageClick(image) },
                     onLongClick = { onImageSelect(image) }
                 )
@@ -1427,6 +1434,7 @@ private fun TimelinePhotoTileCard(
     alistToken: String,
     cornerRadiusDp: Int = 8,
     overlayBadgeText: String? = null,
+    syncBadge: com.example.albumassistant.data.service.CloudSyncBadgeState = com.example.albumassistant.data.service.CloudSyncBadgeState.NONE,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onLongClick: () -> Unit
@@ -1499,6 +1507,10 @@ private fun TimelinePhotoTileCard(
             )
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
+        var tileLoaded by remember(imageUrl) { mutableStateOf(false) }
+        if (!tileLoaded && !isDenseTile) {
+            com.example.albumassistant.ui.components.LiquidWaveLoadingBackdrop()
+        }
         AsyncImage(
             model = remember(imageUrl, alistUrl, alistToken, isAlist, targetSizePx, isDenseTile) {
                 coil.request.ImageRequest.Builder(context)
@@ -1519,8 +1531,13 @@ private fun TimelinePhotoTileCard(
             },
             contentDescription = image.name,
             contentScale = ContentScale.Crop,
+            onSuccess = { tileLoaded = true },
             onError = {
-                if (candidateIndex + 1 < candidateUrls.size) candidateIndex += 1
+                if (candidateIndex + 1 < candidateUrls.size) {
+                    candidateIndex += 1
+                } else {
+                    tileLoaded = true
+                }
             },
             modifier = Modifier
                 .fillMaxSize()
@@ -1569,12 +1586,26 @@ private fun TimelinePhotoTileCard(
             }
         }
 
-        if (mediaKind != com.example.albumassistant.data.service.MediaKindBadge.STATIC) {
-            com.example.albumassistant.ui.components.MediaKindBadgePill(
+        if (!isDenseTile && !isSelected) {
+            val formatLabel = com.example.albumassistant.ui.components.resolveCompactFormatLabel(
+                name = image.name,
+                path = image.path,
+                formatHint = image.format
+            )
+            com.example.albumassistant.ui.components.MediaFormatBadgePill(
+                formatLabel = formatLabel,
                 kind = mediaKind,
                 compact = !isHero,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
+                    .padding(5.dp)
+            )
+        }
+        if (!isDenseTile && syncBadge != com.example.albumassistant.data.service.CloudSyncBadgeState.NONE) {
+            com.example.albumassistant.ui.components.CloudSyncStatusBadge(
+                state = syncBadge,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
                     .padding(5.dp)
             )
         }
@@ -1636,7 +1667,7 @@ private fun TimelinePhotoTileCard(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun TimelineJumpPickerSheet(
-    monthSections: List<TimelineMonthSection>,
+    monthItems: List<com.example.albumassistant.domain.model.TimelineMonthIndexItem>,
     currentKey: String,
     isYearOverview: Boolean,
     isEn: Boolean,
@@ -1644,8 +1675,8 @@ private fun TimelineJumpPickerSheet(
     onJumpToKey: (targetKey: String, switchToMonthlyIfYear: Boolean) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val groupedByYear = remember(monthSections) {
-        monthSections.groupBy { it.year }.entries.sortedByDescending { it.key }
+    val groupedByYear = remember(monthItems) {
+        monthItems.groupBy { it.year }.entries.sortedByDescending { it.key }
     }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1671,13 +1702,13 @@ private fun TimelineJumpPickerSheet(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = if (isEn) "${monthSections.sumOf { it.images.size }} items" else "共 ${monthSections.sumOf { it.images.size }} 项",
+                    text = if (isEn) "${monthItems.sumOf { it.count }} items" else "共 ${monthItems.sumOf { it.count }} 项",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             groupedByYear.forEach { (year, months) ->
-                val yearTotal = months.sumOf { it.images.size }
+                val yearTotal = months.sumOf { it.count }
                 val yearKey = if (year > 0) String.format(Locale.US, "%04d", year) else "0000"
                 val yearTitle = when {
                     year <= 0 -> if (isEn) "Earlier" else "更早 / 未知时间"
@@ -1693,7 +1724,7 @@ private fun TimelineJumpPickerSheet(
                                 if (isYearOverview) {
                                     onJumpToKey(yearKey, false)
                                 } else {
-                                    months.firstOrNull()?.let { onJumpToKey(it.monthKey, false) }
+                                    months.firstOrNull()?.let { onJumpToKey(it.key, false) }
                                 }
                             }
                             .padding(vertical = 2.dp),
@@ -1717,14 +1748,14 @@ private fun TimelineJumpPickerSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         months.forEach { sec ->
-                            val isCurrent = currentKey == sec.monthKey
+                            val isCurrent = currentKey == sec.key
                             val shortMonth = when {
                                 sec.month <= 0 -> if (isEn) "Other" else "其他"
                                 isEn -> String.format(Locale.US, "%02d", sec.month)
                                 else -> "${sec.month}月"
                             }
                             Surface(
-                                onClick = { onJumpToKey(sec.monthKey, true) },
+                                onClick = { onJumpToKey(sec.key, true) },
                                 shape = CircleShape,
                                 color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer
                                 else MaterialTheme.colorScheme.surfaceContainerLow,
@@ -1746,7 +1777,7 @@ private fun TimelineJumpPickerSheet(
                                         color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = "${sec.images.size}",
+                                        text = "${sec.count}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (isCurrent) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
                                         else MaterialTheme.colorScheme.onSurfaceVariant

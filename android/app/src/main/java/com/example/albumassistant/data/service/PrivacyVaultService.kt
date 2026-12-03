@@ -220,6 +220,11 @@ class PrivacyVaultService @Inject constructor(
         private val entryListType = object : TypeToken<List<VaultEntry>>() {}.type
         private val stringListType = object : TypeToken<List<String>>() {}.type
 
+        fun isInternalRecoveryDirName(name: String): Boolean {
+            val lower = name.trim().lowercase(Locale.ROOT)
+            return lower == "aialbumrecovered" || lower == "aialbumrestored"
+        }
+
         /** 移出隐私空间后的永久豁免记录（同时记录路径与文件大小/MD5，防重扫描/移动/换路径后被自动抓回） */
         data class RestoredExemptRecord(
             @SerializedName("path") val path: String,
@@ -965,7 +970,7 @@ class PrivacyVaultService @Inject constructor(
 
             val bytes = runCatching { file.readBytes() }.getOrNull() ?: return
             val ext = file.extension.lowercase()
-            val isPotentialPhantom = ext == "png" || ext == "webp" || ext == "gif"
+            val isPotentialPhantom = ext == "png" || ext == "webp" || ext == "gif" || ext == "avif" || ext == "jxl"
             val phantomDetected = if (isPotentialPhantom && cfg.phantomTankPolicy != PhantomTankHidePolicy.IGNORE) {
                 runCatching { PhantomTankDetector.detect(bytes, isGif = ext == "gif").isPhantomTank }.getOrDefault(false)
             } else false
@@ -1334,11 +1339,8 @@ class PrivacyVaultService @Inject constructor(
                     if (primaryOk) {
                         desiredTarget
                     } else {
-                        val fallbackDir = File(
-                            android.os.Environment.getExternalStoragePublicDirectory(
-                                android.os.Environment.DIRECTORY_PICTURES
-                            ),
-                            "AIAlbumRestored"
+                        val fallbackDir = android.os.Environment.getExternalStoragePublicDirectory(
+                            android.os.Environment.DIRECTORY_PICTURES
                         ).apply { mkdirs() }
                         val rawName = entry.displayName.ifBlank { desiredTarget.name.ifBlank { "restored_${System.currentTimeMillis()}.jpg" } }
                         var candidate = File(fallbackDir, rawName)
@@ -1433,7 +1435,7 @@ class PrivacyVaultService @Inject constructor(
      * 自动扫描并自愈找回因历史竞态/闪退残留在 `filesDir/privacy_vault/items/` 的孤儿 `.vault` 文件，
      * 让未写入索引的原图重新在隐私空间可见，避免任何隐性丢图！
      */
-    private fun recoverOrphanedVaultFilesLocked(): Int {
+    private suspend fun recoverOrphanedVaultFilesLocked(): Int {
         val files = vaultItemsDir.listFiles()?.toList().orEmpty()
         if (files.isEmpty()) return 0
         val current = loadEntriesInternal().toMutableList()
@@ -1441,11 +1443,8 @@ class PrivacyVaultService @Inject constructor(
         val orphans = findOrphanVaultFiles(files, indexedNames)
         if (orphans.isEmpty()) return 0
 
-        val fallbackDir = File(
-            android.os.Environment.getExternalStoragePublicDirectory(
-                android.os.Environment.DIRECTORY_PICTURES
-            ),
-            "AIAlbumRecovered"
+        val fallbackDir = android.os.Environment.getExternalStoragePublicDirectory(
+            android.os.Environment.DIRECTORY_PICTURES
         ).absolutePath
 
         var recovered = 0
@@ -1453,10 +1452,21 @@ class PrivacyVaultService @Inject constructor(
             val baseWithoutVault = orphan.name.removeSuffix(".vault")
             val ext = baseWithoutVault.substringAfterLast('.', "jpg").lowercase(Locale.ROOT).ifBlank { "jpg" }
             val mtime = orphan.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
-            val displayName = "recovered_${mtime}_${recovered + 1}.$ext"
+            val md5 = computeFileMd5(orphan)
+            val dbMatch = md5?.let { runCatching { database.imageResultDao().getResultByMd5(it) }.getOrNull() }
+            val matchedPath = dbMatch?.imagePath?.takeIf { path ->
+                path.isNotBlank() &&
+                    !path.startsWith("alist://") &&
+                    !isInternalRecoveryDirName(File(path).parentFile?.name.orEmpty())
+            }
+            val displayName = if (matchedPath != null) {
+                File(matchedPath).name.ifBlank { "recovered_${mtime}_${recovered + 1}.$ext" }
+            } else {
+                "recovered_${mtime}_${recovered + 1}.$ext"
+            }
             val entry = VaultEntry(
                 id = UUID.randomUUID().toString(),
-                originalPath = "$fallbackDir/$displayName",
+                originalPath = matchedPath ?: "$fallbackDir/$displayName",
                 vaultFileName = orphan.name,
                 displayName = displayName,
                 nsfwScore = 0.85f,
@@ -1465,7 +1475,8 @@ class PrivacyVaultService @Inject constructor(
                 tempUnfrozenUntilMs = 0L,
                 originalSize = orphan.length(),
                 originalModifiedMs = mtime,
-                originalDateTakenMs = mtime
+                originalDateTakenMs = mtime,
+                savedMd5 = md5
             )
             current.add(0, entry)
             recovered++
