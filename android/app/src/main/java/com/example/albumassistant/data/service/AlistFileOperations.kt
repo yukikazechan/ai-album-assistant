@@ -21,9 +21,9 @@ import java.util.concurrent.TimeUnit
 class AlistFileOperations(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .writeTimeout(180, TimeUnit.SECONDS)
-        .callTimeout(300, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .writeTimeout(300, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS)
         .build(),
     private val pollDelayMs: Long = 1000,
     private val maxPolls: Int = 120
@@ -184,19 +184,33 @@ class AlistFileOperations(
         }
         mkdir(server, token, dst)
 
+        val isLargeFile = localFile.length() >= 16L * 1024L * 1024L
         val fullRemotePath = "$dst/$remoteName".replace(Regex("/{2,}"), "/")
         val encodedHeader = encodeHeaderPath(fullRemotePath)
         val reqBuilder = Request.Builder()
             .url(server.trimEnd('/') + "/api/fs/put")
             .header("File-Path", encodedHeader)
-            .header("As-Task", "false")
+            .header("As-Task", if (isLargeFile) "true" else "false")
             .put(localFile.asRequestBody("application/octet-stream".toMediaType()))
         if (!token.isNullOrBlank()) {
             reqBuilder.header("Authorization", token.trim())
         }
 
-        val reply = client.newCall(reqBuilder.build()).execute().use { response ->
+        val uploadClient = if (isLargeFile) {
+            client.newBuilder()
+                .readTimeout(600, TimeUnit.SECONDS)
+                .writeTimeout(600, TimeUnit.SECONDS)
+                .callTimeout(0, TimeUnit.SECONDS)
+                .build()
+        } else {
+            client
+        }
+
+        val reply = uploadClient.newCall(reqBuilder.build()).execute().use { response ->
             val text = response.body?.string().orEmpty()
+            if (response.code == 413) {
+                throw IOException("HTTP 413：单文件体积超过服务端反代网关上限（当前 AList 接口不支持分片断点上传）")
+            }
             val json = runCatching { JsonParser().parse(text).asJsonObject }.getOrNull()
                 ?: throw IOException("AList /api/fs/put 返回无效内容（HTTP ${response.code}）")
             val code = json.get("code")?.asInt ?: response.code
@@ -206,7 +220,8 @@ class AlistFileOperations(
             json
         }
 
-        // 若服务端启用了异步上传任务，轮询直到上传完成
+        // 若服务端启用了异步上传任务，轮询直到上传完成（大文件放宽轮询上限以等待网盘后端转存）
+        val effectiveMaxPolls = if (isLargeFile && pollDelayMs > 0L) maxOf(maxPolls, 1800) else maxPolls
         val taskObj = reply.get("data")?.takeUnless { it.isJsonNull }?.asJsonObject
             ?.get("task")?.takeUnless { it.isJsonNull }?.asJsonObject
         val taskId = taskObj?.get("id")?.asString?.takeIf { it.isNotBlank() }
@@ -214,7 +229,7 @@ class AlistFileOperations(
             var state = taskObj.get("state")?.asInt ?: 0
             var last: JsonObject = taskObj
             var attempts = 0
-            while (state != 2 && attempts++ < maxPolls) {
+            while (state != 2 && attempts++ < effectiveMaxPolls) {
                 if (state == 4 || state == 7) {
                     throw IOException("AList 上传任务失败：${last.get("error")?.asString.orEmpty().ifBlank { "任务已取消或失败" }}")
                 }

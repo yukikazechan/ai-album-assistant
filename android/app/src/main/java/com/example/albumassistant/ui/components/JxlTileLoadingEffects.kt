@@ -623,6 +623,17 @@ fun resolveCompactFormatLabel(name: String, path: String, formatHint: String = "
     }
 }
 
+internal fun resolveFormatBadgeAccentTint(formatLabel: String): Color = when (formatLabel.uppercase()) {
+    "AVIF" -> Color(0xFF7DD3FC)
+    "JXL" -> Color(0xFFC4B5FD)
+    "PNG" -> Color(0xFF6EE7B7)
+    "WEBP" -> Color(0xFFFCD34D)
+    "GIF" -> Color(0xFF67E8F9)
+    "HEIC" -> Color(0xFFFDA4AF)
+    "MP4", "MOV", "MKV", "WEBM", "M4V" -> Color(0xFF93C5FD)
+    else -> Color.White.copy(alpha = 0.94f)
+}
+
 /**
  * 统一的缩略图右上角格式小标签：
  * - 视频：`▶ MP4 / ▶ MOV`
@@ -639,21 +650,11 @@ fun MediaFormatBadgePill(
     val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
     if (kind == MediaKindBadge.STATIC) {
         if (formatLabel.isBlank()) return
-        val accentTint = when (formatLabel) {
-            "AVIF" -> Color(0xFF7DD3FC)
-            "JXL" -> Color(0xFFC4B5FD)
-            "PNG" -> Color(0xFF6EE7B7)
-            "WEBP" -> Color(0xFFFCD34D)
-            "HEIC" -> Color(0xFFFDA4AF)
-            else -> Color.White.copy(alpha = 0.94f)
-        }
-        val borderTint = when (formatLabel) {
-            "AVIF" -> Color(0x557DD3FC)
-            "JXL" -> Color(0x55C4B5FD)
-            "PNG" -> Color(0x556EE7B7)
-            "WEBP" -> Color(0x55FCD34D)
-            "HEIC" -> Color(0x55FDA4AF)
-            else -> Color.White.copy(alpha = 0.24f)
+        val accentTint = resolveFormatBadgeAccentTint(formatLabel)
+        val borderTint = if (accentTint == Color.White.copy(alpha = 0.94f)) {
+            Color.White.copy(alpha = 0.24f)
+        } else {
+            accentTint.copy(alpha = 0.36f)
         }
         Surface(
             modifier = modifier,
@@ -688,8 +689,9 @@ fun MediaFormatBadgePill(
     }
     if (textLabel.isBlank()) return
 
+    val formatTint = resolveFormatBadgeAccentTint(textLabel)
     val bgColor = if (isVideo) Color(0xB80C0E14) else Color(0xC2141926)
-    val borderColor = if (isVideo) Color.White.copy(alpha = 0.26f) else Color(0x7093C5FD)
+    val borderColor = if (isVideo) Color.White.copy(alpha = 0.26f) else formatTint.copy(alpha = 0.48f)
 
     Surface(
         modifier = modifier,
@@ -716,12 +718,12 @@ fun MediaFormatBadgePill(
                 Canvas(modifier = Modifier.size(if (compact) 8.5.dp else 10.dp)) {
                     val r = size.minDimension * 0.5f
                     drawCircle(
-                        color = Color(0xFF93C5FD),
+                        color = formatTint,
                         radius = r * 0.42f,
                         center = Offset(size.width * 0.62f, size.height * 0.5f)
                     )
                     drawCircle(
-                        color = Color.White.copy(alpha = 0.85f),
+                        color = formatTint.copy(alpha = 0.88f),
                         radius = r * 0.72f,
                         center = Offset(size.width * 0.42f, size.height * 0.5f),
                         style = Stroke(width = 1.1.dp.toPx())
@@ -735,7 +737,7 @@ fun MediaFormatBadgePill(
                     lineHeight = if (compact) 11.sp else 13.sp,
                     fontWeight = FontWeight.SemiBold
                 ),
-                color = Color.White,
+                color = if (isVideo) Color.White else formatTint,
                 maxLines = 1,
                 softWrap = false
             )

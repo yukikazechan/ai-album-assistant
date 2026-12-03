@@ -176,6 +176,11 @@ fun SearchScreen(
 
     // 搜索面板默认收起（进入搜索页直接聚焦画报，点击顶栏放大镜以悬浮层展开，绝不挤压下方画报）
     var searchBarVisible by remember { mutableStateOf(false) }
+    val searchContext = androidx.compose.ui.platform.LocalContext.current
+    val showFormatBadges = remember(searchContext, uiState.results.size) {
+        searchContext.getSharedPreferences("gallery_display", android.content.Context.MODE_PRIVATE)
+            .getBoolean("show_format_badges", true)
+    }
     // 遵从设置中的「搜索画报」开关：已启用画报时默认优先画报展示，仍支持右上角一键切网格
     var preferPosterForResults by remember(uiState.enableSearchPoster) {
         mutableStateOf(uiState.enableSearchPoster)
@@ -491,6 +496,7 @@ fun SearchScreen(
                                 alistUrl = uiState.alistUrl,
                                 alistToken = uiState.alistToken,
                                 resolvedAlist = uiState.resolvedAlistMedia[image.path],
+                                showFormatBadges = showFormatBadges,
                                 onResolveAlist = { force -> viewModel.resolveAlistMediaForPath(image.path, force) },
                                 viewerBackground = uiState.viewerBackground,
                                 onClick = { 
@@ -2160,6 +2166,7 @@ private fun SearchResultCard(
     alistUrl: String,
     alistToken: String,
     resolvedAlist: com.example.albumassistant.data.repository.FileRepository.AlistResolvedMedia? = null,
+    showFormatBadges: Boolean = true,
     onResolveAlist: (Boolean) -> Unit = {},
     viewerBackground: String,
     onClick: () -> Unit,
@@ -2282,7 +2289,7 @@ private fun SearchResultCard(
                     size = image.size,
                     modified = image.modified
                 )
-                if (!isSelected) {
+                if (showFormatBadges && !isSelected) {
                     val searchFormatLabel = com.example.albumassistant.ui.components.resolveCompactFormatLabel(
                         name = image.name,
                         path = image.path,

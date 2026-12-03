@@ -2,6 +2,7 @@ package com.example.albumassistant.data.service
 
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -107,6 +108,12 @@ class AlistService @Inject constructor() {
     private val client = OkHttpClient.Builder()
         .connectTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .readTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .build()
+
+    private val streamDownloadClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.SECONDS)
         .build()
 
     private fun normalizeUrl(serverUrl: String, raw: String?): String? {
@@ -215,6 +222,102 @@ class AlistService @Inject constructor() {
             Result.failure(lastFailure ?: Exception("Download failed"))
         } catch (e: Exception) {
             Log.e(TAG, "下载文件失败: $path", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * 流式下载文件到本地并支持 HTTP Range 断点续传（避免 700MB+ 大视频内存溢出，意外中断后保留 `.part` 续传）。
+     */
+    suspend fun downloadFileToFileWithResume(
+        serverUrl: String,
+        token: String?,
+        path: String,
+        destFile: java.io.File,
+        expectedSize: Long = -1L,
+        httpClient: OkHttpClient = streamDownloadClient
+    ): Result<java.io.File> = withContext(Dispatchers.IO) {
+        try {
+            val fileInfo = getFileInfo(serverUrl, token, path)
+            val info = fileInfo.getOrNull()
+            val targetSize = if (expectedSize > 0L) expectedSize else (info?.size ?: -1L)
+            val rawUrl = info?.rawUrl
+            val signedDownloadUrl = buildDownloadUrl(serverUrl, path, info?.sign)
+            val candidates = listOfNotNull(rawUrl?.takeIf { it.isNotBlank() }, signedDownloadUrl).distinct()
+            if (candidates.isEmpty()) {
+                return@withContext Result.failure(fileInfo.exceptionOrNull() ?: Exception("无可用下载地址"))
+            }
+
+            destFile.parentFile?.mkdirs()
+            val partFile = java.io.File(destFile.parentFile, "${destFile.name}.part")
+            var lastFailure: Throwable? = null
+
+            for (url in candidates) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                val existing = if (partFile.exists()) partFile.length().coerceAtLeast(0L) else 0L
+                if (targetSize > 0L && existing == targetSize) {
+                    if (destFile.exists()) destFile.delete()
+                    if (partFile.renameTo(destFile)) return@withContext Result.success(destFile)
+                }
+                val canResume = existing > 0L && (targetSize <= 0L || existing < targetSize)
+                val reqBuilder = Request.Builder().url(url)
+                if (!token.isNullOrBlank() && (serverUrl.isBlank() || isSameHost(serverUrl, url))) {
+                    reqBuilder.addHeader("Authorization", token)
+                }
+                if (isBaiduHost(url)) {
+                    reqBuilder.header("User-Agent", "pan.baidu.com")
+                }
+                if (canResume) {
+                    reqBuilder.header("Range", "bytes=$existing-")
+                }
+
+                val res = runCatching {
+                    httpClient.newCall(reqBuilder.build()).execute().use { response ->
+                        if (response.code == 416) {
+                            if (targetSize > 0L && partFile.length() == targetSize) {
+                                if (destFile.exists()) destFile.delete()
+                                if (partFile.renameTo(destFile)) return@use Result.success(destFile)
+                            }
+                            partFile.delete()
+                            throw java.io.IOException("Range not satisfiable (HTTP 416), cleared stale .part file")
+                        }
+                        if (!response.isSuccessful) {
+                            throw java.io.IOException("Download failed: HTTP ${response.code}")
+                        }
+                        val ct = response.header("Content-Type").orEmpty().lowercase()
+                        if (ct.contains("text/html") || ct.contains("application/json")) {
+                            throw java.io.IOException("Non-media error payload (Content-Type=$ct)")
+                        }
+                        val body = response.body ?: throw java.io.IOException("Empty response body")
+                        val append = canResume && response.code == 206
+                        val buf = ByteArray(64 * 1024)
+                        java.io.FileOutputStream(partFile, append).use { out ->
+                            body.byteStream().use { input ->
+                                while (true) {
+                                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                                    val read = input.read(buf)
+                                    if (read == -1) break
+                                    out.write(buf, 0, read)
+                                }
+                            }
+                        }
+                        if (destFile.exists()) destFile.delete()
+                        if (!partFile.renameTo(destFile)) {
+                            partFile.copyTo(destFile, overwrite = true)
+                            partFile.delete()
+                        }
+                        Result.success(destFile)
+                    }
+                }
+                if (res.isSuccess) return@withContext res.getOrThrow()
+                lastFailure = res.exceptionOrNull()
+                Log.w(TAG, "Resumable download candidate failed ($url): ${lastFailure?.message}")
+            }
+            Result.failure(lastFailure ?: Exception("Download failed"))
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.e(TAG, "流式断点下载失败: $path", e)
             Result.failure(e)
         }
     }

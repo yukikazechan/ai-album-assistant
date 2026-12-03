@@ -491,7 +491,7 @@ class AlistAutoSyncService @Inject constructor(
                 }
             }
             if (!config.enabled) return CloudSyncBadgeState.NONE
-            if (normLower in state.pendingLocalPaths) return CloudSyncBadgeState.PENDING_UPLOAD
+            if (state.isSyncing && normLower in state.pendingLocalPaths) return CloudSyncBadgeState.PENDING_UPLOAD
             if (normLower in state.syncedLocalPaths) return CloudSyncBadgeState.SYNCED
             return CloudSyncBadgeState.NONE
         }
@@ -519,7 +519,7 @@ class AlistAutoSyncService @Inject constructor(
             ) {
                 return CloudSyncBadgeState.SYNCING
             }
-            if (normLower in state.pendingDirPaths) return CloudSyncBadgeState.PENDING_UPLOAD
+            if (state.isSyncing && normLower in state.pendingDirPaths) return CloudSyncBadgeState.PENDING_UPLOAD
             if (normLower in state.syncedDirPaths) return CloudSyncBadgeState.SYNCED
             return CloudSyncBadgeState.NONE
         }
@@ -1362,7 +1362,16 @@ class AlistAutoSyncService @Inject constructor(
                             }
                         }
                         if (uploadRes.isFailure) {
-                            throw uploadRes.exceptionOrNull() ?: IllegalStateException("上传失败")
+                            // 若反代在服务端落盘瞬间超时断开，先刷新目录核对文件是否已完整落地，避免重复失败重传
+                            val verifiedRemote = runCatching {
+                                alistService.listDirectory(serverUrl, activeToken, remoteDir, refresh = true)
+                                    .getOrNull()
+                                    .orEmpty()
+                                    .firstOrNull { !it.isDirectory && it.name == remoteName && it.size == fileLen }
+                            }.getOrNull()
+                            if (verifiedRemote == null) {
+                                throw uploadRes.exceptionOrNull() ?: IllegalStateException("上传失败")
+                            }
                         }
                         remoteExistingMap[remoteName] = fileLen
                         uploadedCount++
@@ -1850,17 +1859,27 @@ class AlistAutoSyncService @Inject constructor(
                         )
                     }
 
-                    var dl = alistService.downloadFile(serverUrl, activeToken, normPath)
+                    val outFile = File(localTarget)
+                    var dl = alistService.downloadFileToFileWithResume(
+                        serverUrl = serverUrl,
+                        token = activeToken,
+                        path = normPath,
+                        destFile = outFile,
+                        expectedSize = info.size
+                    )
                     if (dl.isFailure && AlistService.isAuthError(dl.exceptionOrNull()?.message)) {
                         val refreshed = refreshToken()
                         if (!refreshed.isNullOrBlank()) {
-                            dl = alistService.downloadFile(serverUrl, refreshed, normPath)
+                            dl = alistService.downloadFileToFileWithResume(
+                                serverUrl = serverUrl,
+                                token = refreshed,
+                                path = normPath,
+                                destFile = outFile,
+                                expectedSize = info.size
+                            )
                         }
                     }
-                    val bytes = dl.getOrNull() ?: continue
-                    val outFile = File(localTarget)
-                    outFile.parentFile?.mkdirs()
-                    outFile.writeBytes(bytes)
+                    if (dl.isFailure) continue
                     val restoredMtime = manifestEntry?.modifiedMs?.takeIf { it > 0L } ?: System.currentTimeMillis()
                     runCatching { outFile.setLastModified(restoredMtime) }
                     downloadedPathsForScan.add(outFile.absolutePath)
@@ -1869,10 +1888,11 @@ class AlistAutoSyncService @Inject constructor(
                         restoredTagCount++
                     }
 
+                    val savedBytes = outFile.length()
                     val rec = AlistSyncedFileRecord(
                         localPath = outFile.absolutePath,
                         remotePath = normPath,
-                        sizeBytes = outFile.length(),
+                        sizeBytes = savedBytes,
                         modifiedMs = outFile.lastModified(),
                         syncedAtMs = System.currentTimeMillis()
                     )
@@ -1880,12 +1900,12 @@ class AlistAutoSyncService @Inject constructor(
                         ledgerCache[outFile.absolutePath.lowercase(Locale.ROOT)] = rec
                     }
                     downloadedCount++
-                    downloadedBytes += bytes.size.toLong()
+                    downloadedBytes += savedBytes
                     val logEntry = AlistSyncLogEntry(
                         timestampMs = System.currentTimeMillis(),
                         fileName = outFile.name,
                         remotePath = normPath,
-                        sizeBytes = bytes.size.toLong(),
+                        sizeBytes = savedBytes,
                         status = "downloaded",
                         detail = "已同步回本机 ${outFile.parentFile?.name.orEmpty()}"
                     )

@@ -166,11 +166,20 @@ fun GalleryScreen(
     val uiState by viewModel.uiState.collectAsState()
     val alistSyncConfig by viewModel.alistSyncConfig.collectAsState()
     val alistSyncState by viewModel.alistSyncState.collectAsState()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val displayPreferences = remember(context) { context.getSharedPreferences("gallery_display", android.content.Context.MODE_PRIVATE) }
+    var showAnalysis by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(displayPreferences.getBoolean("show_analysis", true)) }
+    var showFormatBadges by androidx.compose.runtime.saveable.rememberSaveable {
+        mutableStateOf(displayPreferences.getBoolean("show_format_badges", true))
+    }
+    var showCloudSyncStatus by androidx.compose.runtime.saveable.rememberSaveable {
+        mutableStateOf(displayPreferences.getBoolean("show_cloud_sync_status", true))
+    }
     val isCloudBadgeTrackingEnabled = alistSyncConfig.enabled || alistSyncState.isSyncing ||
         uiState.sourceMode.equals("alist", ignoreCase = true) ||
         uiState.currentPath.startsWith("alist://")
     val resolveFolderSyncBadge: (FolderNode) -> com.example.albumassistant.data.service.CloudSyncBadgeState = { folder ->
-        if (!isCloudBadgeTrackingEnabled || folder.path.startsWith("favorites://")) {
+        if (!showCloudSyncStatus || !isCloudBadgeTrackingEnabled || folder.path.startsWith("favorites://")) {
             com.example.albumassistant.data.service.CloudSyncBadgeState.NONE
         } else {
             com.example.albumassistant.data.service.AlistAutoSyncService.resolveFolderSyncBadge(
@@ -182,7 +191,7 @@ fun GalleryScreen(
         }
     }
     val resolveFileSyncBadge: (ImageAsset) -> com.example.albumassistant.data.service.CloudSyncBadgeState = { image ->
-        if (!isCloudBadgeTrackingEnabled) {
+        if (!showCloudSyncStatus || !isCloudBadgeTrackingEnabled) {
             com.example.albumassistant.data.service.CloudSyncBadgeState.NONE
         } else {
             com.example.albumassistant.data.service.AlistAutoSyncService.resolveFileSyncBadge(
@@ -193,9 +202,6 @@ fun GalleryScreen(
             )
         }
     }
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val displayPreferences = remember(context) { context.getSharedPreferences("gallery_display", android.content.Context.MODE_PRIVATE) }
-    var showAnalysis by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(displayPreferences.getBoolean("show_analysis", true)) }
     var hideDotFolders by androidx.compose.runtime.saveable.rememberSaveable {
         mutableStateOf(displayPreferences.getBoolean("hide_dot_folders", true))
     }
@@ -294,11 +300,20 @@ fun GalleryScreen(
         isInSubfolder && !uiState.hasSelection -> stableStatusBarTopDp + 114.dp
         else -> stableStatusBarTopDp + 64.dp
     }
-    val floatingOverlayTopPaddingDp = when {
+    val targetOverlayTopPaddingDp = when {
         !isImmersiveEligible -> 0.dp
+        isImmersiveChromeHidden && !uiState.hasSelection && !uiState.isPasteMode -> 8.dp
         measuredTopBarHeightPx > 0 -> measuredTopBarHeightDp
         else -> fallbackOverlayTopPaddingDp
     }
+    val floatingOverlayTopPaddingDp by androidx.compose.animation.core.animateDpAsState(
+        targetValue = targetOverlayTopPaddingDp,
+        animationSpec = androidx.compose.animation.core.tween(
+            durationMillis = 230,
+            easing = androidx.compose.animation.core.FastOutSlowInEasing
+        ),
+        label = "gallery_immersive_top_padding"
+    )
 
     // 下拉顶部进入隐私空间（橡胶阻尼偏移）
     val hapticFeedback = androidx.compose.ui.platform.LocalHapticFeedback.current
@@ -992,6 +1007,22 @@ fun GalleryScreen(
                                                         displayPreferences.edit().putBoolean("hide_dot_folders", hideDotFolders).apply()
                                                     }
                                                 )
+                                                androidx.compose.material3.DropdownMenuItem(
+                                                    text = { Text(if (showFormatBadges) "隐藏格式小标签" else "显示格式小标签") },
+                                                    onClick = {
+                                                        showMenu = false
+                                                        showFormatBadges = !showFormatBadges
+                                                        displayPreferences.edit().putBoolean("show_format_badges", showFormatBadges).apply()
+                                                    }
+                                                )
+                                                androidx.compose.material3.DropdownMenuItem(
+                                                    text = { Text(if (showCloudSyncStatus) "隐藏云同步状态" else "显示云同步状态") },
+                                                    onClick = {
+                                                        showMenu = false
+                                                        showCloudSyncStatus = !showCloudSyncStatus
+                                                        displayPreferences.edit().putBoolean("show_cloud_sync_status", showCloudSyncStatus).apply()
+                                                    }
+                                                )
                                                 androidx.compose.material3.HorizontalDivider()
                                                 androidx.compose.material3.DropdownMenuItem(
                                                     text = { Text(if (uiState.blurNsfw) "显示敏感内容" else "隐藏敏感内容") },
@@ -1256,21 +1287,16 @@ fun GalleryScreen(
                         }
                     }
                 }
-                val showCloudSyncStrip = !uiState.hasSelection && (
+                val showCloudSyncStrip = showCloudSyncStatus && !uiState.hasSelection && (
                     alistSyncState.isSyncing || (
-                        alistSyncConfig.enabled && (
-                            uiState.sourceMode.equals("alist", ignoreCase = true) ||
-                                uiState.currentPath.startsWith("alist://") ||
-                                alistSyncState.pendingCount > 0
-                            )
+                        alistSyncConfig.enabled && uiState.currentPath.startsWith("alist://")
                         )
                     )
                 if (showCloudSyncStrip) {
                     val isEnSyncStrip = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
                     val stripBadgeState = when {
                         alistSyncState.isSyncing -> com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCING
-                        alistSyncState.pendingCount > 0 -> com.example.albumassistant.data.service.CloudSyncBadgeState.PENDING_UPLOAD
-                        else -> com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCED
+                        else -> com.example.albumassistant.data.service.CloudSyncBadgeState.CLOUD_ONLY
                     }
                     val stripText = when {
                         alistSyncState.isSyncing && alistSyncState.syncDirection == "download" -> {
@@ -1289,15 +1315,8 @@ fun GalleryScreen(
                                 "正在上传到云端 ${alistSyncState.completedInRun}/$total"
                             }
                         }
-                        alistSyncState.pendingCount > 0 -> {
-                            if (isEnSyncStrip) {
-                                "Cloud sync on · ${alistSyncState.pendingCount} pending"
-                            } else {
-                                "云同步已开启 · 待同步 ${alistSyncState.pendingCount} 项"
-                            }
-                        }
                         else -> {
-                            if (isEnSyncStrip) "Synced with cloud" else "已与云端同步"
+                            if (isEnSyncStrip) "AList Cloud Folder" else "AList 云端目录"
                         }
                     }
                     Surface(
@@ -1722,6 +1741,7 @@ fun GalleryScreen(
                             viewerBackground = uiState.viewerBackground,
                             viewMode = uiState.viewMode,
                             showAnalysis = showAnalysis,
+                            showFormatBadges = showFormatBadges,
                             onTagClick = { onNavigateToSearch("tag:$it") },
                             onFolderClick = { folder ->
                                 if (uiState.hasSelection) {
@@ -2025,6 +2045,8 @@ fun GalleryScreen(
             },
             showAnalysis = showAnalysis,
             hideDotFolders = hideDotFolders,
+            showFormatBadges = showFormatBadges,
+            showCloudSyncStatus = showCloudSyncStatus,
             blurNsfw = uiState.blurNsfw,
             sortBy = uiState.sortBy,
             sortOrder = uiState.sortOrder,
@@ -2058,6 +2080,14 @@ fun GalleryScreen(
             onToggleHideDotFolders = {
                 hideDotFolders = !hideDotFolders
                 displayPreferences.edit().putBoolean("hide_dot_folders", hideDotFolders).apply()
+            },
+            onToggleFormatBadges = {
+                showFormatBadges = !showFormatBadges
+                displayPreferences.edit().putBoolean("show_format_badges", showFormatBadges).apply()
+            },
+            onToggleCloudSyncStatus = {
+                showCloudSyncStatus = !showCloudSyncStatus
+                displayPreferences.edit().putBoolean("show_cloud_sync_status", showCloudSyncStatus).apply()
             },
             onToggleBlurNsfw = {
                 viewModel.toggleBlurNsfw()
@@ -2143,6 +2173,8 @@ private fun GalleryMoreActionsBottomSheet(
     onSelectColumns: (Int) -> Unit,
     showAnalysis: Boolean,
     hideDotFolders: Boolean,
+    showFormatBadges: Boolean = true,
+    showCloudSyncStatus: Boolean = true,
     blurNsfw: Boolean,
     sortBy: SortBy,
     sortOrder: SortOrder,
@@ -2154,6 +2186,8 @@ private fun GalleryMoreActionsBottomSheet(
     onJumpPath: () -> Unit,
     onToggleAnalysis: () -> Unit,
     onToggleHideDotFolders: () -> Unit,
+    onToggleFormatBadges: () -> Unit = {},
+    onToggleCloudSyncStatus: () -> Unit = {},
     onToggleBlurNsfw: () -> Unit,
     onSelectSort: (SortBy) -> Unit,
     onCrossFolderTag: () -> Unit,
@@ -2466,6 +2500,50 @@ private fun GalleryMoreActionsBottomSheet(
                             onCheckedChange = { onToggleBlurNsfw() }
                         )
                     }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onToggleFormatBadges)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(if (isEnSheet) "Show Format Badges" else "显示格式小标签", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                if (isEnSheet) "Show JPG / PNG / AVIF / MP4 pills on thumbnails" else "在缩略图右上角展示 JPG / PNG / AVIF / MP4 格式标识",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        androidx.compose.material3.Switch(
+                            checked = showFormatBadges,
+                            onCheckedChange = { onToggleFormatBadges() }
+                        )
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onToggleCloudSyncStatus)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(if (isEnSheet) "Show Cloud Sync Status" else "显示云同步状态", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                if (isEnSheet) "Show sync status bar and cloud/synced icons on items" else "展示同步状态条及相册/照片云端同步状态角标",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        androidx.compose.material3.Switch(
+                            checked = showCloudSyncStatus,
+                            onCheckedChange = { onToggleCloudSyncStatus() }
+                        )
+                    }
                 }
             }
 
@@ -2585,6 +2663,7 @@ private fun GalleryContent(
     nsfwThreshold: Float,
     viewMode: ViewMode,
     showAnalysis: Boolean,
+    showFormatBadges: Boolean = true,
     onTagClick: (String) -> Unit,
     viewerBackground: String,
     onFolderClick: (FolderNode) -> Unit,
@@ -2768,7 +2847,8 @@ private fun GalleryContent(
                 showStickyControls = showTimelineStickyControls,
                 timelineMonthIndex = timelineMonthIndex,
                 onEnsureTimelineMonthLoaded = onEnsureTimelineMonthLoaded,
-                syncBadgeResolver = resolveFileSyncBadge
+                syncBadgeResolver = resolveFileSyncBadge,
+                showFormatBadges = showFormatBadges
             )
         }
 
@@ -2797,7 +2877,8 @@ private fun GalleryContent(
                 onImageSelect = onImageSelect,
                 onColumnsChange = onGridColumnsChange,
                 topContentPadding = photoStreamTopPadding,
-                syncBadgeResolver = resolveFileSyncBadge
+                syncBadgeResolver = resolveFileSyncBadge,
+                showFormatBadges = showFormatBadges
             )
         }
 
@@ -2914,6 +2995,7 @@ private fun GalleryContent(
                         ImageCard(
                             image = image,
                             showAnalysis = showAnalysis,
+                            showFormatBadge = showFormatBadges,
                             onTagClick = onTagClick,
                             isSelected = selectedIds.contains(image.id),
                             isFavorite = favoriteImages.contains(image.path),
@@ -3050,6 +3132,7 @@ private fun GalleryContent(
                         ImageListItem(
                             image = image,
                             showAnalysis = showAnalysis,
+                            showFormatBadge = showFormatBadges,
                             onTagClick = onTagClick,
                             isSelected = selectedIds.contains(image.id),
                             isFavorite = favoriteImages.contains(image.path),
@@ -3192,6 +3275,7 @@ private fun GalleryContent(
                         GalleryPhotoTile(
                             image = image,
                             showAnalysis = showAnalysis,
+                            showFormatBadge = showFormatBadges,
                             isSelected = selectedIds.contains(image.id),
                             isFavorite = favoriteImages.contains(image.path),
                             syncBadge = resolveFileSyncBadge(image),
@@ -3652,6 +3736,7 @@ private fun CompactFolderTile(
 private fun GalleryPhotoTile(
     image: ImageAsset,
     showAnalysis: Boolean,
+    showFormatBadge: Boolean = true,
     isSelected: Boolean,
     isFavorite: Boolean,
     syncBadge: com.example.albumassistant.data.service.CloudSyncBadgeState = com.example.albumassistant.data.service.CloudSyncBadgeState.NONE,
@@ -3782,7 +3867,7 @@ private fun GalleryPhotoTile(
             size = image.size,
             modified = image.modified
         )
-        if (!isSelected) {
+        if (showFormatBadge && !isSelected) {
             val gridFormatLabel = com.example.albumassistant.ui.components.resolveCompactFormatLabel(
                 name = image.name,
                 path = image.path,
@@ -3837,6 +3922,7 @@ private fun GalleryPhotoTile(
 @Composable
 private fun ImageCard(
     showAnalysis: Boolean = true,
+    showFormatBadge: Boolean = true,
     onTagClick: (String) -> Unit = {},
     image: ImageAsset,
     isSelected: Boolean,
@@ -3980,7 +4066,7 @@ private fun ImageCard(
                     size = image.size,
                     modified = image.modified
                 )
-                if (!isSelected) {
+                if (showFormatBadge && !isSelected) {
                     val cardFormatLabel = com.example.albumassistant.ui.components.resolveCompactFormatLabel(
                         name = image.name,
                         path = image.path,
@@ -4233,6 +4319,7 @@ private fun FolderListItem(
 @Composable
 private fun ImageListItem(
     showAnalysis: Boolean = true,
+    showFormatBadge: Boolean = true,
     onTagClick: (String) -> Unit = {},
     image: ImageAsset,
     isSelected: Boolean,
@@ -4438,11 +4525,13 @@ private fun ImageListItem(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
-                    com.example.albumassistant.ui.components.MediaFormatBadgePill(
-                        formatLabel = listFormatLabel,
-                        kind = listRowMediaKind,
-                        compact = true
-                    )
+                    if (showFormatBadge) {
+                        com.example.albumassistant.ui.components.MediaFormatBadgePill(
+                            formatLabel = listFormatLabel,
+                            kind = listRowMediaKind,
+                            compact = true
+                        )
+                    }
                     if (syncBadge != com.example.albumassistant.data.service.CloudSyncBadgeState.NONE) {
                         com.example.albumassistant.ui.components.CloudSyncStatusBadge(
                             state = syncBadge,

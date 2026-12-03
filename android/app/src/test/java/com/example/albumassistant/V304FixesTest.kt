@@ -637,6 +637,21 @@ class V304FixesTest {
             com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCED,
             com.example.albumassistant.data.service.AlistAutoSyncService.resolveFolderSyncBadge("/storage/emulated/0/DCIM/Camera", true, cfg, state)
         )
+
+        // 空闲状态不持续显示“待同步”角标，但已同步/仅云端仍清晰可见
+        val idleState = state.copy(isSyncing = false, currentLocalPath = "")
+        assertEquals(
+            com.example.albumassistant.data.service.CloudSyncBadgeState.NONE,
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveFileSyncBadge(localPending, true, cfg, idleState)
+        )
+        assertEquals(
+            com.example.albumassistant.data.service.CloudSyncBadgeState.NONE,
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveFolderSyncBadge("/storage/emulated/0/Pictures", true, cfg, idleState)
+        )
+        assertEquals(
+            com.example.albumassistant.data.service.CloudSyncBadgeState.SYNCED,
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveFileSyncBadge(localSynced, true, cfg, idleState)
+        )
     }
 
     @Test
@@ -653,5 +668,12 @@ class V304FixesTest {
         assertEquals(10f, tileA[0])
         assertEquals(111f, tileA[2])
         assertEquals(111f, tileB[0])
+
+        val avifTint = com.example.albumassistant.ui.components.resolveFormatBadgeAccentTint("AVIF")
+        val jxlTint = com.example.albumassistant.ui.components.resolveFormatBadgeAccentTint("JXL")
+        val webpTint = com.example.albumassistant.ui.components.resolveFormatBadgeAccentTint("WEBP")
+        assertTrue(avifTint != androidx.compose.ui.graphics.Color.White)
+        assertTrue(jxlTint != avifTint)
+        assertTrue(webpTint != avifTint)
     }
 }

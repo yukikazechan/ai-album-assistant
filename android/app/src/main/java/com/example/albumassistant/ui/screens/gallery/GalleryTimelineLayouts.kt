@@ -442,7 +442,8 @@ fun GalleryTimelineView(
     itemOverlayBadge: ((ImageAsset) -> String?)? = null,
     timelineMonthIndex: List<com.example.albumassistant.domain.model.TimelineMonthIndexItem> = emptyList(),
     onEnsureTimelineMonthLoaded: (suspend (String) -> Boolean)? = null,
-    syncBadgeResolver: ((ImageAsset) -> com.example.albumassistant.data.service.CloudSyncBadgeState)? = null
+    syncBadgeResolver: ((ImageAsset) -> com.example.albumassistant.data.service.CloudSyncBadgeState)? = null,
+    showFormatBadges: Boolean = true
 ) {
     val isEn = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
     val haptic = LocalHapticFeedback.current
@@ -558,8 +559,13 @@ fun GalleryTimelineView(
         }
     }
 
-    // 冻结顶部内边距：与下方不透明停靠控制栏高度严格对齐，避免任何照片缩略图或标题被年月胶囊遮挡
-    val stickyReserveDp = if (images.isNotEmpty() && (onToggleMonthCollapse != null || sections.isNotEmpty())) 44.dp else 4.dp
+    // 顶部停靠控制栏高度平滑联动：进入沉浸态自动收缩填充大额头，退出沉浸时动效还原
+    val stickyReserveTargetDp = if (showStickyControls && images.isNotEmpty() && (onToggleMonthCollapse != null || sections.isNotEmpty())) 44.dp else 4.dp
+    val stickyReserveDp by animateDpAsState(
+        targetValue = stickyReserveTargetDp,
+        animationSpec = tween(220, easing = FastOutSlowInEasing),
+        label = "timeline_sticky_reserve"
+    )
     val gridGapDp = when {
         isYearOverview -> 1.dp
         isDenseOverview -> 1.5.dp
@@ -835,6 +841,7 @@ fun GalleryTimelineView(
                                 syncBadgeResolver?.invoke(entry.image)
                                     ?: com.example.albumassistant.data.service.CloudSyncBadgeState.NONE
                             },
+                            showFormatBadges = showFormatBadges,
                             modifier = placementModifier,
                             onClick = {
                                 if (selectedIds.isEmpty() && tapZoomTarget != null) {
@@ -1167,7 +1174,8 @@ fun GalleryWaterfallView(
     onColumnsChange: (Int) -> Unit,
     topContentPadding: androidx.compose.ui.unit.Dp = 0.dp,
     itemOverlayBadge: ((ImageAsset) -> String?)? = null,
-    syncBadgeResolver: ((ImageAsset) -> com.example.albumassistant.data.service.CloudSyncBadgeState)? = null
+    syncBadgeResolver: ((ImageAsset) -> com.example.albumassistant.data.service.CloudSyncBadgeState)? = null,
+    showFormatBadges: Boolean = true
 ) {
     val haptic = LocalHapticFeedback.current
     val safeCols = columns.coerceIn(2, 4)
@@ -1253,6 +1261,7 @@ fun GalleryWaterfallView(
                     overlayBadgeText = itemOverlayBadge?.invoke(image),
                     syncBadge = syncBadgeResolver?.invoke(image)
                         ?: com.example.albumassistant.data.service.CloudSyncBadgeState.NONE,
+                    showFormatBadges = showFormatBadges,
                     onClick = { onImageClick(image) },
                     onLongClick = { onImageSelect(image) }
                 )
@@ -1435,6 +1444,7 @@ private fun TimelinePhotoTileCard(
     cornerRadiusDp: Int = 8,
     overlayBadgeText: String? = null,
     syncBadge: com.example.albumassistant.data.service.CloudSyncBadgeState = com.example.albumassistant.data.service.CloudSyncBadgeState.NONE,
+    showFormatBadges: Boolean = true,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onLongClick: () -> Unit
@@ -1586,7 +1596,7 @@ private fun TimelinePhotoTileCard(
             }
         }
 
-        if (!isDenseTile && !isSelected) {
+        if (showFormatBadges && !isDenseTile && !isSelected) {
             val formatLabel = com.example.albumassistant.ui.components.resolveCompactFormatLabel(
                 name = image.name,
                 path = image.path,
