@@ -769,7 +769,8 @@ fun GalleryTimelineView(
                                             entry.previewImages.take(3).forEach { preview ->
                                                 val pUrl = remember(preview.path, preview.thumbUrl, alistUrl) {
                                                     if (preview.path.startsWith("alist://")) {
-                                                        preview.thumbUrl?.takeIf { it.isNotBlank() }
+                                                        com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(preview.path)
+                                                            ?: preview.thumbUrl?.takeIf { it.isNotBlank() }
                                                             ?: preview.rawUrl?.takeIf { it.isNotBlank() }
                                                             ?: AlistService.buildDownloadUrl(alistUrl, preview.path, preview.alistSign)
                                                     } else preview.path
@@ -781,7 +782,7 @@ fun GalleryTimelineView(
                                                             .size(120)
                                                             .memoryCacheKey("tl_mini:$pUrl")
                                                             .apply {
-                                                                if (alistToken.isNotEmpty() && preview.path.startsWith("alist://") && AlistService.isSameHost(alistUrl, pUrl)) {
+                                                                if (alistToken.isNotEmpty() && pUrl.startsWith("http") && AlistService.isSameHost(alistUrl, pUrl)) {
                                                                     addHeader("Authorization", alistToken)
                                                                 }
                                                             }
@@ -1230,14 +1231,19 @@ fun GalleryWaterfallView(
                 key = { "wf_img_${it.id}" },
                 contentType = { "wf_photo" }
             ) { image ->
-                val seededRatio = remember(image.path) {
-                    MediaDimensionProber.peekAspectRatio(image.path)?.coerceIn(0.56f, 1.85f) ?: 1f
+                val probePath = remember(image.path) {
+                    if (image.path.startsWith("alist://")) {
+                        com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(image.path) ?: image.path
+                    } else image.path
                 }
-                var ratio by remember(image.path) { mutableFloatStateOf(seededRatio) }
-                LaunchedEffect(image.path, image.isVideo) {
-                    if (MediaDimensionProber.peekAspectRatio(image.path) == null && !image.path.startsWith("alist://")) {
+                val seededRatio = remember(probePath) {
+                    MediaDimensionProber.peekAspectRatio(probePath)?.coerceIn(0.56f, 1.85f) ?: 1f
+                }
+                var ratio by remember(probePath) { mutableFloatStateOf(seededRatio) }
+                LaunchedEffect(probePath, image.isVideo) {
+                    if (MediaDimensionProber.peekAspectRatio(probePath) == null && !probePath.startsWith("alist://")) {
                         val probed = withContext(Dispatchers.IO) {
-                            MediaDimensionProber.probe(image.path, isVideo = image.isVideo)
+                            MediaDimensionProber.probe(probePath, isVideo = image.isVideo)
                         }
                         if (probed != null && probed.width > 0 && probed.height > 0) {
                             ratio = (probed.width.toFloat() / probed.height.toFloat()).coerceIn(0.56f, 1.85f)
@@ -1451,7 +1457,13 @@ private fun TimelinePhotoTileCard(
 ) {
     val context = LocalContext.current
     val isDarkCanvas = com.example.albumassistant.ui.theme.LocalIsDarkCanvas.current
-    val isAlist = image.path.startsWith("alist://")
+    val syncedLocalPath = remember(image.path) {
+        if (image.path.startsWith("alist://")) {
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(image.path)
+        } else null
+    }
+    val effectivePath = syncedLocalPath ?: image.path
+    val isAlist = effectivePath.startsWith("alist://")
     val isDenseTile = columns >= 6
     val nsfwScore = remember(image.label, isDarkCanvas, blurNsfw, isDenseTile) {
         if (!blurNsfw) 0f
@@ -1463,7 +1475,7 @@ private fun TimelinePhotoTileCard(
     }
     val shouldBlur = blurNsfw && nsfwScore >= nsfwThreshold
 
-    val candidateUrls = remember(image.path, image.thumbUrl, image.rawUrl, image.alistSign, alistUrl) {
+    val candidateUrls = remember(effectivePath, isAlist, image.path, image.thumbUrl, image.rawUrl, image.alistSign, alistUrl) {
         if (isAlist) {
             listOfNotNull(
                 image.thumbUrl?.takeIf { it.isNotBlank() },
@@ -1473,7 +1485,7 @@ private fun TimelinePhotoTileCard(
                 } else null
             ).distinct().ifEmpty { listOf(image.path) }
         } else {
-            listOf(image.path)
+            listOf(effectivePath)
         }
     }
     var candidateIndex by remember(image.path, candidateUrls) { mutableIntStateOf(0) }
@@ -1482,7 +1494,7 @@ private fun TimelinePhotoTileCard(
         com.example.albumassistant.data.service.MediaKindBadge.STATIC
     } else {
         com.example.albumassistant.ui.components.rememberMediaKindBadge(
-            path = image.path,
+            path = effectivePath,
             name = image.name,
             isVideo = image.isVideo,
             size = image.size,

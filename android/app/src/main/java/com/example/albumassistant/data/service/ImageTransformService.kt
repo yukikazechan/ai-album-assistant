@@ -764,7 +764,8 @@ class ImageTransformService @Inject constructor(
             videoFps: Int = 0,
             videoMaxSide: Int = 720,
             videoMaxSec: Int = 0,
-            enableAdaptiveVfr: Boolean = true
+            enableAdaptiveVfr: Boolean = true,
+            isAnimatedImage: Boolean = false
         ): ConversionSizeEstimate {
             if (beforeBytes <= 0L) return ConversionSizeEstimate(0L, 0L, 0L, 0f)
             val ext = sourceExt.trim().lowercase().removePrefix(".")
@@ -813,6 +814,86 @@ class ImageTransformService @Inject constructor(
                 }
                 val est = (effFrames * kbPerFrameAt720 * 1024.0 * sideFactor * qScale * losslessFactor).toLong()
                     .coerceIn(24L * 1024L, maxOf(beforeBytes * 4L, 80L * 1024L * 1024L))
+                val saved = beforeBytes - est
+                val pct = (saved.toFloat() / beforeBytes.toFloat()) * 100f
+                return ConversionSizeEstimate(beforeBytes, est, saved, pct)
+            }
+
+            // 动图多帧转换预估：绝不能走单帧像素上限（cappedSourceBefore / pixelEst），否则会把 10MB 动图误估成单张静态首帧体积！
+            val effectiveAnimated = isAnimatedImage || ext == "gif"
+            val targetSupportsAnimation = resolved == TargetImageFormat.AVIF ||
+                resolved == TargetImageFormat.JXL ||
+                resolved == TargetImageFormat.WEBP ||
+                resolved == TargetImageFormat.GIF
+            if (effectiveAnimated && targetSupportsAnimation) {
+                val animBaseRatio = when (ext) {
+                    "gif" -> when (resolved) {
+                        TargetImageFormat.AVIF -> 0.20f
+                        TargetImageFormat.JXL -> 0.28f
+                        TargetImageFormat.WEBP -> 0.36f
+                        TargetImageFormat.GIF -> 0.96f
+                        else -> 0.35f
+                    }
+                    "png" -> when (resolved) { // APNG
+                        TargetImageFormat.AVIF -> 0.16f
+                        TargetImageFormat.JXL -> 0.24f
+                        TargetImageFormat.WEBP -> 0.32f
+                        TargetImageFormat.GIF -> 0.78f
+                        else -> 0.30f
+                    }
+                    "webp" -> when (resolved) {
+                        TargetImageFormat.AVIF -> 0.60f
+                        TargetImageFormat.JXL -> 0.80f
+                        TargetImageFormat.WEBP -> 0.94f
+                        TargetImageFormat.GIF -> 2.60f
+                        else -> 0.85f
+                    }
+                    "jxl" -> when (resolved) {
+                        TargetImageFormat.AVIF -> 0.76f
+                        TargetImageFormat.JXL -> 0.95f
+                        TargetImageFormat.WEBP -> 1.22f
+                        TargetImageFormat.GIF -> 3.10f
+                        else -> 1.0f
+                    }
+                    "avif" -> when (resolved) {
+                        TargetImageFormat.AVIF -> 0.96f
+                        TargetImageFormat.JXL -> 1.28f
+                        TargetImageFormat.WEBP -> 1.52f
+                        TargetImageFormat.GIF -> 3.60f
+                        else -> 1.15f
+                    }
+                    else -> when (resolved) {
+                        TargetImageFormat.AVIF -> 0.55f
+                        TargetImageFormat.JXL -> 0.75f
+                        TargetImageFormat.WEBP -> 0.95f
+                        TargetImageFormat.GIF -> 2.20f
+                        else -> 0.85f
+                    }
+                }
+                val animLosslessMult = if (lossless && resolved.supportsLossless) {
+                    val isPaletteOrLosslessSrc = ext == "gif" || ext == "png"
+                    when (resolved) {
+                        TargetImageFormat.JXL -> if (isPaletteOrLosslessSrc) 1.55f else 2.55f
+                        TargetImageFormat.AVIF -> if (isPaletteOrLosslessSrc) 1.45f else 2.35f
+                        TargetImageFormat.WEBP -> if (isPaletteOrLosslessSrc) 1.35f else 2.05f
+                        else -> 2.0f
+                    }
+                } else 1.0f
+                val animQualityMult = if (lossless || resolved == TargetImageFormat.GIF) {
+                    1.0f
+                } else {
+                    val qNorm = quality.coerceIn(40, 100).toDouble() / resolved.defaultQuality.coerceAtLeast(1).toDouble()
+                    Math.pow(qNorm, 1.85).toFloat().coerceIn(0.35f, 2.25f)
+                }
+                val animAreaMult = if (sourceWidth > 0 && sourceHeight > 0 && outputWidth > 0 && outputHeight > 0) {
+                    val srcArea = sourceWidth.toDouble() * sourceHeight.toDouble()
+                    val dstArea = outputWidth.toDouble() * outputHeight.toDouble()
+                    val ratio = (dstArea / srcArea).coerceIn(0.03, 1.0)
+                    Math.pow(ratio, 0.82).toFloat()
+                } else 1.0f
+                val est = (beforeBytes.toDouble() * animBaseRatio * animLosslessMult * animQualityMult * animAreaMult)
+                    .toLong()
+                    .coerceIn(16L * 1024L, maxOf(beforeBytes * 6L, 128L * 1024L * 1024L))
                 val saved = beforeBytes - est
                 val pct = (saved.toFloat() / beforeBytes.toFloat()) * 100f
                 return ConversionSizeEstimate(beforeBytes, est, saved, pct)
@@ -934,6 +1015,15 @@ class ImageTransformService @Inject constructor(
             if (!srcFile.isFile) return@withContext null
             val srcExt = srcFile.extension.lowercase()
             if (SupportedImageFormats.isVideoName(srcFile.name)) return@withContext null
+            if (SupportedImageFormats.detectMediaKindFast(
+                    path = sourcePath,
+                    name = srcFile.name,
+                    sizeHint = srcFile.length(),
+                    modifiedHint = srcFile.lastModified().toString()
+                ).isAnimated
+            ) {
+                return@withContext null
+            }
 
             val resolvedFormat = TargetImageFormat.resolveForSource(targetFormat, srcExt)
             val effQuality = quality.coerceIn(40, 100)

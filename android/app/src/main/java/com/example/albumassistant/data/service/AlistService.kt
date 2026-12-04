@@ -235,7 +235,8 @@ class AlistService @Inject constructor() {
         path: String,
         destFile: java.io.File,
         expectedSize: Long = -1L,
-        httpClient: OkHttpClient = streamDownloadClient
+        httpClient: OkHttpClient = streamDownloadClient,
+        onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null
     ): Result<java.io.File> = withContext(Dispatchers.IO) {
         try {
             val fileInfo = getFileInfo(serverUrl, token, path)
@@ -272,41 +273,70 @@ class AlistService @Inject constructor() {
                 }
 
                 val res = runCatching {
-                    httpClient.newCall(reqBuilder.build()).execute().use { response ->
-                        if (response.code == 416) {
-                            if (targetSize > 0L && partFile.length() == targetSize) {
-                                if (destFile.exists()) destFile.delete()
-                                if (partFile.renameTo(destFile)) return@use Result.success(destFile)
+                    val call = httpClient.newCall(reqBuilder.build())
+                    val cancelHandle = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+                        if (cause != null) call.cancel()
+                    }
+                    try {
+                        call.execute().use { response ->
+                            if (response.code == 416) {
+                                if (targetSize > 0L && partFile.length() == targetSize) {
+                                    if (destFile.exists()) destFile.delete()
+                                    if (partFile.renameTo(destFile)) {
+                                        onProgress?.invoke(targetSize, targetSize)
+                                        return@use Result.success(destFile)
+                                    }
+                                }
+                                partFile.delete()
+                                throw java.io.IOException("Range not satisfiable (HTTP 416), cleared stale .part file")
                             }
-                            partFile.delete()
-                            throw java.io.IOException("Range not satisfiable (HTTP 416), cleared stale .part file")
-                        }
-                        if (!response.isSuccessful) {
-                            throw java.io.IOException("Download failed: HTTP ${response.code}")
-                        }
-                        val ct = response.header("Content-Type").orEmpty().lowercase()
-                        if (ct.contains("text/html") || ct.contains("application/json")) {
-                            throw java.io.IOException("Non-media error payload (Content-Type=$ct)")
-                        }
-                        val body = response.body ?: throw java.io.IOException("Empty response body")
-                        val append = canResume && response.code == 206
-                        val buf = ByteArray(64 * 1024)
-                        java.io.FileOutputStream(partFile, append).use { out ->
-                            body.byteStream().use { input ->
-                                while (true) {
-                                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                                    val read = input.read(buf)
-                                    if (read == -1) break
-                                    out.write(buf, 0, read)
+                            if (!response.isSuccessful) {
+                                throw java.io.IOException("Download failed: HTTP ${response.code}")
+                            }
+                            val ct = response.header("Content-Type").orEmpty().lowercase()
+                            if (ct.contains("text/html") || ct.contains("application/json")) {
+                                throw java.io.IOException("Non-media error payload (Content-Type=$ct)")
+                            }
+                            val body = response.body ?: throw java.io.IOException("Empty response body")
+                            val append = canResume && response.code == 206
+                            val effectiveTotal = if (targetSize > 0L) {
+                                targetSize
+                            } else {
+                                val contentLen = body.contentLength()
+                                if (contentLen > 0L) (if (append) existing + contentLen else contentLen) else -1L
+                            }
+                            var downloaded = if (append) existing else 0L
+                            var lastReportNs = System.nanoTime()
+                            onProgress?.invoke(downloaded, effectiveTotal)
+                            val buf = ByteArray(64 * 1024)
+                            java.io.FileOutputStream(partFile, append).use { out ->
+                                body.byteStream().use { input ->
+                                    while (true) {
+                                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                                        val read = input.read(buf)
+                                        if (read == -1) break
+                                        out.write(buf, 0, read)
+                                        downloaded += read
+                                        if (onProgress != null) {
+                                            val now = System.nanoTime()
+                                            if (now - lastReportNs >= 150_000_000L || (effectiveTotal > 0L && downloaded >= effectiveTotal)) {
+                                                lastReportNs = now
+                                                onProgress.invoke(downloaded, effectiveTotal)
+                                            }
+                                        }
+                                    }
                                 }
                             }
+                            onProgress?.invoke(downloaded, if (effectiveTotal > 0L) effectiveTotal else downloaded)
+                            if (destFile.exists()) destFile.delete()
+                            if (!partFile.renameTo(destFile)) {
+                                partFile.copyTo(destFile, overwrite = true)
+                                partFile.delete()
+                            }
+                            Result.success(destFile)
                         }
-                        if (destFile.exists()) destFile.delete()
-                        if (!partFile.renameTo(destFile)) {
-                            partFile.copyTo(destFile, overwrite = true)
-                            partFile.delete()
-                        }
-                        Result.success(destFile)
+                    } finally {
+                        cancelHandle?.dispose()
                     }
                 }
                 if (res.isSuccess) return@withContext res.getOrThrow()
@@ -582,6 +612,16 @@ class AlistService @Inject constructor() {
         token: String?,
         remoteDir: String,
         localFile: java.io.File,
-        remoteName: String = localFile.name
-    ): Boolean = fileOperations.uploadFile(serverUrl, token, remoteDir, localFile, remoteName)
+        remoteName: String = localFile.name,
+        onProgress: ((writtenBytes: Long, totalBytes: Long) -> Unit)? = null,
+        onServerTaskProgress: ((percent: Float) -> Unit)? = null
+    ): Boolean = fileOperations.uploadFile(
+        server = serverUrl,
+        token = token,
+        remoteDir = remoteDir,
+        localFile = localFile,
+        remoteName = remoteName,
+        onProgress = onProgress,
+        onServerTaskProgress = onServerTaskProgress
+    )
 }

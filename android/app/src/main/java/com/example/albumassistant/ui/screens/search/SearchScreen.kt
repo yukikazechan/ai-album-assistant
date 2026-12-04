@@ -1042,7 +1042,9 @@ private fun PosterSlideshow(
             ).distinct()
             prefetchIndices.forEach { idx ->
                 val p = images.getOrNull(idx)?.path
-                if (p != null && p.startsWith("alist://")) {
+                if (p != null && p.startsWith("alist://") &&
+                    com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(p) == null
+                ) {
                     onResolveAlist(p, false)
                 }
             }
@@ -1055,7 +1057,10 @@ private fun PosterSlideshow(
         val actualIndex = if (isInfinite) pagerState.currentPage % images.size else pagerState.currentPage
         val nextImg = images.getOrNull((actualIndex + 1) % images.size) ?: return@LaunchedEffect
         val loader = coil.Coil.imageLoader(slideshowContext)
-        val nextIsAlist = nextImg.path.startsWith("alist://")
+        val nextSyncedLocal = if (nextImg.path.startsWith("alist://")) {
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(nextImg.path)
+        } else null
+        val nextIsAlist = nextSyncedLocal == null && nextImg.path.startsWith("alist://")
         val nextResolved = resolvedAlistMedia[nextImg.path]
         val nextThumb = nextImg.thumbUrl?.takeIf { it.isNotBlank() }
         if (nextIsAlist && nextThumb != null) {
@@ -1079,7 +1084,7 @@ private fun PosterSlideshow(
             nextResolved?.rawUrl?.takeIf { it.isNotBlank() }
                 ?: nextResolved?.signedDownloadUrl?.takeIf { it.isNotBlank() }
         } else {
-            nextImg.path
+            nextSyncedLocal ?: nextImg.path
         }
         if (!nextFull.isNullOrBlank()) {
             loader.enqueue(
@@ -1341,9 +1346,15 @@ internal fun PosterCard(
     val shouldBlur = blurNsfw && nsfwScore > nsfwThreshold
     val context = androidx.compose.ui.platform.LocalContext.current
 
-    val isAlist = image.path.startsWith("alist://")
+    val syncedLocalPath = remember(image.path) {
+        if (image.path.startsWith("alist://")) {
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(image.path)
+        } else null
+    }
+    val effectivePath = syncedLocalPath ?: image.path
+    val isAlist = effectivePath.startsWith("alist://")
 
-    // 主动为 AList 卡片解析新鲜签名直链（防止 Room 缓存里缺失/过期 sign 导致原图加载 401/403 后变白）
+    // 主动为未同步到本机的 AList 卡片解析新鲜签名直链（防止 Room 缓存里缺失/过期 sign 导致原图加载 401/403 后变白）
     var alistResolveTimedOut by remember(image.path) { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(image.path, isAlist, resolvedAlist) {
         if (isAlist && resolvedAlist == null) {
@@ -1357,16 +1368,16 @@ internal fun PosterCard(
     // 锁定缩略图 URL：一旦缓存 thumbUrl 有效，即使 resolvedAlist 后续带回不同签名的 thumbUrl 也绝不替换，
     // 彻底消除“缩略图 → 白屏 → 缩略图 → 原图”的二次重载闪白！仅当原 thumbUrl 为空或报错时才切到 fresh thumbUrl。
     var cachedThumbFailed by remember(image.path) { mutableStateOf(false) }
-    val cachedThumbUrl = image.thumbUrl?.takeIf { it.isNotBlank() }
-    val freshThumbUrl = resolvedAlist?.thumbUrl?.takeIf { it.isNotBlank() }
+    val cachedThumbUrl = if (syncedLocalPath != null) null else image.thumbUrl?.takeIf { it.isNotBlank() }
+    val freshThumbUrl = if (syncedLocalPath != null) null else resolvedAlist?.thumbUrl?.takeIf { it.isNotBlank() }
     val effectiveThumbUrl = when {
         cachedThumbUrl != null && !cachedThumbFailed -> cachedThumbUrl
         freshThumbUrl != null -> freshThumbUrl
         else -> cachedThumbUrl
     }
 
-    // 有序容灾候选链：fresh rawUrl -> fresh signedDownloadUrl -> cached rawUrl -> signed /d/ -> thumbUrl
-    val candidateFullUrls = remember(image.path, image.rawUrl, image.alistSign, image.thumbUrl, alistUrl, resolvedAlist) {
+    // 有序容灾候选链：本机已同步副本优先直读 -> fresh rawUrl -> fresh signedDownloadUrl -> cached rawUrl -> signed /d/ -> thumbUrl
+    val candidateFullUrls = remember(effectivePath, isAlist, image.path, image.rawUrl, image.alistSign, image.thumbUrl, alistUrl, resolvedAlist) {
         if (isAlist) {
             listOfNotNull(
                 resolvedAlist?.rawUrl?.takeIf { it.isNotBlank() },
@@ -1381,7 +1392,7 @@ internal fun PosterCard(
                 image.thumbUrl?.takeIf { it.isNotBlank() }
             ).distinct().ifEmpty { listOf(image.path) }
         } else {
-            listOf(image.path)
+            listOf(effectivePath)
         }
     }
 
@@ -2176,9 +2187,15 @@ private fun SearchResultCard(
     val shouldBlur = blurNsfw && nsfwScore > nsfwThreshold
     val context = androidx.compose.ui.platform.LocalContext.current
 
-    val isAlist = image.path.startsWith("alist://")
+    val syncedLocalPath = remember(image.path) {
+        if (image.path.startsWith("alist://")) {
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(image.path)
+        } else null
+    }
+    val effectivePath = syncedLocalPath ?: image.path
+    val isAlist = effectivePath.startsWith("alist://")
 
-    val candidateUrls = remember(image.path, image.thumbUrl, image.rawUrl, image.alistSign, alistUrl, resolvedAlist) {
+    val candidateUrls = remember(effectivePath, isAlist, image.path, image.thumbUrl, image.rawUrl, image.alistSign, alistUrl, resolvedAlist) {
         if (isAlist) {
             listOfNotNull(
                 resolvedAlist?.thumbUrl?.takeIf { it.isNotBlank() },
@@ -2193,7 +2210,7 @@ private fun SearchResultCard(
                 } else null
             ).distinct().ifEmpty { listOf(image.path) }
         } else {
-            listOf(image.path)
+            listOf(effectivePath)
         }
     }
     var candidateIndex by remember(image.path, candidateUrls) { androidx.compose.runtime.mutableIntStateOf(0) }

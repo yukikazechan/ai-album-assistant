@@ -266,7 +266,7 @@ fun AlistAutoSyncCard(
             }
 
             if (runtimeState.isSyncing && runtimeState.totalInRun > 0) {
-                val progress = (runtimeState.completedInRun.toFloat() / runtimeState.totalInRun.toFloat()).coerceIn(0f, 1f)
+                val progress = runtimeState.overallRunFraction()
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     LinearProgressIndicator(
                         progress = { progress },
@@ -275,14 +275,8 @@ fun AlistAutoSyncCard(
                             .height(5.dp)
                             .clip(RoundedCornerShape(4.dp))
                     )
-                    val directionVerb = when {
-                        runtimeState.syncDirection == "download" && isEnglish -> "Syncing to phone"
-                        runtimeState.syncDirection == "download" -> "正在从云端同步到本机"
-                        isEnglish -> "Uploading"
-                        else -> "正在上传至 AList"
-                    }
                     Text(
-                        text = "$directionVerb (${runtimeState.completedInRun}/${runtimeState.totalInRun}) · ${runtimeState.currentFileName}",
+                        text = formatActiveFileProgressLine(runtimeState, isEnglish),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                         maxLines = 1,
@@ -390,6 +384,7 @@ fun AlistAutoSyncBottomSheet(
     onUpdateConfig: ((AlistSyncConfig) -> AlistSyncConfig) -> Unit,
     onSyncNow: () -> Unit,
     onStopSync: () -> Unit,
+    onRetryFailed: () -> Unit = {},
     onMeasureRemoteUsage: () -> Unit,
     onSyncBackFromCloud: (downloadMissingMedia: Boolean) -> Unit,
     onClearLedger: () -> Unit
@@ -535,10 +530,10 @@ fun AlistAutoSyncBottomSheet(
                         )
                     }
 
-                    // 范围完成度进度条
+                    // 范围完成度与单文件实时字节进度条
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         val barProgress = if (runtimeState.isSyncing && runtimeState.totalInRun > 0) {
-                            (runtimeState.completedInRun.toFloat() / runtimeState.totalInRun.toFloat()).coerceIn(0f, 1f)
+                            runtimeState.overallRunFraction()
                         } else {
                             scopeSyncedRatio
                         }
@@ -551,16 +546,23 @@ fun AlistAutoSyncBottomSheet(
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = if (runtimeState.isSyncing) {
-                                    val prefix = if (runtimeState.syncDirection == "download") {
-                                        if (isEnglish) "Syncing to phone" else "正在同步到本机"
-                                    } else {
-                                        if (isEnglish) "Uploading" else "正在上传"
+                                    val prefix = when {
+                                        runtimeState.currentFileStage == "server_transfer" ->
+                                            if (isEnglish) "Server saving" else "云端转存中"
+                                        runtimeState.syncDirection == "download" ->
+                                            if (isEnglish) "Pulling" else "正在拉回"
+                                        else ->
+                                            if (isEnglish) "Uploading" else "正在上传"
                                     }
-                                    "$prefix ${runtimeState.completedInRun}/${runtimeState.totalInRun}：${runtimeState.currentFileName}"
+                                    val currentOrd = if (runtimeState.totalInRun > 0) {
+                                        (runtimeState.completedInRun + 1).coerceAtMost(runtimeState.totalInRun)
+                                    } else runtimeState.completedInRun
+                                    "$prefix $currentOrd/${runtimeState.totalInRun}：${runtimeState.currentFileName}"
                                 } else {
                                     "当前范围总计 ${runtimeState.localScopeTotalCount} 项 (${AlistAutoSyncService.formatStorageBytes(runtimeState.localScopeTotalBytes)})"
                                 },
@@ -576,6 +578,90 @@ fun AlistAutoSyncBottomSheet(
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.primary
                             )
+                        }
+                        if (runtimeState.isSyncing && (runtimeState.currentFileTotalBytes > 0L || runtimeState.currentFileStage == "server_transfer")) {
+                            val detailLine = if (runtimeState.currentFileStage == "server_transfer" && runtimeState.currentServerProgress >= 0f) {
+                                if (isEnglish) "AList background transfer: ${runtimeState.currentServerProgress.toInt()}%"
+                                else "AList 服务端后台转存中：${runtimeState.currentServerProgress.toInt()}%"
+                            } else {
+                                val sentStr = AlistAutoSyncService.formatStorageBytes(runtimeState.currentFileSentBytes)
+                                val totalStr = AlistAutoSyncService.formatStorageBytes(runtimeState.currentFileTotalBytes)
+                                val speedStr = if (runtimeState.currentFileSpeedBps > 0L) {
+                                    "  ${AlistAutoSyncService.formatStorageBytes(runtimeState.currentFileSpeedBps)}/s"
+                                } else ""
+                                if (isEnglish) {
+                                    "Transferred $sentStr / $totalStr (${runtimeState.currentFilePercent()}%)$speedStr"
+                                } else {
+                                    "当前文件进度 $sentStr / $totalStr (${runtimeState.currentFilePercent()}%)$speedStr"
+                                }
+                            }
+                            Text(
+                                text = detailLine,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (runtimeState.skippedFailedCount > 0 || runtimeState.skippedOversizeCount > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                val skipParts = buildList {
+                                    if (runtimeState.skippedFailedCount > 0) {
+                                        add(
+                                            if (isEnglish) "${runtimeState.skippedFailedCount} failed quarantined"
+                                            else "已隔离 ${runtimeState.skippedFailedCount} 项失败大文件（不影响新照片）"
+                                        )
+                                    }
+                                    if (runtimeState.skippedOversizeCount > 0) {
+                                        add(
+                                            if (isEnglish) "${runtimeState.skippedOversizeCount} oversize skipped"
+                                            else "已按上限跳过 ${runtimeState.skippedOversizeCount} 项"
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = skipParts.joinToString("；"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (runtimeState.skippedFailedCount > 0 && !runtimeState.isSyncing) {
+                                    TextButton(
+                                        onClick = onRetryFailed,
+                                        enabled = alistConfigured,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = if (isEnglish) "Retry" else "重试失败项",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -921,6 +1007,44 @@ fun AlistAutoSyncBottomSheet(
                 checked = config.includeVideos,
                 onCheckedChange = { checked -> onUpdateConfig { it.copy(includeVideos = checked) } }
             )
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = if (isEnglish) "Single-File Upload Size Limit" else "单文件上传体积上限",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = if (isEnglish) {
+                        "Files larger than this limit are skipped automatically to prevent reverse-proxy HTTP 413 errors or wasted data."
+                    } else {
+                        "超过上限的大视频将自动跳过上传，避免服务端报 413 或阻塞新照片备份（小文件默认优先上传）"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                val uploadLimitOptions = remember { listOf(0, 50, 100, 300, 500) }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    uploadLimitOptions.forEach { limitMb ->
+                        FilterChip(
+                            selected = config.maxUploadFileSizeMb == limitMb,
+                            onClick = { onUpdateConfig { it.copy(maxUploadFileSizeMb = limitMb) } },
+                            label = {
+                                Text(
+                                    text = if (limitMb == 0) (if (isEnglish) "Unlimited" else "不限") else "${limitMb}MB",
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        )
+                    }
+                }
+            }
             SyncToggleRow(
                 title = if (isEnglish) "Skip Privacy Vault Hidden Items" else "自动跳过隐私空间已隐藏照片",
                 subtitle = if (isEnglish) "Never upload locked privacy items to remote AList drive" else "保护私密安全舱照片，避免意外上传到网盘",
@@ -928,7 +1052,7 @@ fun AlistAutoSyncBottomSheet(
                 onCheckedChange = { checked -> onUpdateConfig { it.copy(skipHiddenVaultFiles = checked) } }
             )
 
-            // 4.5 从云端无感同步回手机（换机/清缓存/补全标签）
+            // 4.5 从云端无感同步回手机（支持灵活过滤视频、体积上限与目录范围）
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.35f),
@@ -942,19 +1066,57 @@ fun AlistAutoSyncBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = if (isEnglish) "Restore & Sync Back to Phone" else "从云端无感同步回手机",
+                        text = if (isEnglish) "Restore & Flexible Pull Policy" else "从云端无感拉回与灵活策略",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
                         text = if (isEnglish) {
-                            "Pull missing backed-up photos and AI tags from this device folder back into local gallery without duplicate re-uploads."
+                            "Pull missing cloud photos/tags back to local albums (supports Range resume & local-first viewing for synced AList items)."
                         } else {
-                            "可将本机在 AList 的备份照片与 AI 标签同步回本地相册（自动保留原始文件夹与拍摄时间，登记账本不重复回传）。"
+                            "按需拉回云端备份与 AI 标签（支持断点续传；已同步云端图库打开时自动本地直读，零流量秒开）。"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    SyncToggleRow(
+                        title = if (isEnglish) "Include Videos When Pulling" else "拉回时包含视频",
+                        subtitle = if (isEnglish) "Turn off to pull photos only and save phone storage" else "关闭后仅拉回图片与动图，节省手机空间",
+                        checked = !config.pullSkipVideos,
+                        onCheckedChange = { include -> onUpdateConfig { it.copy(pullSkipVideos = !include) } }
+                    )
+                    SyncToggleRow(
+                        title = if (isEnglish) "Selected Folders Only" else "仅拉回已勾选的相册目录",
+                        subtitle = if (isEnglish) "Skip cloud folders outside your selected backup scope" else "仅恢复上方已勾选目录中的缺失媒体",
+                        checked = config.pullSelectedFoldersOnly,
+                        onCheckedChange = { onlySel -> onUpdateConfig { it.copy(pullSelectedFoldersOnly = onlySel) } }
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = if (isEnglish) "Pull Max Single-File Size" else "拉回单文件体积上限",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        val pullLimitOptions = remember { listOf(0, 50, 100, 300) }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            pullLimitOptions.forEach { limitMb ->
+                                FilterChip(
+                                    selected = config.pullMaxFileSizeMb == limitMb,
+                                    onClick = { onUpdateConfig { it.copy(pullMaxFileSizeMb = limitMb) } },
+                                    label = {
+                                        Text(
+                                            text = if (limitMb == 0) (if (isEnglish) "Unlimited" else "不限") else "${limitMb}MB",
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -977,7 +1139,7 @@ fun AlistAutoSyncBottomSheet(
                         ) {
                             Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(5.dp))
-                            Text(if (isEnglish) "Photos + Tags" else "拉回照片与标签", maxLines = 1, softWrap = false)
+                            Text(if (isEnglish) "Pull Media" else "按策略拉回", maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -1649,4 +1811,38 @@ private fun SyncToggleRow(
             onCheckedChange = onCheckedChange
         )
     }
+}
+
+private fun formatActiveFileProgressLine(
+    runtimeState: AlistSyncRuntimeState,
+    isEnglish: Boolean
+): String {
+    if (!runtimeState.isSyncing) return ""
+    val prefix = when {
+        runtimeState.currentFileStage == "server_transfer" ->
+            if (isEnglish) "Server saving" else "云端转存中"
+        runtimeState.syncDirection == "download" ->
+            if (isEnglish) "Pulling" else "正在拉回"
+        else ->
+            if (isEnglish) "Uploading" else "正在上传"
+    }
+    val ordPart = if (runtimeState.totalInRun > 0) {
+        val ord = (runtimeState.completedInRun + 1).coerceAtMost(runtimeState.totalInRun)
+        " ($ord/${runtimeState.totalInRun})"
+    } else ""
+    val detailPart = when {
+        runtimeState.currentFileStage == "server_transfer" && runtimeState.currentServerProgress >= 0f ->
+            " ${runtimeState.currentServerProgress.toInt()}%"
+        runtimeState.currentFileTotalBytes > 0L -> {
+            val sent = AlistAutoSyncService.formatStorageBytes(runtimeState.currentFileSentBytes)
+            val total = AlistAutoSyncService.formatStorageBytes(runtimeState.currentFileTotalBytes)
+            val speed = if (runtimeState.currentFileSpeedBps > 0L) {
+                " ${AlistAutoSyncService.formatStorageBytes(runtimeState.currentFileSpeedBps)}/s"
+            } else ""
+            " $sent/$total (${runtimeState.currentFilePercent()}%$speed)"
+        }
+        else -> ""
+    }
+    val namePart = runtimeState.currentFileName.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
+    return "$prefix$ordPart$detailPart$namePart"
 }

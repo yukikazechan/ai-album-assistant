@@ -44,6 +44,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.abs
@@ -73,7 +74,19 @@ data class AlistSyncConfig(
     @SerializedName("skipHiddenVaultFiles")
     val skipHiddenVaultFiles: Boolean = true,
     @SerializedName("syncTags")
-    val syncTags: Boolean = true
+    val syncTags: Boolean = true,
+    /** 单文件上传体积上限（MB），0 表示不限；超过该体积的文件将自动跳过上传以免反代报错或占满流量 */
+    @SerializedName("maxUploadFileSizeMb")
+    val maxUploadFileSizeMb: Int = 0,
+    /** 从云端拉回时是否跳过视频（false = 包含视频，兼容旧配置默认行为） */
+    @SerializedName("pullSkipVideos")
+    val pullSkipVideos: Boolean = false,
+    /** 从云端拉回的单文件体积上限（MB），0 表示不限 */
+    @SerializedName("pullMaxFileSizeMb")
+    val pullMaxFileSizeMb: Int = 0,
+    /** 从云端拉回时是否仅拉取已勾选的本机相册目录 */
+    @SerializedName("pullSelectedFoldersOnly")
+    val pullSelectedFoldersOnly: Boolean = false
 ) {
     fun sanitized(): AlistSyncConfig {
         val safeRoot = @Suppress("USELESS_ELVIS") (remoteRootPath as String?)
@@ -92,7 +105,40 @@ data class AlistSyncConfig(
         return copy(
             remoteRootPath = safeRoot,
             deviceFolderName = safeDevice,
-            selectedLocalDirs = safeDirs
+            selectedLocalDirs = safeDirs,
+            maxUploadFileSizeMb = maxUploadFileSizeMb.coerceAtLeast(0),
+            pullMaxFileSizeMb = pullMaxFileSizeMb.coerceAtLeast(0)
+        )
+    }
+}
+
+/**
+ * 上传失败文件的退避/隔离记录（防止单个大文件失败后每次新增照片都重复拉起上传浪费流量）
+ */
+data class AlistSyncFailureRecord(
+    @SerializedName("localPath")
+    val localPath: String,
+    @SerializedName("sizeBytes")
+    val sizeBytes: Long,
+    @SerializedName("modifiedMs")
+    val modifiedMs: Long,
+    @SerializedName("attempts")
+    val attempts: Int = 1,
+    @SerializedName("lastFailedAtMs")
+    val lastFailedAtMs: Long = 0L,
+    @SerializedName("lastError")
+    val lastError: String = "",
+    @SerializedName("permanentSkip")
+    val permanentSkip: Boolean = false
+) {
+    fun sanitized(): AlistSyncFailureRecord? {
+        val safeLocal = @Suppress("USELESS_ELVIS") (localPath as String?)?.trim().orEmpty()
+        if (safeLocal.isEmpty()) return null
+        return copy(
+            localPath = safeLocal,
+            sizeBytes = sizeBytes.coerceAtLeast(0L),
+            attempts = attempts.coerceAtLeast(1),
+            lastError = @Suppress("USELESS_ELVIS") (lastError as String?).orEmpty()
         )
     }
 }
@@ -247,6 +293,11 @@ data class AlistSyncRuntimeState(
     val syncDirection: String = "idle", // idle, upload, download
     val currentFileName: String = "",
     val currentLocalPath: String = "",
+    val currentFileSentBytes: Long = 0L,
+    val currentFileTotalBytes: Long = 0L,
+    val currentFileSpeedBps: Long = 0L,
+    val currentFileStage: String = "", // "", "uploading", "server_transfer", "downloading"
+    val currentServerProgress: Float = -1f, // 0..100
     val completedInRun: Int = 0,
     val totalInRun: Int = 0,
     val uploadedBytesInRun: Long = 0L,
@@ -257,6 +308,8 @@ data class AlistSyncRuntimeState(
     val localScopeTotalCount: Int = 0,
     val localScopeTotalBytes: Long = 0L,
     val failedCount: Int = 0,
+    val skippedOversizeCount: Int = 0,
+    val skippedFailedCount: Int = 0,
     val remoteMeasuredCount: Int? = null,
     val remoteMeasuredBytes: Long? = null,
     val remoteMeasuredAtMs: Long = 0L,
@@ -269,7 +322,38 @@ data class AlistSyncRuntimeState(
     val pendingLocalPaths: Set<String> = emptySet(),
     val syncedDirPaths: Set<String> = emptySet(),
     val pendingDirPaths: Set<String> = emptySet()
-)
+) {
+    /**
+     * 计算包含当前单文件实时字节/服务端转存进度的平滑总进度 [0f, 1f]，彻底解决单个大视频一直卡在 0/1 的问题。
+     */
+    fun overallRunFraction(): Float {
+        if (totalInRun <= 0) return 0f
+        val fileFraction = when {
+            currentFileStage == "server_transfer" && currentServerProgress >= 0f ->
+                (0.85f + 0.15f * (currentServerProgress / 100f)).coerceIn(0f, 1f)
+            currentFileTotalBytes > 0L -> {
+                val raw = (currentFileSentBytes.toFloat() / currentFileTotalBytes.toFloat()).coerceIn(0f, 1f)
+                if (syncDirection == "upload" && currentFileTotalBytes >= 16L * 1024L * 1024L) {
+                    raw * 0.85f
+                } else {
+                    raw
+                }
+            }
+            else -> 0f
+        }
+        return ((completedInRun.toFloat() + fileFraction) / totalInRun.toFloat()).coerceIn(0f, 1f)
+    }
+
+    fun currentFilePercent(): Int {
+        if (currentFileStage == "server_transfer" && currentServerProgress >= 0f) {
+            return currentServerProgress.toInt().coerceIn(0, 100)
+        }
+        if (currentFileTotalBytes <= 0L) return 0
+        return ((currentFileSentBytes.toDouble() / currentFileTotalBytes.toDouble()) * 100.0)
+            .toInt()
+            .coerceIn(0, 100)
+    }
+}
 
 /**
  * AList 本机自动云同步备份服务（v3.0.2）：
@@ -296,14 +380,122 @@ class AlistAutoSyncService @Inject constructor(
         private const val KEY_REMOTE_BYTES = "remote_measured_bytes"
         private const val KEY_REMOTE_AT = "remote_measured_at_ms"
         private const val LEDGER_FILE_NAME = "alist_auto_sync_ledger.json"
+        private const val FAILURES_FILE_NAME = "alist_auto_sync_failures.json"
         const val CLOUD_TAG_MANIFEST_FILE_NAME = ".album_assistant_tags.json"
         private const val AUTO_WATCH_DEBOUNCE_MS = 6_000L
         private const val MAX_RECENT_LOGS = 30
         private const val MODIFIED_TOLERANCE_MS = 2_000L
+        private const val LARGE_FILE_BACKOFF_THRESHOLD_BYTES = 32L * 1024L * 1024L
+        private const val AUTO_RETRY_COOLDOWN_MS = 24L * 60L * 60L * 1000L
+        private const val MANUAL_RETRY_COOLDOWN_MS = 6L * 60L * 60L * 1000L
 
         private val DEFAULT_STANDARD_ROOTS = listOf("DCIM", "Pictures", "Movies")
 
         private val FORBIDDEN_SEGMENT_REGEX = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]+")
+
+        private val syncedRemoteToLocalMap = ConcurrentHashMap<String, String>()
+
+        /**
+         * 同步刷新全局 `云端规范路径 -> 本机真实路径` 索引，供图库/搜索/大图预览零流量本地直读。
+         */
+        fun updateSyncedRemoteToLocalIndex(ledger: Map<String, AlistSyncedFileRecord>) {
+            val next = HashMap<String, String>(ledger.size)
+            for (rec in ledger.values) {
+                val normRemote = normalizeRemotePath(rec.remotePath).lowercase(Locale.ROOT)
+                if (normRemote.isNotEmpty() && rec.localPath.isNotBlank()) {
+                    next[normRemote] = rec.localPath
+                }
+            }
+            syncedRemoteToLocalMap.clear()
+            syncedRemoteToLocalMap.putAll(next)
+        }
+
+        /**
+         * 若某条 `alist://` 云端媒体在同步账本中有对应本机文件且本机文件仍存在，返回该本机绝对路径以直接本地加载。
+         */
+        fun resolveSyncedLocalPath(remoteOrAlistPath: String): String? {
+            if (remoteOrAlistPath.isBlank()) return null
+            val normRemote = normalizeRemotePath(remoteOrAlistPath).lowercase(Locale.ROOT)
+            val localPath = syncedRemoteToLocalMap[normRemote] ?: return null
+            val file = File(localPath)
+            return if (file.isFile && file.length() > 0L) file.absolutePath else null
+        }
+
+        fun isPermanentUploadFailure(errorMessage: String?): Boolean {
+            if (errorMessage.isNullOrBlank()) return false
+            val lower = errorMessage.lowercase(Locale.ROOT)
+            return lower.contains("413") ||
+                lower.contains("payload too large") ||
+                lower.contains("request entity too large") ||
+                lower.contains("file too large") ||
+                errorMessage.contains("体积超过")
+        }
+
+        fun isTransientTransportFailure(errorMessage: String?): Boolean {
+            if (errorMessage.isNullOrBlank()) return false
+            val lower = errorMessage.lowercase(Locale.ROOT)
+            return lower.contains("stream was reset") ||
+                lower.contains("connection closed") ||
+                lower.contains("broken pipe") ||
+                lower.contains("reset by peer") ||
+                lower.contains("timeout") ||
+                lower.contains("timed out") ||
+                lower.contains("unexpected end of stream") ||
+                lower.contains("eof")
+        }
+
+        /**
+         * 判断某失败文件在常规同步中是否应跳过/隔离，避免单一大文件拖累后续新增照片或反复空耗流量。
+         */
+        fun shouldSkipFailedFile(
+            record: AlistSyncFailureRecord?,
+            fileSizeBytes: Long,
+            modifiedMs: Long,
+            manual: Boolean,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            if (record == null) return false
+            // 文件被修改/替换后允许重新尝试
+            if (record.sizeBytes != fileSizeBytes || abs(record.modifiedMs - modifiedMs) > MODIFIED_TOLERANCE_MS) {
+                return false
+            }
+            if (record.permanentSkip) return true
+            val ageMs = (nowMs - record.lastFailedAtMs).coerceAtLeast(0L)
+            val isLarge = fileSizeBytes >= LARGE_FILE_BACKOFF_THRESHOLD_BYTES
+            if (isLarge && record.attempts >= 1) {
+                return ageMs < if (manual) MANUAL_RETRY_COOLDOWN_MS else AUTO_RETRY_COOLDOWN_MS
+            }
+            if (record.attempts >= 2) {
+                return ageMs < if (manual) MANUAL_RETRY_COOLDOWN_MS else AUTO_RETRY_COOLDOWN_MS
+            }
+            return false
+        }
+
+        fun matchesMaxSizeMb(sizeBytes: Long, maxSizeMb: Int): Boolean {
+            if (maxSizeMb <= 0) return true
+            return sizeBytes.coerceAtLeast(0L) <= maxSizeMb.toLong() * 1024L * 1024L
+        }
+
+        fun matchesSelectedPullFolders(
+            localTargetPath: String,
+            selectedLocalDirs: List<String>,
+            onlySelected: Boolean
+        ): Boolean {
+            if (!onlySelected || selectedLocalDirs.isEmpty()) return true
+            val normTarget = PrivacyVaultService.normalizeMatchPath(localTargetPath)
+            if (normTarget.isEmpty()) return false
+            return selectedLocalDirs.any { rawDir ->
+                val normDir = PrivacyVaultService.normalizeMatchPath(rawDir).trimEnd('/')
+                normDir.isNotEmpty() && (normTarget == normDir || normTarget.startsWith("$normDir/"))
+            }
+        }
+
+        fun sortPendingFilesSmallestFirst(files: List<File>): List<File> {
+            return files.sortedWith(
+                compareBy<File> { it.length().coerceAtLeast(0L) }
+                    .thenByDescending { it.lastModified() }
+            )
+        }
 
         fun defaultDeviceFolderName(rawModel: String? = null): String {
             val candidate = rawModel ?: runCatching { Build.MODEL }.getOrNull()
@@ -539,6 +731,8 @@ class AlistAutoSyncService @Inject constructor(
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val ledgerFile: File
         get() = File(context.filesDir, LEDGER_FILE_NAME)
+    private val failuresFile: File
+        get() = File(context.filesDir, FAILURES_FILE_NAME)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val ledgerMutex = Mutex()
@@ -560,6 +754,9 @@ class AlistAutoSyncService @Inject constructor(
     private var ledgerCache: MutableMap<String, AlistSyncedFileRecord> = LinkedHashMap()
 
     @Volatile
+    private var failuresCache: MutableMap<String, AlistSyncFailureRecord> = LinkedHashMap()
+
+    @Volatile
     private var activeSyncJob: Job? = null
 
     @Volatile
@@ -573,12 +770,15 @@ class AlistAutoSyncService @Inject constructor(
     init {
         val loaded = loadLedgerInternal()
         ledgerCache = loaded
+        updateSyncedRemoteToLocalIndex(loaded)
+        failuresCache = loadFailuresInternal()
         val (syncedCount, syncedBytes) = summarizeLedger(loaded)
         val (syncedLocal, syncedRemote, syncedDirs) = buildLedgerIndexSets(loaded)
         _stateFlow.update {
             it.copy(
                 syncedCount = syncedCount,
                 syncedBytes = syncedBytes,
+                skippedFailedCount = failuresCache.size,
                 syncedLocalPaths = syncedLocal,
                 syncedRemotePaths = syncedRemote,
                 syncedDirPaths = syncedDirs
@@ -628,6 +828,7 @@ class AlistAutoSyncService @Inject constructor(
     }
 
     private fun saveLedgerInternal(map: Map<String, AlistSyncedFileRecord>) {
+        updateSyncedRemoteToLocalIndex(map)
         runCatching {
             val parent = ledgerFile.parentFile
             if (parent != null && !parent.exists()) parent.mkdirs()
@@ -640,6 +841,40 @@ class AlistAutoSyncService @Inject constructor(
             }
         }.onFailure {
             Log.e(TAG, "Failed to persist sync ledger", it)
+        }
+    }
+
+    private fun loadFailuresInternal(): MutableMap<String, AlistSyncFailureRecord> {
+        val file = failuresFile
+        if (!file.exists()) return LinkedHashMap()
+        return runCatching {
+            val raw = file.readText(Charsets.UTF_8)
+            val arr = gson.fromJson(raw, Array<AlistSyncFailureRecord>::class.java).orEmpty()
+            val map = LinkedHashMap<String, AlistSyncFailureRecord>(arr.size)
+            for (item in arr) {
+                val clean = item?.sanitized() ?: continue
+                map[clean.localPath.lowercase(Locale.ROOT)] = clean
+            }
+            map
+        }.getOrElse {
+            Log.w(TAG, "Failed to read sync failures cache", it)
+            LinkedHashMap()
+        }
+    }
+
+    private fun saveFailuresInternal(map: Map<String, AlistSyncFailureRecord>) {
+        runCatching {
+            val parent = failuresFile.parentFile
+            if (parent != null && !parent.exists()) parent.mkdirs()
+            val tmp = File(failuresFile.parentFile, "$FAILURES_FILE_NAME.tmp")
+            tmp.writeText(gson.toJson(map.values.toTypedArray()), Charsets.UTF_8)
+            if (failuresFile.exists()) failuresFile.delete()
+            if (!tmp.renameTo(failuresFile)) {
+                tmp.copyTo(failuresFile, overwrite = true)
+                tmp.delete()
+            }
+        }.onFailure {
+            Log.e(TAG, "Failed to persist sync failures cache", it)
         }
     }
 
@@ -957,28 +1192,41 @@ class AlistAutoSyncService @Inject constructor(
                 includeVideos = cfg.includeVideos,
                 skipHiddenVault = cfg.skipHiddenVaultFiles
             )
-            val ledgerSnapshot = ledgerMutex.withLock { HashMap(ledgerCache) }
+            val (ledgerSnapshot, failuresSnapshot) = ledgerMutex.withLock {
+                HashMap(ledgerCache) to HashMap(failuresCache)
+            }
             val (syncedCount, syncedBytes) = summarizeLedger(ledgerSnapshot)
 
             var pendingCount = 0
             var pendingBytes = 0L
+            var skippedOversizeCount = 0
+            var skippedFailedCount = 0
             var scopeTotalCount = 0
             var scopeTotalBytes = 0L
             val pendingLocal = HashSet<String>()
             val pendingDirs = HashSet<String>()
+            val nowMs = System.currentTimeMillis()
 
             for (f in files) {
                 val len = f.length().coerceAtLeast(0L)
                 scopeTotalCount++
                 scopeTotalBytes += len
-                if (needsUpload(f.absolutePath, len, f.lastModified(), ledgerSnapshot)) {
-                    pendingCount++
-                    pendingBytes += len
-                    val normLocal = PrivacyVaultService.normalizeMatchPath(f.absolutePath)
-                    if (normLocal.isNotEmpty()) {
-                        pendingLocal.add(normLocal)
-                        pendingDirs.addAll(extractAncestorDirs(normLocal))
-                    }
+                if (!needsUpload(f.absolutePath, len, f.lastModified(), ledgerSnapshot)) continue
+                if (!matchesMaxSizeMb(len, cfg.maxUploadFileSizeMb)) {
+                    skippedOversizeCount++
+                    continue
+                }
+                val failRec = failuresSnapshot[f.absolutePath.lowercase(Locale.ROOT)]
+                if (shouldSkipFailedFile(failRec, len, f.lastModified(), manual = false, nowMs = nowMs)) {
+                    skippedFailedCount++
+                    continue
+                }
+                pendingCount++
+                pendingBytes += len
+                val normLocal = PrivacyVaultService.normalizeMatchPath(f.absolutePath)
+                if (normLocal.isNotEmpty()) {
+                    pendingLocal.add(normLocal)
+                    pendingDirs.addAll(extractAncestorDirs(normLocal))
                 }
             }
 
@@ -990,6 +1238,8 @@ class AlistAutoSyncService @Inject constructor(
                     syncedBytes = syncedBytes,
                     pendingCount = pendingCount,
                     pendingBytes = pendingBytes,
+                    skippedOversizeCount = skippedOversizeCount,
+                    skippedFailedCount = skippedFailedCount,
                     localScopeTotalCount = scopeTotalCount,
                     localScopeTotalBytes = scopeTotalBytes,
                     syncedLocalPaths = syncedLocal,
@@ -1010,15 +1260,48 @@ class AlistAutoSyncService @Inject constructor(
     /**
      * 触发一次增量同步任务（manual = true 立即执行；manual = false 遵守 Wi-Fi / 充电与自动开关策略）
      */
-    fun syncNow(manual: Boolean = true): Job {
+    fun syncNow(manual: Boolean = true, includeFailedRetry: Boolean = false): Job {
         if (_stateFlow.value.isSyncing && activeSyncJob?.isActive == true) {
             return activeSyncJob!!
         }
         val job = scope.launch {
-            runSyncInternal(manual)
+            runSyncInternal(manual = manual, includeFailedRetry = includeFailedRetry)
         }
         activeSyncJob = job
         return job
+    }
+
+    /**
+     * 清空失败隔离记录并立即触发一次手动同步，重新尝试此前被跳过的大文件或失败项。
+     */
+    fun retryFailedUploads(): Job {
+        if (_stateFlow.value.isSyncing && activeSyncJob?.isActive == true) {
+            return activeSyncJob!!
+        }
+        val job = scope.launch {
+            ledgerMutex.withLock {
+                failuresCache.clear()
+                saveFailuresInternal(failuresCache)
+            }
+            _stateFlow.update { it.copy(skippedFailedCount = 0) }
+            runSyncInternal(manual = true, includeFailedRetry = true)
+        }
+        activeSyncJob = job
+        return job
+    }
+
+    suspend fun clearFailedRecords() = withContext(Dispatchers.IO) {
+        ledgerMutex.withLock {
+            failuresCache.clear()
+            saveFailuresInternal(failuresCache)
+        }
+        _stateFlow.update {
+            it.copy(
+                skippedFailedCount = 0,
+                lastStatusText = "已清除失败跳过记录"
+            )
+        }
+        scanPendingStats()
     }
 
     fun stopSync() {
@@ -1030,6 +1313,11 @@ class AlistAutoSyncService @Inject constructor(
                 syncDirection = "idle",
                 currentFileName = "",
                 currentLocalPath = "",
+                currentFileSentBytes = 0L,
+                currentFileTotalBytes = 0L,
+                currentFileSpeedBps = 0L,
+                currentFileStage = "",
+                currentServerProgress = -1f,
                 lastStatusText = "已手动暂停同步"
             )
         }
@@ -1039,12 +1327,15 @@ class AlistAutoSyncService @Inject constructor(
         ledgerMutex.withLock {
             ledgerCache.clear()
             saveLedgerInternal(ledgerCache)
+            failuresCache.clear()
+            saveFailuresInternal(failuresCache)
         }
         _stateFlow.update {
             it.copy(
                 syncedCount = 0,
                 syncedBytes = 0L,
                 failedCount = 0,
+                skippedFailedCount = 0,
                 recentLogs = emptyList(),
                 syncedLocalPaths = emptySet(),
                 syncedRemotePaths = emptySet(),
@@ -1180,7 +1471,7 @@ class AlistAutoSyncService @Inject constructor(
         }
     }
 
-    private suspend fun runSyncInternal(manual: Boolean) = syncMutex.withLock {
+    private suspend fun runSyncInternal(manual: Boolean, includeFailedRetry: Boolean = false) = syncMutex.withLock {
         val syncCfg = _configFlow.value
         if (!manual && !syncCfg.enabled) return@withLock
 
@@ -1223,6 +1514,11 @@ class AlistAutoSyncService @Inject constructor(
                 syncDirection = "upload",
                 currentFileName = "正在扫描待同步媒体...",
                 currentLocalPath = "",
+                currentFileSentBytes = 0L,
+                currentFileTotalBytes = 0L,
+                currentFileSpeedBps = 0L,
+                currentFileStage = "",
+                currentServerProgress = -1f,
                 completedInRun = 0,
                 totalInRun = 0,
                 uploadedBytesInRun = 0L,
@@ -1236,10 +1532,32 @@ class AlistAutoSyncService @Inject constructor(
                 includeVideos = syncCfg.includeVideos,
                 skipHiddenVault = syncCfg.skipHiddenVaultFiles
             )
-            val ledgerSnapshot = ledgerMutex.withLock { HashMap(ledgerCache) }
-            val pendingFiles = allFiles.filter { f ->
-                needsUpload(f.absolutePath, f.length(), f.lastModified(), ledgerSnapshot)
+            val (ledgerSnapshot, failuresSnapshot) = ledgerMutex.withLock {
+                HashMap(ledgerCache) to HashMap(failuresCache)
             }
+            val nowStartMs = System.currentTimeMillis()
+            var skippedOversizeCount = 0
+            var skippedFailedCount = 0
+            val rawPendingFiles = ArrayList<File>()
+            for (f in allFiles) {
+                val len = f.length().coerceAtLeast(0L)
+                val mod = f.lastModified()
+                if (!needsUpload(f.absolutePath, len, mod, ledgerSnapshot)) continue
+                if (!matchesMaxSizeMb(len, syncCfg.maxUploadFileSizeMb)) {
+                    skippedOversizeCount++
+                    continue
+                }
+                if (!includeFailedRetry) {
+                    val failRec = failuresSnapshot[f.absolutePath.lowercase(Locale.ROOT)]
+                    if (shouldSkipFailedFile(failRec, len, mod, manual = manual, nowMs = nowStartMs)) {
+                        skippedFailedCount++
+                        continue
+                    }
+                }
+                rawPendingFiles.add(f)
+            }
+            // 小文件优先上传，避免大视频卡住新增照片备份
+            val pendingFiles = sortPendingFilesSmallestFirst(rawPendingFiles)
 
             val scopeBytes = allFiles.sumOf { it.length().coerceAtLeast(0L) }
             val pendingBytes = pendingFiles.sumOf { it.length().coerceAtLeast(0L) }
@@ -1249,6 +1567,8 @@ class AlistAutoSyncService @Inject constructor(
                     totalInRun = pendingFiles.size,
                     pendingCount = pendingFiles.size,
                     pendingBytes = pendingBytes,
+                    skippedOversizeCount = skippedOversizeCount,
+                    skippedFailedCount = skippedFailedCount,
                     localScopeTotalCount = allFiles.size,
                     localScopeTotalBytes = scopeBytes
                 )
@@ -1256,12 +1576,23 @@ class AlistAutoSyncService @Inject constructor(
 
             if (pendingFiles.isEmpty()) {
                 val now = System.currentTimeMillis()
-                val msg = "本机相册已全部同步至 AList（共 ${allFiles.size} 项）"
+                val msg = buildString {
+                    append("本机相册已同步完成（共 ${allFiles.size} 项）")
+                    if (skippedOversizeCount > 0) append("，跳过超限 $skippedOversizeCount 项")
+                    if (skippedFailedCount > 0) append("，已隔离失败 $skippedFailedCount 项")
+                }
                 persistLastStatus(now, msg)
                 _stateFlow.update {
                     it.copy(
                         isSyncing = false,
+                        syncDirection = "idle",
                         currentFileName = "",
+                        currentLocalPath = "",
+                        currentFileSentBytes = 0L,
+                        currentFileTotalBytes = 0L,
+                        currentFileSpeedBps = 0L,
+                        currentFileStage = "",
+                        currentServerProgress = -1f,
                         lastSyncAtMs = now,
                         lastStatusText = msg
                     )
@@ -1314,6 +1645,11 @@ class AlistAutoSyncService @Inject constructor(
                     it.copy(
                         currentFileName = file.name,
                         currentLocalPath = file.absolutePath,
+                        currentFileSentBytes = 0L,
+                        currentFileTotalBytes = fileLen,
+                        currentFileSpeedBps = 0L,
+                        currentFileStage = "uploading",
+                        currentServerProgress = -1f,
                         completedInRun = idx
                     )
                 }
@@ -1350,14 +1686,69 @@ class AlistAutoSyncService @Inject constructor(
                         status = "skipped_remote"
                         detail = "云端已存在同体积文件，秒传登记"
                     } else {
+                        var speedWindowStartNs = System.nanoTime()
+                        var speedWindowStartBytes = 0L
+                        var latestSpeedBps = 0L
+                        val uploadProgressCb: (Long, Long) -> Unit = { sent, total ->
+                            val nowNs = System.nanoTime()
+                            val elapsedNs = nowNs - speedWindowStartNs
+                            if (elapsedNs >= 600_000_000L && sent > speedWindowStartBytes) {
+                                val deltaBytes = sent - speedWindowStartBytes
+                                latestSpeedBps = ((deltaBytes.toDouble() * 1_000_000_000.0) / elapsedNs.toDouble()).toLong().coerceAtLeast(0L)
+                                speedWindowStartNs = nowNs
+                                speedWindowStartBytes = sent
+                            } else if (latestSpeedBps == 0L && elapsedNs > 100_000_000L && sent > 0L) {
+                                latestSpeedBps = ((sent.toDouble() * 1_000_000_000.0) / elapsedNs.toDouble()).toLong().coerceAtLeast(0L)
+                            }
+                            _stateFlow.update { st ->
+                                st.copy(
+                                    currentFileSentBytes = sent,
+                                    currentFileTotalBytes = total.coerceAtLeast(fileLen),
+                                    currentFileSpeedBps = latestSpeedBps,
+                                    currentFileStage = "uploading",
+                                    currentServerProgress = -1f
+                                )
+                            }
+                        }
+                        val serverProgressCb: (Float) -> Unit = { pct ->
+                            _stateFlow.update { st ->
+                                st.copy(
+                                    currentFileSentBytes = fileLen,
+                                    currentFileTotalBytes = fileLen,
+                                    currentFileSpeedBps = 0L,
+                                    currentFileStage = "server_transfer",
+                                    currentServerProgress = pct
+                                )
+                            }
+                        }
+
                         var uploadRes = runCatching {
-                            alistService.uploadFile(serverUrl, activeToken, remoteDir, file, remoteName)
+                            alistService.uploadFile(
+                                serverUrl = serverUrl,
+                                token = activeToken,
+                                remoteDir = remoteDir,
+                                localFile = file,
+                                remoteName = remoteName,
+                                onProgress = uploadProgressCb,
+                                onServerTaskProgress = serverProgressCb
+                            )
                         }
                         if (uploadRes.isFailure && AlistService.isAuthError(uploadRes.exceptionOrNull()?.message)) {
                             val refreshed = refreshToken()
                             if (!refreshed.isNullOrBlank()) {
+                                speedWindowStartNs = System.nanoTime()
+                                speedWindowStartBytes = 0L
+                                latestSpeedBps = 0L
                                 uploadRes = runCatching {
-                                    alistService.uploadFile(serverUrl, refreshed, remoteDir, file, remoteName)
+                                    alistService.uploadFile(
+                                        serverUrl = serverUrl,
+                                        token = refreshed,
+                                        remoteDir = remoteDir,
+                                        localFile = file,
+                                        remoteName = remoteName,
+                                        onProgress = uploadProgressCb,
+                                        onServerTaskProgress = serverProgressCb
+                                    )
                                 }
                             }
                         }
@@ -1403,7 +1794,12 @@ class AlistAutoSyncService @Inject constructor(
                         syncedAtMs = System.currentTimeMillis()
                     )
                     val (syncedCount, syncedBytes) = ledgerMutex.withLock {
-                        ledgerCache[file.absolutePath.lowercase(Locale.ROOT)] = record
+                        val keyLower = file.absolutePath.lowercase(Locale.ROOT)
+                        ledgerCache[keyLower] = record
+                        syncedRemoteToLocalMap[normalizeRemotePath(fullRemotePath).lowercase(Locale.ROOT)] = file.absolutePath
+                        if (failuresCache.remove(keyLower) != null) {
+                            saveFailuresInternal(failuresCache)
+                        }
                         dirtySinceSave++
                         if (dirtySinceSave >= 5) {
                             saveLedgerInternal(ledgerCache)
@@ -1424,10 +1820,15 @@ class AlistAutoSyncService @Inject constructor(
                     _stateFlow.update { st ->
                         st.copy(
                             completedInRun = idx + 1,
+                            currentFileSentBytes = 0L,
+                            currentFileTotalBytes = 0L,
+                            currentFileSpeedBps = 0L,
+                            currentFileStage = "",
+                            currentServerProgress = -1f,
                             uploadedBytesInRun = uploadedBytes,
                             syncedCount = syncedCount,
                             syncedBytes = syncedBytes,
-                            pendingCount = (pendingFiles.size - idx - 1 + failedCount).coerceAtLeast(0),
+                            pendingCount = (pendingFiles.size - idx - 1).coerceAtLeast(0),
                             pendingBytes = remainingPendingBytes,
                             recentLogs = (listOf(logEntry) + st.recentLogs).take(MAX_RECENT_LOGS)
                         )
@@ -1438,18 +1839,54 @@ class AlistAutoSyncService @Inject constructor(
                     failedCount++
                     val errMsg = e.message?.take(120).orEmpty().ifBlank { "上传异常" }
                     Log.w(TAG, "Upload failed for ${file.absolutePath} -> $fullRemotePath: $errMsg", e)
+                    val isPerm = isPermanentUploadFailure(errMsg)
+                    val quarantined = ledgerMutex.withLock {
+                        val keyLower = file.absolutePath.lowercase(Locale.ROOT)
+                        val prev = failuresCache[keyLower]
+                        val nextAttempts = if (prev != null && prev.sizeBytes == fileLen && abs(prev.modifiedMs - fileMod) <= MODIFIED_TOLERANCE_MS) {
+                            prev.attempts + 1
+                        } else {
+                            1
+                        }
+                        val nextRec = AlistSyncFailureRecord(
+                            localPath = file.absolutePath,
+                            sizeBytes = fileLen,
+                            modifiedMs = fileMod,
+                            attempts = nextAttempts,
+                            lastFailedAtMs = System.currentTimeMillis(),
+                            lastError = errMsg,
+                            permanentSkip = isPerm
+                        )
+                        failuresCache[keyLower] = nextRec
+                        saveFailuresInternal(failuresCache)
+                        shouldSkipFailedFile(nextRec, fileLen, fileMod, manual = false)
+                    }
+                    if (quarantined) {
+                        skippedFailedCount++
+                    }
+                    val detailMsg = if (quarantined) {
+                        "$errMsg（已隔离跳过，不影响后续新照片）"
+                    } else {
+                        errMsg
+                    }
                     val logEntry = AlistSyncLogEntry(
                         timestampMs = System.currentTimeMillis(),
                         fileName = file.name,
                         remotePath = fullRemotePath,
                         sizeBytes = fileLen,
                         status = "failed",
-                        detail = errMsg
+                        detail = detailMsg
                     )
                     _stateFlow.update { st ->
                         st.copy(
                             completedInRun = idx + 1,
+                            currentFileSentBytes = 0L,
+                            currentFileTotalBytes = 0L,
+                            currentFileSpeedBps = 0L,
+                            currentFileStage = "",
+                            currentServerProgress = -1f,
                             failedCount = failedCount,
+                            skippedFailedCount = skippedFailedCount,
                             recentLogs = (listOf(logEntry) + st.recentLogs).take(MAX_RECENT_LOGS)
                         )
                     }
@@ -1483,7 +1920,8 @@ class AlistAutoSyncService @Inject constructor(
                 if (uploadedBytes > 0L) append(" (${formatStorageBytes(uploadedBytes)})")
                 if (skippedRemoteCount > 0) append("，云端秒传 $skippedRemoteCount 项")
                 if (syncedTagCount > 0) append("，同步标签 $syncedTagCount 项")
-                if (failedCount > 0) append("，失败 $failedCount 项")
+                if (failedCount > 0) append("，失败 $failedCount 项（已自动隔离）")
+                if (skippedOversizeCount > 0) append("，跳过超限 $skippedOversizeCount 项")
             }
             val finalLedgerSnapshot = ledgerMutex.withLock { HashMap(ledgerCache) }
             val (syncedLocal, syncedRemote, syncedDirs) = buildLedgerIndexSets(finalLedgerSnapshot)
@@ -1498,6 +1936,13 @@ class AlistAutoSyncService @Inject constructor(
                     syncDirection = "idle",
                     currentFileName = "",
                     currentLocalPath = "",
+                    currentFileSentBytes = 0L,
+                    currentFileTotalBytes = 0L,
+                    currentFileSpeedBps = 0L,
+                    currentFileStage = "",
+                    currentServerProgress = -1f,
+                    skippedOversizeCount = skippedOversizeCount,
+                    skippedFailedCount = skippedFailedCount,
                     lastSyncAtMs = now,
                     lastStatusText = summary,
                     syncedLocalPaths = syncedLocal,
@@ -1519,6 +1964,11 @@ class AlistAutoSyncService @Inject constructor(
                     syncDirection = "idle",
                     currentFileName = "",
                     currentLocalPath = "",
+                    currentFileSentBytes = 0L,
+                    currentFileTotalBytes = 0L,
+                    currentFileSpeedBps = 0L,
+                    currentFileStage = "",
+                    currentServerProgress = -1f,
                     lastStatusText = reason
                 )
             }
@@ -1533,6 +1983,11 @@ class AlistAutoSyncService @Inject constructor(
                     syncDirection = "idle",
                     currentFileName = "",
                     currentLocalPath = "",
+                    currentFileSentBytes = 0L,
+                    currentFileTotalBytes = 0L,
+                    currentFileSpeedBps = 0L,
+                    currentFileStage = "",
+                    currentServerProgress = -1f,
                     lastStatusText = msg
                 )
             }
@@ -1800,6 +2255,13 @@ class AlistAutoSyncService @Inject constructor(
                 }
 
                 val missingRemote = remoteFiles.filter { info ->
+                    val ext = info.name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                    if (syncCfg.pullSkipVideos && ext in SupportedImageFormats.VIDEO_EXTENSIONS) {
+                        return@filter false
+                    }
+                    if (!matchesMaxSizeMb(info.size, syncCfg.pullMaxFileSizeMb)) {
+                        return@filter false
+                    }
                     val normPath = normalizeRemotePath(info.path)
                     if (isInternalRecoveryPath(normPath)) return@filter false
                     val rel = if (normPath.startsWith(normDevicePrefix, ignoreCase = true)) {
@@ -1816,6 +2278,9 @@ class AlistAutoSyncService @Inject constructor(
                         manifestEntry?.relativePath ?: rel,
                         info.name
                     )
+                    if (!matchesSelectedPullFolders(localTarget, syncCfg.selectedLocalDirs, syncCfg.pullSelectedFoldersOnly)) {
+                        return@filter false
+                    }
                     if (localTarget.lowercase(Locale.ROOT) in vaultOrigPaths ||
                         PrivacyVaultService.normalizeMatchPath(localTarget) in vaultOrigPaths
                     ) {
@@ -1826,11 +2291,16 @@ class AlistAutoSyncService @Inject constructor(
                         it.remotePath.equals(normPath, ignoreCase = true) && File(it.localPath).isFile
                     }
                     !targetFile.isFile && !trackedElsewhere
-                }
+                }.sortedBy { it.size.coerceAtLeast(0L) }
 
                 _stateFlow.update {
                     it.copy(
                         syncDirection = "download",
+                        currentFileSentBytes = 0L,
+                        currentFileTotalBytes = 0L,
+                        currentFileSpeedBps = 0L,
+                        currentFileStage = "",
+                        currentServerProgress = -1f,
                         totalInRun = missingRemote.size,
                         completedInRun = 0
                     )
@@ -1855,8 +2325,38 @@ class AlistAutoSyncService @Inject constructor(
                             syncDirection = "download",
                             currentFileName = info.name,
                             currentLocalPath = localTarget,
+                            currentFileSentBytes = 0L,
+                            currentFileTotalBytes = info.size.coerceAtLeast(0L),
+                            currentFileSpeedBps = 0L,
+                            currentFileStage = "downloading",
+                            currentServerProgress = -1f,
                             completedInRun = idx
                         )
+                    }
+
+                    var dlSpeedWindowStartNs = System.nanoTime()
+                    var dlSpeedWindowStartBytes = 0L
+                    var dlLatestSpeedBps = 0L
+                    val dlProgressCb: (Long, Long) -> Unit = { got, total ->
+                        val nowNs = System.nanoTime()
+                        val elapsedNs = nowNs - dlSpeedWindowStartNs
+                        if (elapsedNs >= 600_000_000L && got > dlSpeedWindowStartBytes) {
+                            val delta = got - dlSpeedWindowStartBytes
+                            dlLatestSpeedBps = ((delta.toDouble() * 1_000_000_000.0) / elapsedNs.toDouble()).toLong().coerceAtLeast(0L)
+                            dlSpeedWindowStartNs = nowNs
+                            dlSpeedWindowStartBytes = got
+                        } else if (dlLatestSpeedBps == 0L && elapsedNs > 100_000_000L && got > 0L) {
+                            dlLatestSpeedBps = ((got.toDouble() * 1_000_000_000.0) / elapsedNs.toDouble()).toLong().coerceAtLeast(0L)
+                        }
+                        _stateFlow.update { st ->
+                            st.copy(
+                                currentFileSentBytes = got,
+                                currentFileTotalBytes = if (total > 0L) total else info.size.coerceAtLeast(0L),
+                                currentFileSpeedBps = dlLatestSpeedBps,
+                                currentFileStage = "downloading",
+                                currentServerProgress = -1f
+                            )
+                        }
                     }
 
                     val outFile = File(localTarget)
@@ -1865,17 +2365,22 @@ class AlistAutoSyncService @Inject constructor(
                         token = activeToken,
                         path = normPath,
                         destFile = outFile,
-                        expectedSize = info.size
+                        expectedSize = info.size,
+                        onProgress = dlProgressCb
                     )
                     if (dl.isFailure && AlistService.isAuthError(dl.exceptionOrNull()?.message)) {
                         val refreshed = refreshToken()
                         if (!refreshed.isNullOrBlank()) {
+                            dlSpeedWindowStartNs = System.nanoTime()
+                            dlSpeedWindowStartBytes = 0L
+                            dlLatestSpeedBps = 0L
                             dl = alistService.downloadFileToFileWithResume(
                                 serverUrl = serverUrl,
                                 token = refreshed,
                                 path = normPath,
                                 destFile = outFile,
-                                expectedSize = info.size
+                                expectedSize = info.size,
+                                onProgress = dlProgressCb
                             )
                         }
                     }
@@ -1898,6 +2403,7 @@ class AlistAutoSyncService @Inject constructor(
                     )
                     ledgerMutex.withLock {
                         ledgerCache[outFile.absolutePath.lowercase(Locale.ROOT)] = rec
+                        syncedRemoteToLocalMap[normPath.lowercase(Locale.ROOT)] = outFile.absolutePath
                     }
                     downloadedCount++
                     downloadedBytes += savedBytes
@@ -1912,6 +2418,11 @@ class AlistAutoSyncService @Inject constructor(
                     _stateFlow.update {
                         it.copy(
                             completedInRun = idx + 1,
+                            currentFileSentBytes = 0L,
+                            currentFileTotalBytes = 0L,
+                            currentFileSpeedBps = 0L,
+                            currentFileStage = "",
+                            currentServerProgress = -1f,
                             recentLogs = (listOf(logEntry) + it.recentLogs).take(MAX_RECENT_LOGS)
                         )
                     }
@@ -1963,6 +2474,11 @@ class AlistAutoSyncService @Inject constructor(
                         syncDirection = "idle",
                         currentFileName = "",
                         currentLocalPath = "",
+                        currentFileSentBytes = 0L,
+                        currentFileTotalBytes = 0L,
+                        currentFileSpeedBps = 0L,
+                        currentFileStage = "",
+                        currentServerProgress = -1f,
                         lastSyncAtMs = now,
                         lastStatusText = msg,
                         syncedCount = updatedLedger.size,
@@ -1978,7 +2494,15 @@ class AlistAutoSyncService @Inject constructor(
                 _syncEvents.tryEmit(msg)
             } else {
                 _stateFlow.update {
-                    it.copy(syncDirection = "idle", currentLocalPath = "")
+                    it.copy(
+                        syncDirection = "idle",
+                        currentLocalPath = "",
+                        currentFileSentBytes = 0L,
+                        currentFileTotalBytes = 0L,
+                        currentFileSpeedBps = 0L,
+                        currentFileStage = "",
+                        currentServerProgress = -1f
+                    )
                 }
             }
             if (downloadedCount > 0) {
@@ -1998,6 +2522,11 @@ class AlistAutoSyncService @Inject constructor(
                         syncDirection = "idle",
                         currentFileName = "",
                         currentLocalPath = "",
+                        currentFileSentBytes = 0L,
+                        currentFileTotalBytes = 0L,
+                        currentFileSpeedBps = 0L,
+                        currentFileStage = "",
+                        currentServerProgress = -1f,
                         lastStatusText = errMsg
                     )
                 }

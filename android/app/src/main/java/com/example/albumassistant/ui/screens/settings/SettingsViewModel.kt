@@ -2349,6 +2349,21 @@ class SettingsViewModel @Inject constructor(
         alistAutoSyncService.stopSync()
     }
 
+    fun retryFailedAlistUploads() {
+        viewModelScope.launch {
+            if (_uiState.value.sourceMode != "alist") {
+                _uiState.update { it.copy(error = "请先在「照片来源」开启 AList 网盘") }
+                return@launch
+            }
+            if (_uiState.value.alistUrl.isBlank()) {
+                _uiState.update { it.copy(error = "请先在「照片来源」填写 AList 地址并登录") }
+                return@launch
+            }
+            saveConfig(immediate = true)
+            alistAutoSyncService.retryFailedUploads()
+        }
+    }
+
     fun refreshAlistSyncMetadata() {
         viewModelScope.launch {
             _isLoadingAlistSyncMeta.value = true

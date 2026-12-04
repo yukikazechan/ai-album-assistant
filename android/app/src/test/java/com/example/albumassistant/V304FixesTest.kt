@@ -676,4 +676,317 @@ class V304FixesTest {
         assertTrue(jxlTint != avifTint)
         assertTrue(webpTint != avifTint)
     }
+
+    @Test
+    fun alistSyncedLocalPathBridge_resolvesExistingLocalCopyAndRejectsMissing() {
+        val tempDir = java.nio.file.Files.createTempDirectory("alist_local_bridge_test").toFile()
+        try {
+            val localFile = java.io.File(tempDir, "IMG_20261204.jpg").apply {
+                writeBytes(ByteArray(2048) { (it % 127).toByte() })
+            }
+            val missingFile = java.io.File(tempDir, "DELETED.jpg")
+
+            val ledger = linkedMapOf(
+                localFile.absolutePath.lowercase() to com.example.albumassistant.data.service.AlistSyncedFileRecord(
+                    localPath = localFile.absolutePath,
+                    remotePath = "/google/相册备份/V2509A/DCIM/Camera/IMG_20261204.jpg",
+                    sizeBytes = localFile.length(),
+                    modifiedMs = localFile.lastModified(),
+                    syncedAtMs = System.currentTimeMillis()
+                ),
+                missingFile.absolutePath.lowercase() to com.example.albumassistant.data.service.AlistSyncedFileRecord(
+                    localPath = missingFile.absolutePath,
+                    remotePath = "/google/相册备份/V2509A/DCIM/Camera/DELETED.jpg",
+                    sizeBytes = 1024L,
+                    modifiedMs = 1L,
+                    syncedAtMs = System.currentTimeMillis()
+                )
+            )
+
+            com.example.albumassistant.data.service.AlistAutoSyncService.updateSyncedRemoteToLocalIndex(ledger)
+
+            assertEquals(
+                localFile.absolutePath,
+                com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(
+                    "alist:///google/相册备份/V2509A/DCIM/Camera/IMG_20261204.jpg"
+                )
+            )
+            assertEquals(
+                localFile.absolutePath,
+                com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(
+                    "/google/相册备份/V2509A/DCIM/Camera/IMG_20261204.jpg"
+                )
+            )
+            assertEquals(
+                null,
+                com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(
+                    "alist:///google/相册备份/V2509A/DCIM/Camera/DELETED.jpg"
+                )
+            )
+            assertEquals(
+                null,
+                com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(
+                    "alist:///google/相册备份/V2509A/DCIM/Camera/CLOUD_ONLY.jpg"
+                )
+            )
+        } finally {
+            com.example.albumassistant.data.service.AlistAutoSyncService.updateSyncedRemoteToLocalIndex(emptyMap())
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun alistFailureBackoffAndFlexiblePolicies_isolateFailedLargeFilesAndSortSmallFirst() {
+        val now = 1_700_000_000_000L
+        assertTrue(com.example.albumassistant.data.service.AlistAutoSyncService.isPermanentUploadFailure("HTTP 413：单文件体积超过服务端上限"))
+        assertTrue(com.example.albumassistant.data.service.AlistAutoSyncService.isTransientTransportFailure("stream was reset: CANCEL"))
+        assertTrue(com.example.albumassistant.data.service.AlistAutoSyncService.isTransientTransportFailure("connection closed"))
+
+        // 413 永久隔离：无论自动或常规手动同步都跳过，避免拖累后续新照片
+        val rec413 = com.example.albumassistant.data.service.AlistSyncFailureRecord(
+            localPath = "/sdcard/Movies/huge.mp4",
+            sizeBytes = 700L * 1024L * 1024L,
+            modifiedMs = 10_000L,
+            attempts = 1,
+            lastFailedAtMs = now - 60_000L,
+            lastError = "HTTP 413",
+            permanentSkip = true
+        )
+        assertTrue(com.example.albumassistant.data.service.AlistAutoSyncService.shouldSkipFailedFile(rec413, 700L * 1024L * 1024L, 10_000L, manual = false, nowMs = now))
+        assertTrue(com.example.albumassistant.data.service.AlistAutoSyncService.shouldSkipFailedFile(rec413, 700L * 1024L * 1024L, 10_000L, manual = true, nowMs = now))
+
+        // 大文件（>= 32MB）遇到 stream reset 失败 1 次后即进入冷却隔离，防止新拍照片每次都带起 700MB 重传
+        val recBigReset = com.example.albumassistant.data.service.AlistSyncFailureRecord(
+            localPath = "/sdcard/Movies/big.mp4",
+            sizeBytes = 200L * 1024L * 1024L,
+            modifiedMs = 20_000L,
+            attempts = 1,
+            lastFailedAtMs = now - 5 * 60_000L,
+            lastError = "stream was reset: CANCEL",
+            permanentSkip = false
+        )
+        assertTrue(com.example.albumassistant.data.service.AlistAutoSyncService.shouldSkipFailedFile(recBigReset, 200L * 1024L * 1024L, 20_000L, manual = false, nowMs = now))
+        assertTrue(com.example.albumassistant.data.service.AlistAutoSyncService.shouldSkipFailedFile(recBigReset, 200L * 1024L * 1024L, 20_000L, manual = true, nowMs = now))
+        // 文件被重新修改/压缩后体积变化，自动恢复可同步
+        assertFalse(com.example.albumassistant.data.service.AlistAutoSyncService.shouldSkipFailedFile(recBigReset, 15L * 1024L * 1024L, 20_000L, manual = false, nowMs = now))
+
+        // 小照片失败 1 次允许下次自动重试；连续失败 2 次才隔离
+        val recSmallOnce = com.example.albumassistant.data.service.AlistSyncFailureRecord(
+            localPath = "/sdcard/DCIM/a.jpg",
+            sizeBytes = 2L * 1024L * 1024L,
+            modifiedMs = 30_000L,
+            attempts = 1,
+            lastFailedAtMs = now - 60_000L
+        )
+        assertFalse(com.example.albumassistant.data.service.AlistAutoSyncService.shouldSkipFailedFile(recSmallOnce, 2L * 1024L * 1024L, 30_000L, manual = false, nowMs = now))
+        assertTrue(com.example.albumassistant.data.service.AlistAutoSyncService.shouldSkipFailedFile(recSmallOnce.copy(attempts = 2), 2L * 1024L * 1024L, 30_000L, manual = false, nowMs = now))
+
+        // 体积上限与指定目录拉回过滤
+        assertTrue(com.example.albumassistant.data.service.AlistAutoSyncService.matchesMaxSizeMb(50L * 1024L * 1024L, 0))
+        assertTrue(com.example.albumassistant.data.service.AlistAutoSyncService.matchesMaxSizeMb(50L * 1024L * 1024L, 50))
+        assertFalse(com.example.albumassistant.data.service.AlistAutoSyncService.matchesMaxSizeMb(51L * 1024L * 1024L, 50))
+        assertTrue(
+            com.example.albumassistant.data.service.AlistAutoSyncService.matchesSelectedPullFolders(
+                "/storage/emulated/0/DCIM/Camera/a.jpg",
+                listOf("/storage/emulated/0/DCIM/Camera"),
+                onlySelected = true
+            )
+        )
+        assertFalse(
+            com.example.albumassistant.data.service.AlistAutoSyncService.matchesSelectedPullFolders(
+                "/storage/emulated/0/Movies/big.mp4",
+                listOf("/storage/emulated/0/DCIM/Camera"),
+                onlySelected = true
+            )
+        )
+
+        // 待同步队列小文件优先排序
+        val tmp = java.nio.file.Files.createTempDirectory("sort_small_first").toFile()
+        try {
+            val big = java.io.File(tmp, "big.mp4").apply { writeBytes(ByteArray(40_000)) }
+            val small = java.io.File(tmp, "small.jpg").apply { writeBytes(ByteArray(1_000)) }
+            val mid = java.io.File(tmp, "mid.png").apply { writeBytes(ByteArray(10_000)) }
+            val sorted = com.example.albumassistant.data.service.AlistAutoSyncService.sortPendingFilesSmallestFirst(listOf(big, mid, small))
+            assertEquals(listOf("small.jpg", "mid.png", "big.mp4"), sorted.map { it.name })
+        } finally {
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun alistRuntimeState_singleLargeVideoReportsSmoothByteAndServerProgress() {
+        val uploadingHalf = com.example.albumassistant.data.service.AlistSyncRuntimeState(
+            isSyncing = true,
+            syncDirection = "upload",
+            completedInRun = 0,
+            totalInRun = 1,
+            currentFileSentBytes = 350L * 1024L * 1024L,
+            currentFileTotalBytes = 700L * 1024L * 1024L,
+            currentFileStage = "uploading"
+        )
+        assertEquals(50, uploadingHalf.currentFilePercent())
+        // 700MB 大文件上传 50% -> 整体进度应平滑处于 ~42.5% 而非 0%
+        assertTrue("Expected > 0.40f, got ${uploadingHalf.overallRunFraction()}", uploadingHalf.overallRunFraction() in 0.40f..0.45f)
+
+        val serverTransfer = uploadingHalf.copy(
+            currentFileSentBytes = 700L * 1024L * 1024L,
+            currentFileStage = "server_transfer",
+            currentServerProgress = 60f
+        )
+        assertEquals(60, serverTransfer.currentFilePercent())
+        assertTrue("Expected ~0.94f, got ${serverTransfer.overallRunFraction()}", serverTransfer.overallRunFraction() in 0.92f..0.96f)
+
+        val downloadingHalf = com.example.albumassistant.data.service.AlistSyncRuntimeState(
+            isSyncing = true,
+            syncDirection = "download",
+            completedInRun = 0,
+            totalInRun = 1,
+            currentFileSentBytes = 250L * 1024L * 1024L,
+            currentFileTotalBytes = 500L * 1024L * 1024L,
+            currentFileStage = "downloading"
+        )
+        assertEquals(50, downloadingHalf.currentFilePercent())
+        assertTrue("Expected ~0.50f, got ${downloadingHalf.overallRunFraction()}", downloadingHalf.overallRunFraction() in 0.49f..0.51f)
+    }
+
+    @Test
+    fun animatedImageSizeEstimate_preservesMultiFrameScaleInsteadOfSingleStaticFrame() {
+        // 10 MB 720x720 动态 GIF -> AVIF / JXL / WebP 应为 MB 级多帧体积，绝不能被压成 25KB 单张静态首帧
+        val gifBytes = 10L * 1024L * 1024L
+        val gifToAvif = ImageTransformService.estimateConvertedSize(
+            beforeBytes = gifBytes,
+            sourceExt = "gif",
+            targetFormat = TargetImageFormat.AVIF,
+            quality = 72,
+            sourceWidth = 720,
+            sourceHeight = 720,
+            outputWidth = 720,
+            outputHeight = 720,
+            isAnimatedImage = true
+        )
+        val gifToJxl = ImageTransformService.estimateConvertedSize(
+            beforeBytes = gifBytes,
+            sourceExt = "gif",
+            targetFormat = TargetImageFormat.JXL,
+            quality = 78,
+            sourceWidth = 720,
+            sourceHeight = 720,
+            outputWidth = 720,
+            outputHeight = 720,
+            isAnimatedImage = true
+        )
+        assertTrue("10MB GIF->AVIF should estimate multi-frame (>1MB), got ${gifToAvif.estimatedBytes}", gifToAvif.estimatedBytes in 1_200_000L..3_500_000L)
+        assertTrue("10MB GIF->JXL should estimate multi-frame (>1.5MB), got ${gifToJxl.estimatedBytes}", gifToJxl.estimatedBytes in 1_800_000L..4_500_000L)
+        assertTrue("JXL animated estimate should exceed AVIF at default Q", gifToJxl.estimatedBytes > gifToAvif.estimatedBytes)
+
+        // 4 MB 720x720 动态 WebP -> AVIF 应约为 2.4 MB，而非单帧 ~20 KB
+        val animWebpBytes = 4L * 1024L * 1024L
+        val webpAnimToAvif = ImageTransformService.estimateConvertedSize(
+            beforeBytes = animWebpBytes,
+            sourceExt = "webp",
+            targetFormat = TargetImageFormat.AVIF,
+            quality = 72,
+            sourceWidth = 720,
+            sourceHeight = 720,
+            outputWidth = 720,
+            outputHeight = 720,
+            isAnimatedImage = true
+        )
+        assertTrue("4MB animated WebP->AVIF should stay multi-frame (~2.4MB), got ${webpAnimToAvif.estimatedBytes}", webpAnimToAvif.estimatedBytes in 1_800_000L..3_200_000L)
+
+        // 3 MB 720x720 动态 AVIF -> JXL 应为多帧体积 (>2.5MB)，绝不能掉到单帧几十 KB
+        val animAvifBytes = 3L * 1024L * 1024L
+        val avifAnimToJxl = ImageTransformService.estimateConvertedSize(
+            beforeBytes = animAvifBytes,
+            sourceExt = "avif",
+            targetFormat = TargetImageFormat.JXL,
+            quality = 78,
+            sourceWidth = 720,
+            sourceHeight = 720,
+            outputWidth = 720,
+            outputHeight = 720,
+            isAnimatedImage = true
+        )
+        assertTrue("3MB animated AVIF->JXL should stay multi-frame (>2.5MB), got ${avifAnimToJxl.estimatedBytes}", avifAnimToJxl.estimatedBytes >= 2_500_000L)
+
+        // 若把 10MB 动态 GIF 转成静态 JPG，只导出首帧静图，估算应回落到单帧体量 (< 400KB)
+        val gifToStaticJpg = ImageTransformService.estimateConvertedSize(
+            beforeBytes = gifBytes,
+            sourceExt = "gif",
+            targetFormat = TargetImageFormat.JPEG,
+            quality = 85,
+            sourceWidth = 720,
+            sourceHeight = 720,
+            outputWidth = 720,
+            outputHeight = 720,
+            isAnimatedImage = true
+        )
+        assertTrue("10MB GIF->static JPG exports 1 frame (<400KB), got ${gifToStaticJpg.estimatedBytes}", gifToStaticJpg.estimatedBytes < 400_000L)
+    }
+
+    @Test
+    fun alistFileOperations_uploadReportsLiveByteAndServerTaskProgress() = kotlinx.coroutines.runBlocking {
+        val tempFile = java.nio.file.Files.createTempFile("alist_progress_upload", ".bin").toFile()
+        try {
+            val payload = ByteArray(256 * 1024) { (it % 251).toByte() }
+            tempFile.writeBytes(payload)
+
+            val replies = java.util.ArrayDeque(
+                listOf(
+                    """{"code":200,"message":"success","data":null}""",
+                    """{"code":200,"message":"success","data":{"task":{"id":"tid-99","state":1,"progress":10.0}}}""",
+                    """{"code":200,"message":"success","data":{"id":"tid-99","state":1,"progress":65.0}}""",
+                    """{"code":200,"message":"success","data":{"id":"tid-99","state":2,"progress":100.0}}""",
+                    """{"code":200,"message":"success","data":{"content":[{"name":"demo.bin","size":${payload.size},"is_dir":false}]}}"""
+                )
+            )
+            var putBodyLen = 0L
+            val client = okhttp3.OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    if (req.url.encodedPath == "/api/fs/put") {
+                        val buf = okio.Buffer()
+                        req.body?.writeTo(buf)
+                        putBodyLen = buf.size
+                    }
+                    val bodyStr = replies.removeFirst()
+                    okhttp3.Response.Builder()
+                        .request(req)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(okhttp3.ResponseBody.create(null, bodyStr))
+                        .build()
+                }
+                .build()
+
+            val byteEvents = mutableListOf<Pair<Long, Long>>()
+            val serverPcts = mutableListOf<Float>()
+            val ops = com.example.albumassistant.data.service.AlistFileOperations(
+                client = client,
+                pollDelayMs = 0L,
+                maxPolls = 10
+            )
+            val ok = ops.uploadFile(
+                server = "https://alist.test",
+                token = "tok",
+                remoteDir = "/backup",
+                localFile = tempFile,
+                remoteName = "demo.bin",
+                onProgress = { sent, total -> byteEvents.add(sent to total) },
+                onServerTaskProgress = { pct -> serverPcts.add(pct) }
+            )
+            assertTrue(ok)
+            assertEquals(payload.size.toLong(), putBodyLen)
+            assertTrue("Expected byte progress events, got $byteEvents", byteEvents.isNotEmpty())
+            assertEquals(payload.size.toLong(), byteEvents.last().first)
+            assertEquals(payload.size.toLong(), byteEvents.last().second)
+            assertTrue(
+                "Expected server progress 10, 65, 100, got $serverPcts",
+                serverPcts.contains(10f) && serverPcts.contains(65f) && serverPcts.contains(100f)
+            )
+        } finally {
+            tempFile.delete()
+        }
+    }
 }

@@ -253,6 +253,12 @@ fun ImageViewerScreen(
 
     // 当前页媒体分辨率与分块超清状态（供顶栏副标题、全屏右下角极简角标与详情页文件信息共享）
     val currentPagePath = imageList.getOrNull(pagerState.currentPage).orEmpty()
+    val currentSyncedLocalPath = remember(currentPagePath) {
+        if (currentPagePath.startsWith("alist://")) {
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(currentPagePath)
+        } else null
+    }
+    val currentEffectiveProbePath = currentSyncedLocalPath ?: currentPagePath
     val isCurrentPageVideo = com.example.albumassistant.data.service.SupportedImageFormats.isVideoName(currentPagePath)
     var currentResolution by remember(currentPagePath) {
         mutableStateOf<com.example.albumassistant.data.service.MediaResolutionInfo?>(null)
@@ -260,12 +266,12 @@ fun ImageViewerScreen(
     var activeTileStatus by remember(currentPagePath) {
         mutableStateOf<ViewerTileStatus?>(null)
     }
-    androidx.compose.runtime.LaunchedEffect(currentPagePath, isCurrentPageVideo) {
+    androidx.compose.runtime.LaunchedEffect(currentPagePath, currentEffectiveProbePath, isCurrentPageVideo) {
         activeTileStatus = null
-        if (currentPagePath.isNotBlank() && !currentPagePath.startsWith("alist://")) {
+        if (currentEffectiveProbePath.isNotBlank() && !currentEffectiveProbePath.startsWith("alist://")) {
             currentResolution = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 com.example.albumassistant.data.service.MediaDimensionProber.probe(
-                    path = currentPagePath,
+                    path = currentEffectiveProbePath,
                     isVideo = isCurrentPageVideo
                 )
             }
@@ -314,9 +320,15 @@ fun ImageViewerScreen(
                 val pageAsset = currentImage?.takeIf { it.path == path }
                 val isVideoMedia = com.example.albumassistant.data.service.SupportedImageFormats.isVideoName(path)
                 if (isVideoMedia) {
-                    val isAlistVideo = path.startsWith("alist://")
-                    val videoCandidates = remember(path, isAlistVideo, uiState.alistUrl, resolvedMedia, pageAsset) {
-                        if (!isAlistVideo) listOf(path)
+                    val syncedLocalVideo = remember(path) {
+                        if (path.startsWith("alist://")) {
+                            com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(path)
+                        } else null
+                    }
+                    val effectiveVideoPath = syncedLocalVideo ?: path
+                    val isAlistVideo = effectiveVideoPath.startsWith("alist://")
+                    val videoCandidates = remember(effectiveVideoPath, isAlistVideo, uiState.alistUrl, resolvedMedia, pageAsset) {
+                        if (!isAlistVideo) listOf(effectiveVideoPath)
                         else listOfNotNull(
                             resolvedMedia?.rawUrl?.takeIf { it.isNotBlank() },
                             pageAsset?.rawUrl?.takeIf { it.isNotBlank() },
@@ -334,22 +346,25 @@ fun ImageViewerScreen(
                         ).distinct()
                     }
                     com.example.albumassistant.ui.components.NativeVideoPlayer(
-                        videoPath = path,
+                        videoPath = effectiveVideoPath,
                         isCurrentPage = isCurrentPage,
                         isFullscreen = true,
                         onToggleFullscreen = { isFullscreen = false },
                         onOpenExternal = {
                             val asset = (pageAsset ?: ImageAsset(
                                 id = path,
-                                path = path,
+                                path = effectiveVideoPath,
                                 name = path.substringAfterLast('/'),
                                 format = path.substringAfterLast('.', "").uppercase()
-                            )).copy(rawUrl = resolvedMedia?.rawUrl ?: pageAsset?.rawUrl)
+                            )).copy(
+                                path = effectiveVideoPath,
+                                rawUrl = if (syncedLocalVideo != null) null else (resolvedMedia?.rawUrl ?: pageAsset?.rawUrl)
+                            )
                             openImageExternally(context, asset, uiState.alistUrl)
                         },
                         streamCandidates = videoCandidates,
-                        rawHeaders = resolvedMedia?.rawHeaders.orEmpty(),
-                        posterUrl = resolvedMedia?.thumbUrl ?: pageAsset?.thumbUrl,
+                        rawHeaders = if (syncedLocalVideo != null) emptyMap() else resolvedMedia?.rawHeaders.orEmpty(),
+                        posterUrl = if (syncedLocalVideo != null) null else (resolvedMedia?.thumbUrl ?: pageAsset?.thumbUrl),
                         alistUrl = uiState.alistUrl,
                         alistToken = uiState.alistToken,
                         onRequestRefreshAlist = if (isAlistVideo) {
@@ -621,6 +636,9 @@ fun ImageViewerScreen(
                             if (!resShort.isNullOrBlank()) {
                                 add(resShort)
                             }
+                            if (currentPagePath.startsWith("alist://") && currentSyncedLocalPath != null) {
+                                add("本地直读")
+                            }
                         }
                         Column {
                             Text(
@@ -759,9 +777,15 @@ fun ImageViewerScreen(
                     val pageAsset = currentImage?.takeIf { it.path == path }
                     val isVideoMedia = com.example.albumassistant.data.service.SupportedImageFormats.isVideoName(path)
                     if (isVideoMedia) {
-                        val isAlistVideo = path.startsWith("alist://")
-                        val videoCandidates = remember(path, isAlistVideo, uiState.alistUrl, resolvedMedia, pageAsset) {
-                            if (!isAlistVideo) listOf(path)
+                        val syncedLocalVideo = remember(path) {
+                            if (path.startsWith("alist://")) {
+                                com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(path)
+                            } else null
+                        }
+                        val effectiveVideoPath = syncedLocalVideo ?: path
+                        val isAlistVideo = effectiveVideoPath.startsWith("alist://")
+                        val videoCandidates = remember(effectiveVideoPath, isAlistVideo, uiState.alistUrl, resolvedMedia, pageAsset) {
+                            if (!isAlistVideo) listOf(effectiveVideoPath)
                             else listOfNotNull(
                                 resolvedMedia?.rawUrl?.takeIf { it.isNotBlank() },
                                 pageAsset?.rawUrl?.takeIf { it.isNotBlank() },
@@ -779,7 +803,7 @@ fun ImageViewerScreen(
                             ).distinct()
                         }
                         com.example.albumassistant.ui.components.NativeVideoPlayer(
-                            videoPath = path,
+                            videoPath = effectiveVideoPath,
                             isCurrentPage = isCurrentPage,
                             isFullscreen = false,
                             onToggleFullscreen = {
@@ -789,15 +813,18 @@ fun ImageViewerScreen(
                             onOpenExternal = {
                                 val asset = (pageAsset ?: ImageAsset(
                                     id = path,
-                                    path = path,
+                                    path = effectiveVideoPath,
                                     name = path.substringAfterLast('/'),
                                     format = path.substringAfterLast('.', "").uppercase()
-                                )).copy(rawUrl = resolvedMedia?.rawUrl ?: pageAsset?.rawUrl)
+                                )).copy(
+                                    path = effectiveVideoPath,
+                                    rawUrl = if (syncedLocalVideo != null) null else (resolvedMedia?.rawUrl ?: pageAsset?.rawUrl)
+                                )
                                 openImageExternally(context, asset, uiState.alistUrl)
                             },
                             streamCandidates = videoCandidates,
-                            rawHeaders = resolvedMedia?.rawHeaders.orEmpty(),
-                            posterUrl = resolvedMedia?.thumbUrl ?: pageAsset?.thumbUrl,
+                            rawHeaders = if (syncedLocalVideo != null) emptyMap() else resolvedMedia?.rawHeaders.orEmpty(),
+                            posterUrl = if (syncedLocalVideo != null) null else (resolvedMedia?.thumbUrl ?: pageAsset?.thumbUrl),
                             alistUrl = uiState.alistUrl,
                             alistToken = uiState.alistToken,
                             onRequestRefreshAlist = if (isAlistVideo) {
@@ -1591,24 +1618,30 @@ private fun ZoomableImagePage(
     var isFingerDown by remember(path) { mutableStateOf(false) }
     var predictedZoomTarget by remember(path) { mutableStateOf<ViewerZoomTarget?>(null) }
 
-    val isAlist = path.startsWith("alist://")
-    val isLocalJxl = remember(path, isAlist) { !isAlist && path.endsWith(".jxl", ignoreCase = true) }
-    val isLocalAvif = remember(path, isAlist) { !isAlist && path.endsWith(".avif", ignoreCase = true) }
+    val syncedLocalPath = remember(path) {
+        if (path.startsWith("alist://")) {
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(path)
+        } else null
+    }
+    val effectivePath = syncedLocalPath ?: path
+    val isAlist = effectivePath.startsWith("alist://")
+    val isLocalJxl = remember(effectivePath, isAlist) { !isAlist && effectivePath.endsWith(".jxl", ignoreCase = true) }
+    val isLocalAvif = remember(effectivePath, isAlist) { !isAlist && effectivePath.endsWith(".avif", ignoreCase = true) }
     val isLocalTiledFormat = isLocalJxl || isLocalAvif
 
     // 极速探测本地图片原图分辨率与分块能力（LRU 缓存，< 0.2ms，覆盖 JXL / AVIF HEIF Grid / HEIC / JPG / PNG / WebP）
-    var mediaResInfo by remember(path, isAlist) {
+    var mediaResInfo by remember(effectivePath, isAlist) {
         mutableStateOf<com.example.albumassistant.data.service.MediaResolutionInfo?>(null)
     }
-    var mediaResProbed by remember(path, isAlist) {
+    var mediaResProbed by remember(effectivePath, isAlist) {
         mutableStateOf(isAlist)
     }
-    androidx.compose.runtime.LaunchedEffect(path, isAlist) {
-        if (!isAlist && path.isNotBlank()) {
+    androidx.compose.runtime.LaunchedEffect(effectivePath, isAlist) {
+        if (!isAlist && effectivePath.isNotBlank()) {
             mediaResProbed = false
             try {
                 mediaResInfo = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    com.example.albumassistant.data.service.MediaDimensionProber.probe(path, isVideo = false)
+                    com.example.albumassistant.data.service.MediaDimensionProber.probe(effectivePath, isVideo = false)
                 }
             } finally {
                 mediaResProbed = true
@@ -1911,10 +1944,10 @@ private fun ZoomableImagePage(
             }
         }
 
-        // 构建有序原图候选链：优先 /api/fs/get 解析出的 raw_url / 带签名的 /d/ 直链，失败时自动切换候选链接
-        val candidateFullUrls = remember(path, alistUrl, rawUrl, signedDownloadUrl, alistSign) {
+        // 构建有序原图候选链：已同步到本机的 alist:// 直接走本地副本零流量秒开，其余走 raw_url / 带签名 /d/ 直链
+        val candidateFullUrls = remember(effectivePath, isAlist, path, alistUrl, rawUrl, signedDownloadUrl, alistSign) {
             if (!isAlist) {
-                listOf(path)
+                listOf(effectivePath)
             } else {
                 val directDownload = if (alistUrl.isNotBlank()) {
                     com.example.albumassistant.data.service.AlistService.buildDownloadUrl(alistUrl, path, alistSign)
@@ -1935,8 +1968,8 @@ private fun ZoomableImagePage(
         var didRequestRefresh by remember(path) { mutableStateOf(false) }
 
         val activeFullUrl = candidateFullUrls.getOrNull(candidateIndex)
-        val hasDistinctThumb = remember(thumbUrl, activeFullUrl, candidateFullUrls) {
-            !thumbUrl.isNullOrBlank() && thumbUrl != activeFullUrl && thumbUrl !in candidateFullUrls
+        val hasDistinctThumb = remember(syncedLocalPath, thumbUrl, activeFullUrl, candidateFullUrls) {
+            syncedLocalPath == null && !thumbUrl.isNullOrBlank() && thumbUrl != activeFullUrl && thumbUrl !in candidateFullUrls
         }
 
         // 阶段 3：真分块中心优先流式解码 + 64MB 共享基底缓存 + 统一 120Hz 流畅液态水波
@@ -1981,7 +2014,7 @@ private fun ZoomableImagePage(
                         if (merged != null) {
                             // Stage 1 GPU 纹理预热：切入主线程绘制前预上传 GPU，零上传卡顿
                             runCatching { merged.prepareToDraw() }
-                            com.example.albumassistant.data.service.ViewerBaseBitmapCache.put(path, maxSideSnapshot, merged)
+                            com.example.albumassistant.data.service.ViewerBaseBitmapCache.put(effectivePath, maxSideSnapshot, merged)
                             cachedBaseBitmap = merged
                             decodedBaseTiles.clear()
                         }
@@ -1992,7 +2025,7 @@ private fun ZoomableImagePage(
             }
         }
 
-        androidx.compose.runtime.LaunchedEffect(path, isAlist, mediaResProbed, mediaResInfo, resolvedDensity) {
+        androidx.compose.runtime.LaunchedEffect(effectivePath, isAlist, mediaResProbed, mediaResInfo, resolvedDensity) {
             if (isAlist) {
                 realBaseTilingEnabled = false
                 return@LaunchedEffect
@@ -2004,8 +2037,8 @@ private fun ZoomableImagePage(
                 return@LaunchedEffect
             }
             val canTile = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val kind = com.example.albumassistant.data.service.SupportedImageFormats.detectMediaKindFast(path)
-                !kind.isAnimated && com.example.albumassistant.data.service.MediaRegionDecoder.supportsProgressiveBaseTiling(path, info)
+                val kind = com.example.albumassistant.data.service.SupportedImageFormats.detectMediaKindFast(effectivePath)
+                !kind.isAnimated && com.example.albumassistant.data.service.MediaRegionDecoder.supportsProgressiveBaseTiling(effectivePath, info)
             }
             if (!canTile) {
                 realBaseTilingEnabled = false
@@ -2014,7 +2047,7 @@ private fun ZoomableImagePage(
 
             // 命中 64MB 真分块共享内存缓存：二次点开 2 亿像素 AVIF / JPG 直接 <1ms 秒出并预热 GPU 纹理
             val targetMaxSide = maxOf(maxWidthPx, maxHeightPx).toInt().coerceIn(1440, 2240)
-            val hitCached = com.example.albumassistant.data.service.ViewerBaseBitmapCache.get(path, targetMaxSide)
+            val hitCached = com.example.albumassistant.data.service.ViewerBaseBitmapCache.get(effectivePath, targetMaxSide)
             if (hitCached != null) {
                 runCatching { hitCached.prepareToDraw() }
                 cachedBaseBitmap = hitCached
@@ -2051,7 +2084,7 @@ private fun ZoomableImagePage(
             var lastTagEn = info.format.uppercase()
             try {
                 com.example.albumassistant.data.service.MediaRegionDecoder
-                    .streamProgressiveBaseTiles(path, info, targetCanvasMaxSide = targetMaxSide, density = resolvedDensity)
+                    .streamProgressiveBaseTiles(effectivePath, info, targetCanvasMaxSide = targetMaxSide, density = resolvedDensity)
                     .collect { chunk ->
                         runCatching { chunk.bitmap.prepareToDraw() }
                         val relMs = ((System.nanoTime() - waveStartNanos) / 1_000_000.0).toFloat().coerceAtLeast(0f)
@@ -2265,7 +2298,7 @@ private fun ZoomableImagePage(
             var lastEngineEn = info.format.uppercase()
             var receivedAny = false
             com.example.albumassistant.data.service.MediaRegionDecoder.streamProgressiveRoiSubTiles(
-                path = path,
+                path = effectivePath,
                 info = info,
                 crop = crop,
                 maxOutW = maxOutW,

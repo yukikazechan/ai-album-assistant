@@ -1957,6 +1957,7 @@ fun SettingsScreen(
             onUpdateConfig = { transform -> viewModel.updateAlistSyncConfig(transform) },
             onSyncNow = { viewModel.triggerAlistSyncNow() },
             onStopSync = { viewModel.stopAlistSync() },
+            onRetryFailed = { viewModel.retryFailedAlistUploads() },
             onMeasureRemoteUsage = { viewModel.measureAlistRemoteUsage() },
             onSyncBackFromCloud = { downloadMissing -> viewModel.triggerAlistSyncBack(downloadMissing) },
             onClearLedger = { viewModel.clearAlistSyncLedger() }

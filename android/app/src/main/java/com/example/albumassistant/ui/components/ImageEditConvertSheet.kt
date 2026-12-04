@@ -404,7 +404,7 @@ fun ImageEditConvertSheet(
     val context = LocalContext.current
     val heuristicSizeEstimate = remember(
         sourceSizeBytes, sourceExt, targetFormat, quality, lossless,
-        rotatedSrcDims, finalOutputDims, isVideoSource, videoMeta, videoFps, videoMaxSide,
+        rotatedSrcDims, finalOutputDims, isVideoSource, isActualAnimatedImage, videoMeta, videoFps, videoMaxSide,
         videoMaxSec, enableAdaptiveVfr
     ) {
         ImageTransformService.estimateConvertedSize(
@@ -422,7 +422,8 @@ fun ImageEditConvertSheet(
             videoFps = if (videoFps > 0) videoFps else (videoMeta?.sourceFps ?: 15),
             videoMaxSide = videoMaxSide,
             videoMaxSec = videoMaxSec,
-            enableAdaptiveVfr = enableAdaptiveVfr
+            enableAdaptiveVfr = enableAdaptiveVfr,
+            isAnimatedImage = isActualAnimatedImage
         )
     }
     var probedSizeEstimate by remember(sourcePath) {
@@ -464,7 +465,15 @@ fun ImageEditConvertSheet(
     }
     val liveSizeEstimate = probedSizeEstimate ?: heuristicSizeEstimate
     val estimateStatusHint = when {
-        isVideoSource || isActualAnimatedImage -> null
+        isVideoSource -> null
+        isActualAnimatedImage -> {
+            val keepsAnim = resolvedFormat == TargetImageFormat.AVIF ||
+                resolvedFormat == TargetImageFormat.JXL ||
+                resolvedFormat == TargetImageFormat.WEBP ||
+                resolvedFormat == TargetImageFormat.GIF
+            if (keepsAnim) (if (isEn) "Multi-frame est." else "多帧动图预估")
+            else (if (isEn) "1st frame static" else "仅导出首帧静图")
+        }
         isProbingSize -> if (isEn) "Sampling..." else "实样测算中..."
         probedSizeEstimate != null -> if (isEn) "Sampled" else "实样测算"
         else -> null
@@ -1951,9 +1960,9 @@ fun FolderBatchConvertSheet(
     var skipIfNotSmaller by remember { mutableStateOf(true) }
     val isSelectedMode = (selectedPathsCount ?: 0) > 0
 
-    // 扫描目标目录内待转换媒体体积与后缀，用于批量转换前实时预估总输出体积
+    // 扫描目标目录内待转换媒体体积、后缀与动图标记，用于批量转换前实时预估总输出体积
     var scannedBatchFiles by remember(folderPath, recursive, isSelectedMode) {
-        mutableStateOf<List<Pair<String, Long>>>(emptyList())
+        mutableStateOf<List<Triple<String, Long, Boolean>>>(emptyList())
     }
     LaunchedEffect(folderPath, recursive, isSelectedMode) {
         if (isSelectedMode || folderPath.isBlank() || folderPath.startsWith("alist://")) {
@@ -1964,11 +1973,22 @@ fun FolderBatchConvertSheet(
             runCatching {
                 val root = File(folderPath)
                 if (!root.exists() || !root.isDirectory) return@runCatching emptyList()
-                val out = ArrayList<Pair<String, Long>>()
+                val out = ArrayList<Triple<String, Long, Boolean>>()
                 val seq = if (recursive) root.walkTopDown().maxDepth(8) else (root.listFiles()?.asSequence() ?: emptySequence())
                 for (f in seq) {
                     if (f.isFile && SupportedImageFormats.isSupportedMediaName(f.name) && f.length() > 0L) {
-                        out.add(f.extension.lowercase() to f.length())
+                        val ext = f.extension.lowercase()
+                        val isAnim = if (ext in SupportedImageFormats.VIDEO_EXTENSIONS) {
+                            false
+                        } else {
+                            SupportedImageFormats.detectMediaKindFast(
+                                path = f.absolutePath,
+                                name = f.name,
+                                sizeHint = f.length(),
+                                modifiedHint = f.lastModified().toString()
+                            ).isAnimated
+                        }
+                        out.add(Triple(ext, f.length(), isAnim))
                     }
                 }
                 out
@@ -1981,7 +2001,7 @@ fun FolderBatchConvertSheet(
             var totalBefore = 0L
             var totalEst = 0L
             val sideDownscale = if (maxSide in 480..2560) (maxSide.toFloat() / 3200f).coerceIn(0.28f, 0.95f) else 1f
-            for ((ext, bytes) in scannedBatchFiles) {
+            for ((ext, bytes, isAnim) in scannedBatchFiles) {
                 totalBefore += bytes
                 val isVid = ext in SupportedImageFormats.VIDEO_EXTENSIONS
                 val single = ImageTransformService.estimateConvertedSize(
@@ -1994,7 +2014,8 @@ fun FolderBatchConvertSheet(
                     sourceHeight = 2400,
                     outputWidth = (3200 * sideDownscale).roundToInt(),
                     outputHeight = (2400 * sideDownscale).roundToInt(),
-                    isVideoSource = isVid
+                    isVideoSource = isVid,
+                    isAnimatedImage = isAnim
                 )
                 totalEst += if (skipIfNotSmaller) minOf(bytes, single.estimatedBytes) else single.estimatedBytes
             }

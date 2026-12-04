@@ -213,6 +213,7 @@ class ImageViewerViewModel @Inject constructor(
 
     fun resolveAlistMediaForPath(path: String, forceRefresh: Boolean = false) {
         if (!path.startsWith("alist://")) return
+        if (!forceRefresh && com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(path) != null) return
         if (!forceRefresh && _uiState.value.resolvedAlistMedia.containsKey(path)) return
         viewModelScope.launch {
             val resolved = runCatching {

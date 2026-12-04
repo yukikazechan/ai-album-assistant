@@ -1299,20 +1299,40 @@ fun GalleryScreen(
                         else -> com.example.albumassistant.data.service.CloudSyncBadgeState.CLOUD_ONLY
                     }
                     val stripText = when {
+                        alistSyncState.isSyncing && alistSyncState.currentFileStage == "server_transfer" -> {
+                            val pct = alistSyncState.currentServerProgress.toInt().coerceIn(0, 100)
+                            if (isEnSyncStrip) "Server saving ($pct%)" else "云端转存中 ($pct%)"
+                        }
                         alistSyncState.isSyncing && alistSyncState.syncDirection == "download" -> {
                             val total = alistSyncState.totalInRun.coerceAtLeast(1)
+                            val ord = (alistSyncState.completedInRun + 1).coerceAtMost(total)
+                            val pctPart = if (alistSyncState.currentFileTotalBytes > 0L) {
+                                val speed = if (alistSyncState.currentFileSpeedBps > 0L) {
+                                    " ${com.example.albumassistant.data.service.AlistAutoSyncService.formatStorageBytes(alistSyncState.currentFileSpeedBps)}/s"
+                                } else ""
+                                " (${alistSyncState.currentFilePercent()}%$speed)"
+                            } else ""
                             if (isEnSyncStrip) {
-                                "Syncing from cloud ${alistSyncState.completedInRun}/$total"
+                                "Pulling $ord/$total$pctPart"
                             } else {
-                                "正在从云端同步到本机 ${alistSyncState.completedInRun}/$total"
+                                "正在拉回 $ord/$total$pctPart"
                             }
                         }
                         alistSyncState.isSyncing -> {
                             val total = alistSyncState.totalInRun.coerceAtLeast(1)
+                            val ord = (alistSyncState.completedInRun + 1).coerceAtMost(total)
+                            val pctPart = if (alistSyncState.currentFileTotalBytes > 0L) {
+                                val sent = com.example.albumassistant.data.service.AlistAutoSyncService.formatStorageBytes(alistSyncState.currentFileSentBytes)
+                                val tot = com.example.albumassistant.data.service.AlistAutoSyncService.formatStorageBytes(alistSyncState.currentFileTotalBytes)
+                                val speed = if (alistSyncState.currentFileSpeedBps > 0L) {
+                                    " ${com.example.albumassistant.data.service.AlistAutoSyncService.formatStorageBytes(alistSyncState.currentFileSpeedBps)}/s"
+                                } else ""
+                                " $sent/$tot (${alistSyncState.currentFilePercent()}%$speed)"
+                            } else ""
                             if (isEnSyncStrip) {
-                                "Uploading to cloud ${alistSyncState.completedInRun}/$total"
+                                "Uploading $ord/$total$pctPart"
                             } else {
-                                "正在上传到云端 ${alistSyncState.completedInRun}/$total"
+                                "正在上传 $ord/$total$pctPart"
                             }
                         }
                         else -> {
@@ -1327,70 +1347,80 @@ fun GalleryScreen(
                         color = MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.94f),
                         border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            com.example.albumassistant.ui.components.CloudSyncStatusBadge(
-                                state = stripBadgeState,
-                                showText = false
-                            )
-                            Text(
-                                text = stripText,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (alistSyncState.isSyncing) {
-                                Surface(
-                                    onClick = { viewModel.stopAlistSync() },
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.errorContainer
-                                ) {
-                                    Text(
-                                        text = if (isEnSyncStrip) "Stop" else "停止",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                    )
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                com.example.albumassistant.ui.components.CloudSyncStatusBadge(
+                                    state = stripBadgeState,
+                                    showText = false
+                                )
+                                Text(
+                                    text = stripText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (alistSyncState.isSyncing) {
+                                    Surface(
+                                        onClick = { viewModel.stopAlistSync() },
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.errorContainer
+                                    ) {
+                                        Text(
+                                            text = if (isEnSyncStrip) "Stop" else "停止",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                } else {
+                                    Surface(
+                                        onClick = { viewModel.triggerAlistPullFromCloud() },
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.secondaryContainer
+                                    ) {
+                                        Text(
+                                            text = if (isEnSyncStrip) "Pull" else "拉取",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                    Surface(
+                                        onClick = { viewModel.triggerAlistSyncNow() },
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.primaryContainer
+                                    ) {
+                                        Text(
+                                            text = if (isEnSyncStrip) "Sync" else "同步",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                        )
+                                    }
                                 }
-                            } else {
-                                Surface(
-                                    onClick = { viewModel.triggerAlistPullFromCloud() },
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.secondaryContainer
-                                ) {
-                                    Text(
-                                        text = if (isEnSyncStrip) "Pull" else "拉取",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                                    )
-                                }
-                                Surface(
-                                    onClick = { viewModel.triggerAlistSyncNow() },
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.primaryContainer
-                                ) {
-                                    Text(
-                                        text = if (isEnSyncStrip) "Sync" else "同步",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                                    )
-                                }
+                            }
+                            if (alistSyncState.isSyncing && alistSyncState.totalInRun > 0) {
+                                LinearProgressIndicator(
+                                    progress = { alistSyncState.overallRunFraction() },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(2.5.dp)
+                                )
                             }
                         }
                     }
@@ -3751,9 +3781,15 @@ private fun GalleryPhotoTile(
     val effectiveNsfwScore = effectiveNsfwForTheme(image, viewerBackground)
     val shouldBlur = blurNsfw && effectiveNsfwScore > nsfwThreshold
     val context = androidx.compose.ui.platform.LocalContext.current
-    val isAlist = image.path.startsWith("alist://")
+    val syncedLocalPath = remember(image.path) {
+        if (image.path.startsWith("alist://")) {
+            com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(image.path)
+        } else null
+    }
+    val effectivePath = syncedLocalPath ?: image.path
+    val isAlist = effectivePath.startsWith("alist://")
 
-    val candidateUrls = remember(image.path, image.thumbUrl, image.rawUrl, image.alistSign, alistUrl) {
+    val candidateUrls = remember(effectivePath, isAlist, image.path, image.thumbUrl, image.rawUrl, image.alistSign, alistUrl) {
         if (isAlist) {
             listOfNotNull(
                 image.thumbUrl?.takeIf { it.isNotBlank() },
@@ -3765,7 +3801,7 @@ private fun GalleryPhotoTile(
                 } else null
             ).distinct().ifEmpty { listOf(image.path) }
         } else {
-            listOf(image.path)
+            listOf(effectivePath)
         }
     }
     var candidateIndex by remember(image.path, candidateUrls) { androidx.compose.runtime.mutableIntStateOf(0) }
@@ -3983,11 +4019,17 @@ private fun ImageCard(
                     )
             ) {
                 val context = androidx.compose.ui.platform.LocalContext.current
-                val isAlist = image.path.startsWith("alist://")
-                val isRemote = image.path.startsWith("http")
+                val syncedLocalPath = remember(image.path) {
+                    if (image.path.startsWith("alist://")) {
+                        com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(image.path)
+                    } else null
+                }
+                val effectivePath = syncedLocalPath ?: image.path
+                val isAlist = effectivePath.startsWith("alist://")
+                val isRemote = effectivePath.startsWith("http")
                 
-                // Construct URL (带容灾候选链 + 签名与同源鉴权隔离，并与查看器全图缓存键分离)
-                val candidateUrls = remember(image.path, image.thumbUrl, image.rawUrl, image.alistSign, alistUrl) {
+                // Construct URL (已同步云端媒体优先直读本机副本，未同步走容灾候选链)
+                val candidateUrls = remember(effectivePath, isAlist, image.path, image.thumbUrl, image.rawUrl, image.alistSign, alistUrl) {
                     if (isAlist) {
                         listOfNotNull(
                             image.thumbUrl?.takeIf { it.isNotBlank() },
@@ -3999,7 +4041,7 @@ private fun ImageCard(
                             } else null
                         ).distinct().ifEmpty { listOf(image.path) }
                     } else {
-                        listOf(image.path)
+                        listOf(effectivePath)
                     }
                 }
                 var candidateIndex by remember(image.path, candidateUrls) { androidx.compose.runtime.mutableIntStateOf(0) }
