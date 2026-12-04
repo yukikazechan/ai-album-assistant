@@ -217,30 +217,30 @@ class V302FeaturesTest {
 
     @Test
     fun alistAutoSync_remoteTargetPathAndDeviceSanitization() {
-        assertEquals("V2509A", AlistAutoSyncService.sanitizePathSegment("  V2509A /:*?  "))
+        assertEquals("MyPhone", AlistAutoSyncService.sanitizePathSegment("  MyPhone /:*?  "))
         assertEquals("/OneDrive/相册备份", AlistAutoSyncService.normalizeRemotePath("alist://OneDrive//相册备份/"))
-        assertEquals("/OneDrive/相册备份/V2509A", AlistAutoSyncService.buildDeviceBackupRoot("/OneDrive/相册备份", "V2509A"))
+        assertEquals("/OneDrive/相册备份/MyPhone", AlistAutoSyncService.buildDeviceBackupRoot("/OneDrive/相册备份", "MyPhone"))
 
         // Preserve local album directory structure
         val (dirKeep, nameKeep) = AlistAutoSyncService.buildRemoteTargetPath(
             remoteRootPath = "/OneDrive/相册备份",
-            deviceFolderName = "V2509A",
+            deviceFolderName = "MyPhone",
             localPath = "/storage/emulated/0/DCIM/Camera/IMG_20261130.jpg",
             preserveAlbumStructure = true,
             modifiedMs = 1_795_959_046_000L
         )
-        assertEquals("/OneDrive/相册备份/V2509A/DCIM/Camera", dirKeep)
+        assertEquals("/OneDrive/相册备份/MyPhone/DCIM/Camera", dirKeep)
         assertEquals("IMG_20261130.jpg", nameKeep)
 
         // Flatten by yyyy-MM
         val (dirFlat, nameFlat) = AlistAutoSyncService.buildRemoteTargetPath(
             remoteRootPath = "/OneDrive/相册备份",
-            deviceFolderName = "V2509A",
+            deviceFolderName = "MyPhone",
             localPath = "/storage/emulated/0/Pictures/Screenshots/shot.png",
             preserveAlbumStructure = false,
             modifiedMs = 1_767_225_600_000L // 2026-01-01 00:00:00 UTC -> 2026-01
         )
-        assertTrue(dirFlat.startsWith("/OneDrive/相册备份/V2509A/202"))
+        assertTrue(dirFlat.startsWith("/OneDrive/相册备份/MyPhone/202"))
         assertEquals("shot.png", nameFlat)
     }
 
@@ -248,7 +248,7 @@ class V302FeaturesTest {
     fun alistAutoSync_incrementalDedupAndLedgerRoundTrip() {
         val record = AlistSyncedFileRecord(
             localPath = "/storage/emulated/0/DCIM/Camera/IMG_001.jpg",
-            remotePath = "/OneDrive/相册备份/V2509A/DCIM/Camera/IMG_001.jpg",
+            remotePath = "/OneDrive/相册备份/MyPhone/DCIM/Camera/IMG_001.jpg",
             sizeBytes = 2_456_789L,
             modifiedMs = 1_795_000_000_000L,
             syncedAtMs = 1_795_000_100_000L
@@ -271,7 +271,7 @@ class V302FeaturesTest {
         val cfg = AlistSyncConfig(
             enabled = true,
             remoteRootPath = "/E5/相册备份",
-            deviceFolderName = "V2509A",
+            deviceFolderName = "MyPhone",
             selectedLocalDirs = listOf("/storage/emulated/0/DCIM/Camera")
         )
         val cfgDecoded = gson.fromJson(gson.toJson(cfg), AlistSyncConfig::class.java).sanitized()

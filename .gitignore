@@ -48,3 +48,19 @@ __pycache__/
 /backend/data/
 *.db
 .env
+
+# Local tooling, AI agent configs, traces & one-off utility scripts
+.agents/
+.codex/
+.tools/
+AGENTS.md
+trace.json
+*.csv
+spo-*.ps1
+spo-*.json
+graph-*.ps1
+openlist-theme*/
+pelican-bike.html
+analyze_trace.py
+clean_db_duplicates.py
+debug_db.py

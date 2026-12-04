@@ -129,7 +129,7 @@ class V303FixesTest {
         val gson = Gson()
         val entry = AlistCloudTagEntry(
             relativePath = "DCIM/Camera/IMG_001.jpg",
-            remotePath = "/OneDrive/相册备份/V2509A/DCIM/Camera/IMG_001.jpg",
+            remotePath = "/OneDrive/相册备份/MyPhone/DCIM/Camera/IMG_001.jpg",
             fileName = "IMG_001.jpg",
             sizeBytes = 1_024_000L,
             modifiedMs = 1_795_000_000_000L,
@@ -143,13 +143,13 @@ class V303FixesTest {
         )
         val manifest = AlistCloudTagManifest(
             version = 1,
-            deviceName = "V2509A",
+            deviceName = "MyPhone",
             updatedAtMs = 1_795_000_100_000L,
             entries = listOf(entry)
         )
 
         val decoded = gson.fromJson(gson.toJson(manifest), AlistCloudTagManifest::class.java).sanitized()
-        assertEquals("V2509A", decoded.deviceName)
+        assertEquals("MyPhone", decoded.deviceName)
         assertEquals(1, decoded.entries.size)
         assertEquals(listOf("城市", "灯光"), decoded.entries[0].safeTags)
         assertEquals("风景", decoded.entries[0].category)

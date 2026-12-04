@@ -689,14 +689,14 @@ class V304FixesTest {
             val ledger = linkedMapOf(
                 localFile.absolutePath.lowercase() to com.example.albumassistant.data.service.AlistSyncedFileRecord(
                     localPath = localFile.absolutePath,
-                    remotePath = "/google/相册备份/V2509A/DCIM/Camera/IMG_20261204.jpg",
+                    remotePath = "/CloudDrive/相册备份/MyPhone/DCIM/Camera/IMG_20261204.jpg",
                     sizeBytes = localFile.length(),
                     modifiedMs = localFile.lastModified(),
                     syncedAtMs = System.currentTimeMillis()
                 ),
                 missingFile.absolutePath.lowercase() to com.example.albumassistant.data.service.AlistSyncedFileRecord(
                     localPath = missingFile.absolutePath,
-                    remotePath = "/google/相册备份/V2509A/DCIM/Camera/DELETED.jpg",
+                    remotePath = "/CloudDrive/相册备份/MyPhone/DCIM/Camera/DELETED.jpg",
                     sizeBytes = 1024L,
                     modifiedMs = 1L,
                     syncedAtMs = System.currentTimeMillis()
@@ -708,25 +708,25 @@ class V304FixesTest {
             assertEquals(
                 localFile.absolutePath,
                 com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(
-                    "alist:///google/相册备份/V2509A/DCIM/Camera/IMG_20261204.jpg"
+                    "alist:///CloudDrive/相册备份/MyPhone/DCIM/Camera/IMG_20261204.jpg"
                 )
             )
             assertEquals(
                 localFile.absolutePath,
                 com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(
-                    "/google/相册备份/V2509A/DCIM/Camera/IMG_20261204.jpg"
+                    "/CloudDrive/相册备份/MyPhone/DCIM/Camera/IMG_20261204.jpg"
                 )
             )
             assertEquals(
                 null,
                 com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(
-                    "alist:///google/相册备份/V2509A/DCIM/Camera/DELETED.jpg"
+                    "alist:///CloudDrive/相册备份/MyPhone/DCIM/Camera/DELETED.jpg"
                 )
             )
             assertEquals(
                 null,
                 com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(
-                    "alist:///google/相册备份/V2509A/DCIM/Camera/CLOUD_ONLY.jpg"
+                    "alist:///CloudDrive/相册备份/MyPhone/DCIM/Camera/CLOUD_ONLY.jpg"
                 )
             )
         } finally {
