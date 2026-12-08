@@ -144,6 +144,8 @@ fun AlbumAssistantNavHost(
     var isBottomBarCollapsed by rememberSaveable { mutableStateOf(false) }
     var isScenarioDeckOpen by remember { mutableStateOf(false) }
     var pendingGalleryScenario by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingSearchAction by rememberSaveable { mutableStateOf<String?>(null) }
+    var scenarioNonce by remember { androidx.compose.runtime.mutableIntStateOf(0) }
 
     androidx.compose.runtime.LaunchedEffect(isViewerRoute, isAssistantRoute, isPrivacyVaultRoute, showBottomBar) {
         if (isViewerRoute || isAssistantRoute || isPrivacyVaultRoute || !showBottomBar) {
@@ -252,7 +254,9 @@ fun AlbumAssistantNavHost(
                         navController.navigate("viewer/$encodedPath")
                     },
                     onOpenAssistant = openAssistant,
-                    onHideBottomBar = { showBottomBar = !it }
+                    onHideBottomBar = { showBottomBar = !it },
+                    pendingSearchAction = pendingSearchAction,
+                    onPendingSearchActionConsumed = { pendingSearchAction = null }
                 )
             }
             
@@ -377,35 +381,89 @@ fun AlbumAssistantNavHost(
             }
         }
 
-        // 上滑底栏唤出的「快捷场景面板」（6 枚场景卡 16ms 交错入场，下滑实时跟手关闭）
-        QuickScenarioDeckOverlay(
-            visible = isScenarioDeckOpen && showBottomBar && !isViewerRoute && !isAssistantRoute && !isPrivacyVaultRoute,
-            onDismiss = { isScenarioDeckOpen = false },
-            onSelectScenario = { scenario ->
-                isScenarioDeckOpen = false
-                isBottomBarCollapsed = false
-                when (scenario) {
-                    QuickScenarioAction.PHOTOS_STREAM -> {
-                        pendingGalleryScenario = "photos"
-                        navigateToBottomTab(BottomNavDestination.Gallery.route)
-                    }
-                    QuickScenarioAction.FOLDERS_BROWSER -> {
-                        pendingGalleryScenario = "folders"
-                        navigateToBottomTab(BottomNavDestination.Gallery.route)
-                    }
-                    QuickScenarioAction.AI_ASSISTANT -> openAssistant()
-                    QuickScenarioAction.PRIVACY_VAULT -> openPrivacyVault()
-                    QuickScenarioAction.QUICK_SEARCH -> navigateToBottomTab(BottomNavDestination.Search.route)
-                    QuickScenarioAction.TASKS_HUB -> navigateToBottomTab(BottomNavDestination.Tasks.route)
-                }
-            }
-        )
-
         val activeTabIndex = BottomNavDestination.items.indexOfFirst { destination ->
             currentDestination?.hierarchy?.any {
                 it.route?.substringBefore("?") == destination.route
             } == true
         }.coerceAtLeast(0)
+
+        // 上滑底栏唤出的「场景感知快捷面板」（按相册/搜索/任务/设置动态展示对应功能，支持面板内左右滑切换）
+        QuickScenarioDeckOverlay(
+            visible = isScenarioDeckOpen && showBottomBar && !isViewerRoute && !isAssistantRoute && !isPrivacyVaultRoute,
+            activeTabIndex = activeTabIndex,
+            onSwitchTab = { idx ->
+                val dest = BottomNavDestination.items.getOrNull(idx) ?: return@QuickScenarioDeckOverlay
+                navigateToBottomTab(dest.route)
+            },
+            onDismiss = { isScenarioDeckOpen = false },
+            onSelectScenario = { scenario ->
+                isScenarioDeckOpen = false
+                isBottomBarCollapsed = false
+                scenarioNonce += 1
+                when (scenario) {
+                    QuickScenarioAction.GALLERY_PHOTOS_STREAM -> {
+                        pendingGalleryScenario = "photos#$scenarioNonce"
+                        navigateToBottomTab(BottomNavDestination.Gallery.route)
+                    }
+                    QuickScenarioAction.GALLERY_FOLDERS_VIEW -> {
+                        pendingGalleryScenario = "folders#$scenarioNonce"
+                        navigateToBottomTab(BottomNavDestination.Gallery.route)
+                    }
+                    QuickScenarioAction.GALLERY_REFRESH -> {
+                        pendingGalleryScenario = "refresh#$scenarioNonce"
+                        navigateToBottomTab(BottomNavDestination.Gallery.route)
+                    }
+                    QuickScenarioAction.GALLERY_OPEN_MENU -> {
+                        pendingGalleryScenario = "menu#$scenarioNonce"
+                        navigateToBottomTab(BottomNavDestination.Gallery.route)
+                    }
+                    QuickScenarioAction.SEARCH_OPEN_BAR -> {
+                        pendingSearchAction = "open_bar#$scenarioNonce"
+                        navigateToBottomTab(BottomNavDestination.Search.route)
+                    }
+                    QuickScenarioAction.SEARCH_SHUFFLE -> {
+                        searchViewModel.shuffleRandomPoster()
+                        navigateToBottomTab(BottomNavDestination.Search.route)
+                    }
+                    QuickScenarioAction.SEARCH_ALL_TAGS -> {
+                        pendingSearchAction = "all_tags#$scenarioNonce"
+                        navigateToBottomTab(BottomNavDestination.Search.route)
+                    }
+                    QuickScenarioAction.SEARCH_TOGGLE_ALIST -> {
+                        searchViewModel.togglePosterIncludeAlist()
+                        navigateToBottomTab(BottomNavDestination.Search.route)
+                    }
+                    QuickScenarioAction.SEARCH_TOGGLE_NSFW -> {
+                        searchViewModel.toggleShowNsfw()
+                        navigateToBottomTab(BottomNavDestination.Search.route)
+                    }
+                    QuickScenarioAction.OPEN_AI_ASSISTANT -> openAssistant()
+                    QuickScenarioAction.OPEN_PRIVACY_VAULT -> openPrivacyVault()
+                    QuickScenarioAction.GOTO_GALLERY -> navigateToBottomTab(BottomNavDestination.Gallery.route)
+                    QuickScenarioAction.GOTO_SEARCH -> navigateToBottomTab(BottomNavDestination.Search.route)
+                    QuickScenarioAction.SETTINGS_SOURCE -> {
+                        pendingSettingsSectionKey = "source"
+                        navigateToBottomTab(BottomNavDestination.Settings.route)
+                    }
+                    QuickScenarioAction.SETTINGS_AI_CLOUD -> {
+                        pendingSettingsSectionKey = "ai"
+                        navigateToBottomTab(BottomNavDestination.Settings.route)
+                    }
+                    QuickScenarioAction.SETTINGS_AI_TWO_STAGE -> {
+                        pendingSettingsSectionKey = "ai_two_stage"
+                        navigateToBottomTab(BottomNavDestination.Settings.route)
+                    }
+                    QuickScenarioAction.SETTINGS_MODEL_STORE -> {
+                        pendingSettingsSectionKey = "model_store"
+                        navigateToBottomTab(BottomNavDestination.Settings.route)
+                    }
+                    QuickScenarioAction.SETTINGS_STORAGE -> {
+                        pendingSettingsSectionKey = "storage"
+                        navigateToBottomTab(BottomNavDestination.Settings.route)
+                    }
+                }
+            }
+        )
 
         AnimatedVisibility(
             visible = showBottomBar && !isViewerRoute && !isAssistantRoute && !isPrivacyVaultRoute,

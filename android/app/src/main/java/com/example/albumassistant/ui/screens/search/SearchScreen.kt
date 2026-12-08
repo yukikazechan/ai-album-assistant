@@ -149,6 +149,8 @@ fun SearchScreen(
     onNavigateToViewer: (ImageAsset) -> Unit,
     onOpenAssistant: () -> Unit = {},
     onHideBottomBar: (Boolean) -> Unit = {},
+    pendingSearchAction: String? = null,
+    onPendingSearchActionConsumed: () -> Unit = {},
     viewModel: SearchViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
@@ -187,6 +189,15 @@ fun SearchScreen(
     }
     // 全部标签抽屉状态
     var showAllTagsSheet by remember { mutableStateOf(false) }
+
+    androidx.compose.runtime.LaunchedEffect(pendingSearchAction) {
+        val raw = pendingSearchAction ?: return@LaunchedEffect
+        when (raw.substringBefore('#')) {
+            "open_bar" -> searchBarVisible = true
+            "all_tags" -> showAllTagsSheet = true
+        }
+        onPendingSearchActionConsumed()
+    }
 
     BackHandler(enabled = hasSelection || searchBarVisible) {
         when {

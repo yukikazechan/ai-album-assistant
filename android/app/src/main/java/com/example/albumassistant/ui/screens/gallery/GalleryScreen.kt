@@ -20,9 +20,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
@@ -256,7 +260,13 @@ fun GalleryScreen(
                 ).apply()
             }
         } else {
-            if (uiState.viewMode == ViewMode.LIST || uiState.viewMode == ViewMode.GALLERY || uiState.viewMode == ViewMode.GRID) {
+            if (uiState.viewMode == ViewMode.TIMELINE || uiState.viewMode == ViewMode.WATERFALL) {
+                lastPhotoStreamMode = uiState.viewMode
+                displayPreferences.edit().putString(
+                    "gallery_last_photo_mode",
+                    if (uiState.viewMode == ViewMode.WATERFALL) "waterfall" else "timeline"
+                ).apply()
+            } else if (uiState.viewMode == ViewMode.LIST || uiState.viewMode == ViewMode.GALLERY || uiState.viewMode == ViewMode.GRID) {
                 val resolvedFolderMode = if (uiState.viewMode == ViewMode.LIST) ViewMode.LIST else ViewMode.GALLERY
                 lastFolderBrowseMode = resolvedFolderMode
                 displayPreferences.edit().putString(
@@ -286,31 +296,6 @@ fun GalleryScreen(
     val isImmersiveEligible = (isPhotoStreamMode && !isInSubfolder) || (isInSubfolder && folderImmersiveEnabled)
     var isImmersiveChromeHidden by remember { mutableStateOf(false) }
     var lastImmersiveWakeMs by remember { androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis()) }
-
-    androidx.compose.runtime.LaunchedEffect(pendingViewScenario) {
-        val scenario = pendingViewScenario ?: return@LaunchedEffect
-        when (scenario) {
-            "photos" -> {
-                prevGalleryPath = ""
-                if (uiState.currentPath.isNotEmpty()) {
-                    viewModel.navigateToRoot()
-                }
-                viewModel.setViewMode(lastPhotoStreamMode)
-                isImmersiveChromeHidden = false
-                lastImmersiveWakeMs = System.currentTimeMillis()
-            }
-            "folders" -> {
-                prevGalleryPath = ""
-                if (uiState.currentPath.isNotEmpty()) {
-                    viewModel.navigateToRoot()
-                }
-                viewModel.setViewMode(lastFolderBrowseMode)
-                isImmersiveChromeHidden = false
-                lastImmersiveWakeMs = System.currentTimeMillis()
-            }
-        }
-        onPendingViewScenarioConsumed()
-    }
 
     // 锁存系统状态栏高度：进入全屏隐藏 systemBars 瞬间顶栏高度不坍塌，彻底消除沉浸动画跳动
     val density = androidx.compose.ui.platform.LocalDensity.current
@@ -455,6 +440,31 @@ fun GalleryScreen(
     var classifySelectionScope by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
+
+    androidx.compose.runtime.LaunchedEffect(pendingViewScenario) {
+        val rawScenario = pendingViewScenario ?: return@LaunchedEffect
+        val action = rawScenario.substringBefore('#')
+        when (action) {
+            // 原位保留当前目录层级：根目录切照片流仍留根目录，子目录切照片流仍留当前子目录！
+            "photos" -> {
+                viewModel.setViewMode(lastPhotoStreamMode)
+                isImmersiveChromeHidden = false
+                lastImmersiveWakeMs = System.currentTimeMillis()
+            }
+            "folders" -> {
+                viewModel.setViewMode(lastFolderBrowseMode)
+                isImmersiveChromeHidden = false
+                lastImmersiveWakeMs = System.currentTimeMillis()
+            }
+            "refresh" -> {
+                viewModel.refresh()
+            }
+            "menu" -> {
+                showMenu = true
+            }
+        }
+        onPendingViewScenarioConsumed()
+    }
     var showJumpDialog by remember { mutableStateOf(false) }
     var jumpPathInput by remember { mutableStateOf("") }
     var showClearCurrentPathDialog by remember { mutableStateOf(false) }
@@ -1755,6 +1765,65 @@ fun GalleryScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .weight(1f)
+                    .pointerInput(uiState.currentPath, uiState.hasSelection, isPhotoStreamMode, lastPhotoStreamMode, lastFolderBrowseMode) {
+                        if (uiState.currentPath.isNotEmpty() || uiState.hasSelection) return@pointerInput
+                        val edgeMarginPx = 32.dp.toPx()
+                        val triggerPx = 68.dp.toPx()
+                        val flingVelPx = 340.dp.toPx()
+                        val slopPx = 12.dp.toPx()
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (down.position.x < edgeMarginPx || down.position.x > size.width - edgeMarginPx) {
+                                return@awaitEachGesture
+                            }
+                            val tracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
+                            tracker.addPosition(down.uptimeMillis, down.position)
+                            var totalDx = 0f
+                            var totalDy = 0f
+                            var locked = com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.NONE
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.changes.count { it.pressed } > 1) return@awaitEachGesture
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) break
+                                if (change.isConsumed) return@awaitEachGesture
+                                val d = change.positionChange()
+                                if (d != androidx.compose.ui.geometry.Offset.Zero) {
+                                    totalDx += d.x
+                                    totalDy += d.y
+                                    tracker.addPosition(change.uptimeMillis, change.position)
+                                    if (locked == com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.NONE) {
+                                        locked = com.example.albumassistant.ui.components.GestureMotionPhysics.resolveAxisLock(
+                                            totalDx = totalDx,
+                                            totalDy = totalDy,
+                                            slopPx = slopPx
+                                        )
+                                        if (locked == com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.VERTICAL) {
+                                            return@awaitEachGesture
+                                        }
+                                    }
+                                    if (locked == com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.HORIZONTAL) {
+                                        change.consume()
+                                    }
+                                }
+                            }
+                            if (locked == com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.HORIZONTAL) {
+                                val velX = tracker.calculateVelocity().x
+                                // 顶栏顺序「照片 | 文件夹」：左滑进入文件夹，右滑回到照片流
+                                if (isPhotoStreamMode && (totalDx <= -triggerPx || velX <= -flingVelPx)) {
+                                    hapticFeedback.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                    viewModel.setViewMode(lastFolderBrowseMode)
+                                    isImmersiveChromeHidden = false
+                                    lastImmersiveWakeMs = System.currentTimeMillis()
+                                } else if (!isPhotoStreamMode && (totalDx >= triggerPx || velX >= flingVelPx)) {
+                                    hapticFeedback.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                    viewModel.setViewMode(lastPhotoStreamMode)
+                                    isImmersiveChromeHidden = false
+                                    lastImmersiveWakeMs = System.currentTimeMillis()
+                                }
+                            }
+                        }
+                    }
             ) {
             when {
                 uiState.isLoading -> {

@@ -309,7 +309,12 @@ fun ImageViewerScreen(
                     .fillMaxSize()
                     .clipToBounds(),
                 userScrollEnabled = !isZoomed,
-                    beyondBoundsPageCount = beyondBoundsPageCount,
+                flingBehavior = androidx.compose.foundation.pager.PagerDefaults.flingBehavior(
+                    state = pagerState,
+                    snapPositionalThreshold = 0.28f,
+                    snapAnimationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalSpring()
+                ),
+                beyondBoundsPageCount = beyondBoundsPageCount,
                 key = { page -> imageList.getOrNull(page) ?: page } // 使用路径作为 Key，提高稳定性
             ) { page ->
                 val path = imageList.getOrNull(page) ?: return@HorizontalPager
@@ -319,6 +324,19 @@ fun ImageViewerScreen(
                 val resolvedMedia = uiState.resolvedAlistMedia[path]
                 val pageAsset = currentImage?.takeIf { it.path == path }
                 val isVideoMedia = com.example.albumassistant.data.service.SupportedImageFormats.isVideoName(path)
+                ViewerMediaGestureStage(
+                    page = page,
+                    pagerState = pagerState,
+                    mediaKey = path,
+                    verticalGestureEnabled = isVideoMedia || !isZoomed,
+                    excludeBottomControlZone = isVideoMedia,
+                    onVerticalDismiss = { isFullscreen = false },
+                    onSwipeUpDetails = {
+                        isFullscreen = false
+                        detailsSheetInitialTab = if (currentImage?.label != null) 0 else 1
+                        showDetailsSheet = true
+                    }
+                ) {
                 if (isVideoMedia) {
                     val syncedLocalVideo = remember(path) {
                         if (path.startsWith("alist://")) {
@@ -372,25 +390,6 @@ fun ImageViewerScreen(
                         } else null
                     )
                 } else {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
-                                    .coerceIn(-1f, 1f)
-                                val s = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalScale(
-                                    normalizedOffset = pageOffset,
-                                    maxShrink = 0.08f
-                                )
-                                scaleX = s
-                                scaleY = s
-                                rotationY = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalRotationY(
-                                    normalizedOffset = pageOffset,
-                                    maxDeg = 8.5f
-                                )
-                                cameraDistance = 14f * this.density
-                            }
-                    ) {
                     ZoomableImagePage(
                         path = path,
                         thumbUrl = resolvedMedia?.thumbUrl ?: pageAsset?.thumbUrl,
@@ -414,19 +413,13 @@ fun ImageViewerScreen(
                             showFullscreenControls = !showFullscreenControls
                             if (showFullscreenControls) controlsInteractionTick++
                         },
-                        onVerticalDismiss = { isFullscreen = false },
-                        onSwipeUpDetails = {
-                            isFullscreen = false
-                            detailsSheetInitialTab = 0
-                            showDetailsSheet = true
-                        },
                         onRequestRefreshAlist = { viewModel.resolveAlistMediaForPath(path, forceRefresh = true) },
                         onTileStatusChange = { status -> if (isCurrentPage) activeTileStatus = status },
                         tileStreamDensity = uiState.tileStreamDensity,
                         alistUrl = uiState.alistUrl,
                         alistToken = uiState.alistToken
                     )
-                    }
+                }
                 }
             }
             
@@ -794,6 +787,11 @@ fun ImageViewerScreen(
                         .fillMaxSize()
                         .clipToBounds(),
                     userScrollEnabled = !splitZoomed,
+                    flingBehavior = androidx.compose.foundation.pager.PagerDefaults.flingBehavior(
+                        state = pagerState,
+                        snapPositionalThreshold = 0.28f,
+                        snapAnimationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalSpring()
+                    ),
                     beyondBoundsPageCount = beyondBoundsPageCount,
                     key = { page -> imageList.getOrNull(page) ?: page }
                 ) { page ->
@@ -802,6 +800,18 @@ fun ImageViewerScreen(
                     val resolvedMedia = uiState.resolvedAlistMedia[path]
                     val pageAsset = currentImage?.takeIf { it.path == path }
                     val isVideoMedia = com.example.albumassistant.data.service.SupportedImageFormats.isVideoName(path)
+                    ViewerMediaGestureStage(
+                        page = page,
+                        pagerState = pagerState,
+                        mediaKey = path,
+                        verticalGestureEnabled = isVideoMedia || !splitZoomed,
+                        excludeBottomControlZone = isVideoMedia,
+                        onVerticalDismiss = onBack,
+                        onSwipeUpDetails = {
+                            detailsSheetInitialTab = if (currentImage?.label != null) 0 else 1
+                            showDetailsSheet = true
+                        }
+                    ) {
                     if (isVideoMedia) {
                         val syncedLocalVideo = remember(path) {
                             if (path.startsWith("alist://")) {
@@ -858,25 +868,6 @@ fun ImageViewerScreen(
                             } else null
                         )
                     } else {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer {
-                                    val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
-                                        .coerceIn(-1f, 1f)
-                                    val s = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalScale(
-                                        normalizedOffset = pageOffset,
-                                        maxShrink = 0.08f
-                                    )
-                                    scaleX = s
-                                    scaleY = s
-                                    rotationY = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalRotationY(
-                                        normalizedOffset = pageOffset,
-                                        maxDeg = 8.5f
-                                    )
-                                    cameraDistance = 14f * this.density
-                                }
-                        ) {
                         ZoomableImagePage(
                             path = path,
                             thumbUrl = resolvedMedia?.thumbUrl ?: pageAsset?.thumbUrl,
@@ -889,18 +880,13 @@ fun ImageViewerScreen(
                                 showFullscreenControls = true
                                 isFullscreen = true
                             },
-                            onVerticalDismiss = onBack,
-                            onSwipeUpDetails = {
-                                detailsSheetInitialTab = if (currentImage?.label != null) 0 else 1
-                                showDetailsSheet = true
-                            },
                             onRequestRefreshAlist = { viewModel.resolveAlistMediaForPath(path, forceRefresh = true) },
                             onTileStatusChange = { status -> if (isCurrentPage) activeTileStatus = status },
                             tileStreamDensity = uiState.tileStreamDensity,
                             alistUrl = uiState.alistUrl,
                             alistToken = uiState.alistToken
                         )
-                        }
+                    }
                     }
                 }
             }
@@ -1634,6 +1620,215 @@ private fun RemoteChoiceRow(
 }
 
 /**
+ * 统一图片 + 视频全场景 120Hz 四向物理手势舞台：
+ * - 左右滑：与 HorizontalPager 同步输出纯 GPU 3D Y 轴微倾与入场景深缩放（图片与视频一致）
+ * - 下滑：零协程竞争同步 1:1 跟随 + 动态圆角（0dp -> 28dp）+ 背景透明度衰减，达阈值或快滑直接退场
+ * - 上滑：零延迟弹性托举，越过阈值直接唤出 AI 标签与 EXIF 详情面板
+ * - 视频页自动避让底部 92dp 进度条控区，绝不误触进度拖动
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun ViewerMediaGestureStage(
+    page: Int,
+    pagerState: androidx.compose.foundation.pager.PagerState,
+    mediaKey: String,
+    verticalGestureEnabled: Boolean,
+    excludeBottomControlZone: Boolean,
+    onVerticalDismiss: () -> Unit,
+    onSwipeUpDetails: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val settleYAnim = remember(mediaKey) { androidx.compose.animation.core.Animatable(0f) }
+    var isDraggingVertical by remember(mediaKey) { mutableStateOf(false) }
+    var liveDragY by remember(mediaKey) { androidx.compose.runtime.mutableFloatStateOf(0f) }
+
+    val currentEnabled by androidx.compose.runtime.rememberUpdatedState(verticalGestureEnabled)
+    val currentExcludeBottom by androidx.compose.runtime.rememberUpdatedState(excludeBottomControlZone)
+    val currentOnDismiss by androidx.compose.runtime.rememberUpdatedState(onVerticalDismiss)
+    val currentOnDetails by androidx.compose.runtime.rememberUpdatedState(onSwipeUpDetails)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                    .coerceIn(-1f, 1f)
+                val horizScale = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalScale(
+                    normalizedOffset = pageOffset,
+                    maxShrink = 0.08f
+                )
+                val dy = if (isDraggingVertical) liveDragY else settleYAnim.value
+                val hPx = size.height.coerceAtLeast(1f)
+
+                var finalScale = horizScale
+                var finalAlpha = 1f
+                if (dy > 0f) {
+                    finalScale *= com.example.albumassistant.ui.components.GestureMotionPhysics.pullDownScale(
+                        deltaY = dy,
+                        viewportHeight = hPx,
+                        minScale = 0.86f
+                    )
+                    finalAlpha = com.example.albumassistant.ui.components.GestureMotionPhysics.pullDownBackdropAlpha(
+                        deltaY = dy,
+                        viewportHeight = hPx
+                    )
+                    val cornerDp = com.example.albumassistant.ui.components.GestureMotionPhysics.pullDownCornerRadiusDp(
+                        deltaY = dy,
+                        viewportHeight = hPx,
+                        maxRadiusDp = 28f
+                    )
+                    if (cornerDp > 0.5f) {
+                        shape = RoundedCornerShape(cornerDp.dp)
+                        clip = true
+                    }
+                } else if (dy < 0f) {
+                    val upProgress = (kotlin.math.abs(dy) / (hPx * 0.25f)).coerceIn(0f, 1f)
+                    finalScale *= (1f - upProgress * 0.03f)
+                }
+
+                translationY = dy
+                scaleX = finalScale
+                scaleY = finalScale
+                alpha = finalAlpha
+                rotationY = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalRotationY(
+                    normalizedOffset = pageOffset,
+                    maxDeg = 8.5f
+                )
+                cameraDistance = 14f * this.density
+            }
+            .pointerInput(mediaKey) {
+                val slopPx = 10.dp.toPx()
+                val bottomExcludePx = 92.dp.toPx()
+                val upDetailsTriggerPx = 54.dp.toPx()
+                val dismissVelPx = 480.dp.toPx()
+                val upDetailsVelPx = 420.dp.toPx()
+                val logCPx = com.example.albumassistant.ui.components.GestureMotionPhysics.LOG_RESISTANCE_C_DP.dp.toPx()
+                val logDPx = com.example.albumassistant.ui.components.GestureMotionPhysics.LOG_RESISTANCE_D_DP.dp.toPx()
+
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    if (!currentEnabled) return@awaitEachGesture
+                    if (currentExcludeBottom && size.height > 0 && down.position.y > size.height - bottomExcludePx) {
+                        return@awaitEachGesture
+                    }
+
+                    val velocityTracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
+                    velocityTracker.addPosition(down.uptimeMillis, down.position)
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var verticalLocked = false
+                    var hapticFired = false
+                    var lastMappedY = 0f
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.changes.count { it.pressed } > 1 || !currentEnabled) {
+                                break
+                            }
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            if (change.isConsumed && !verticalLocked) break
+
+                            val pan = change.positionChange()
+                            if (pan != androidx.compose.ui.geometry.Offset.Zero) {
+                                totalDx += pan.x
+                                totalDy += pan.y
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+
+                                if (!verticalLocked) {
+                                    val ax = kotlin.math.abs(totalDx)
+                                    val ay = kotlin.math.abs(totalDy)
+                                    if (ax > slopPx || ay > slopPx) {
+                                        if (ay > ax * 1.15f) {
+                                            verticalLocked = true
+                                            liveDragY = 0f
+                                            isDraggingVertical = true
+                                        } else if (ax > ay * 1.15f) {
+                                            // 水平滑动立即放行给 HorizontalPager，零干涉
+                                            break
+                                        }
+                                    }
+                                }
+
+                                if (verticalLocked) {
+                                    change.consume()
+                                    val mappedY = if (totalDy >= 0f) {
+                                        totalDy
+                                    } else {
+                                        val rawUp = -totalDy
+                                        val damped = if (rawUp <= upDetailsTriggerPx) {
+                                            rawUp
+                                        } else {
+                                            upDetailsTriggerPx + com.example.albumassistant.ui.components.GestureMotionPhysics.applyLogResistance(
+                                                deltaPx = rawUp - upDetailsTriggerPx,
+                                                cPx = logCPx * 0.72f,
+                                                dPx = logDPx
+                                            )
+                                        }
+                                        -damped
+                                    }
+                                    lastMappedY = mappedY
+                                    liveDragY = mappedY
+
+                                    val hPx = size.height.toFloat().coerceAtLeast(1f)
+                                    val armed = (totalDy > 0f && totalDy >= hPx * 0.20f) ||
+                                        (totalDy < 0f && -totalDy >= upDetailsTriggerPx)
+                                    if (armed && !hapticFired) {
+                                        hapticFired = true
+                                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                    } else if (!armed) {
+                                        hapticFired = false
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        if (verticalLocked) {
+                            val vel = velocityTracker.calculateVelocity()
+                            val hPx = size.height.toFloat().coerceAtLeast(1f)
+                            val shouldDismiss = totalDy > 0f && (totalDy >= hPx * 0.20f || vel.y >= dismissVelPx)
+                            val shouldOpenDetails = totalDy < 0f && (-totalDy >= upDetailsTriggerPx || vel.y <= -upDetailsVelPx)
+                            val snapY = lastMappedY
+                            isDraggingVertical = false
+
+                            if (shouldDismiss) {
+                                currentOnDismiss()
+                                scope.launch { settleYAnim.snapTo(0f) }
+                            } else if (shouldOpenDetails) {
+                                currentOnDetails()
+                                scope.launch {
+                                    settleYAnim.snapTo(snapY)
+                                    settleYAnim.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.verticalSpring(),
+                                        initialVelocity = vel.y * 0.25f
+                                    )
+                                }
+                            } else {
+                                scope.launch {
+                                    settleYAnim.snapTo(snapY)
+                                    settleYAnim.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.verticalSpring(),
+                                        initialVelocity = vel.y
+                                    )
+                                }
+                            }
+                        } else {
+                            isDraggingVertical = false
+                        }
+                    }
+                }
+            }
+    ) {
+        content()
+    }
+}
+
+/**
  * 高清顺滑双指焦点缩放图片页（最高 16x 放大 + 焦点跟手缩放 + 弹簧双击三段缩放 1x→2.8x→6.5x→1x + 边缘自动让渡 HorizontalPager + 长图/超清图智能高分辨率解码）
  */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -1655,8 +1850,6 @@ private fun ZoomableImagePage(
     onZoomChange: (Boolean) -> Unit,
 
     onTap: () -> Unit,
-    onVerticalDismiss: (() -> Unit)? = null,
-    onSwipeUpDetails: (() -> Unit)? = null,
     onRequestRefreshAlist: (() -> Unit)? = null,
     onTileStatusChange: ((ViewerTileStatus?) -> Unit)? = null,
     tileStreamDensity: String = "auto",
@@ -1667,11 +1860,7 @@ private fun ZoomableImagePage(
     val scaleAnim = remember(path) { androidx.compose.animation.core.Animatable(scale) }
     val offsetXAnim = remember(path) { androidx.compose.animation.core.Animatable(offsetX) }
     val offsetYAnim = remember(path) { androidx.compose.animation.core.Animatable(offsetY) }
-    val verticalGestureY = remember(path) { androidx.compose.animation.core.Animatable(0f) }
     val gestureScope = androidx.compose.runtime.rememberCoroutineScope()
-    val viewerHaptic = androidx.compose.ui.platform.LocalHapticFeedback.current
-    val currentOnVerticalDismiss by androidx.compose.runtime.rememberUpdatedState(onVerticalDismiss)
-    val currentOnSwipeUpDetails by androidx.compose.runtime.rememberUpdatedState(onSwipeUpDetails)
     var isFingerDown by remember(path) { mutableStateOf(false) }
     var predictedZoomTarget by remember(path) { mutableStateOf<ViewerZoomTarget?>(null) }
 
@@ -1793,40 +1982,6 @@ private fun ZoomableImagePage(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer {
-                    val dy = verticalGestureY.value
-                    if (dy != 0f) {
-                        translationY = dy
-                        if (dy > 0f) {
-                            val s = com.example.albumassistant.ui.components.GestureMotionPhysics.pullDownScale(
-                                deltaY = dy,
-                                viewportHeight = maxHeightPx.coerceAtLeast(1f),
-                                minScale = 0.86f
-                            )
-                            scaleX = s
-                            scaleY = s
-                            alpha = com.example.albumassistant.ui.components.GestureMotionPhysics.pullDownBackdropAlpha(
-                                deltaY = dy,
-                                viewportHeight = maxHeightPx.coerceAtLeast(1f)
-                            )
-                            val cornerDp = com.example.albumassistant.ui.components.GestureMotionPhysics.pullDownCornerRadiusDp(
-                                deltaY = dy,
-                                viewportHeight = maxHeightPx.coerceAtLeast(1f),
-                                maxRadiusDp = 28f
-                            )
-                            if (cornerDp > 0.5f) {
-                                shape = RoundedCornerShape(cornerDp.dp)
-                                clip = true
-                            }
-                        } else {
-                            // 上推唤出详情时的轻微弹性托举感
-                            val upProgress = (kotlin.math.abs(dy) / (maxHeightPx.coerceAtLeast(1f) * 0.25f)).coerceIn(0f, 1f)
-                            val s = 1f - upProgress * 0.03f
-                            scaleX = s
-                            scaleY = s
-                        }
-                    }
-                }
                 .pointerInput(path, maxWidthPx, maxHeightPx, maxScale) {
                     detectTapGestures(
                         onTap = { onTap() },
@@ -1898,17 +2053,6 @@ private fun ZoomableImagePage(
                         val velocityTracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
                         var wasMultiTouch = false
                         var didPan = false
-                        var verticalAxisLocked = false
-                        var verticalAxisRejected = false
-                        var totalVertDx = 0f
-                        var totalVertDy = 0f
-                        var verticalHapticTriggered = false
-                        val vertSlopPx = 10.dp.toPx()
-                        val vertLogCPx = com.example.albumassistant.ui.components.GestureMotionPhysics.LOG_RESISTANCE_C_DP.dp.toPx()
-                        val vertLogDPx = com.example.albumassistant.ui.components.GestureMotionPhysics.LOG_RESISTANCE_D_DP.dp.toPx()
-                        val upDetailsTriggerPx = 64.dp.toPx()
-                        val dismissVelPx = com.example.albumassistant.ui.components.GestureMotionPhysics.VERTICAL_DISMISS_VELOCITY_DP_S.dp.toPx()
-                        val upDetailsVelPx = com.example.albumassistant.ui.components.GestureMotionPhysics.VERTICAL_TRIGGER_VELOCITY_DP_S.dp.toPx()
 
                         try {
                         do {
@@ -1916,12 +2060,6 @@ private fun ZoomableImagePage(
                             val activePointers = event.changes.count { it.pressed }
                             if (activePointers >= 2) {
                                 wasMultiTouch = true
-                                if (verticalAxisLocked) {
-                                    verticalAxisLocked = false
-                                    gestureScope.launch {
-                                        verticalGestureY.animateTo(0f, com.example.albumassistant.ui.components.GestureMotionPhysics.verticalSpring())
-                                    }
-                                }
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
                                 val centroid = event.calculateCentroid(useCurrent = true)
@@ -1976,106 +2114,14 @@ private fun ZoomableImagePage(
                                         change.consume()
                                     }
                                 }
-                            } else if (activePointers == 1 && !wasMultiTouch && scaleAnim.value <= 1.02f &&
-                                (currentOnVerticalDismiss != null || currentOnSwipeUpDetails != null)
-                            ) {
-                                val change = event.changes.firstOrNull() ?: continue
-                                val pan = change.positionChange()
-                                if (pan != androidx.compose.ui.geometry.Offset.Zero && !verticalAxisRejected) {
-                                    totalVertDx += pan.x
-                                    totalVertDy += pan.y
-                                    if (!verticalAxisLocked) {
-                                        val axis = com.example.albumassistant.ui.components.GestureMotionPhysics.resolveAxisLock(
-                                            totalDx = totalVertDx,
-                                            totalDy = totalVertDy,
-                                            slopPx = vertSlopPx
-                                        )
-                                        when (axis) {
-                                            com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.VERTICAL -> {
-                                                val allowed = (totalVertDy > 0f && currentOnVerticalDismiss != null) ||
-                                                    (totalVertDy < 0f && currentOnSwipeUpDetails != null)
-                                                if (allowed) {
-                                                    verticalAxisLocked = true
-                                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
-                                                } else {
-                                                    verticalAxisRejected = true
-                                                }
-                                            }
-                                            com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.HORIZONTAL -> {
-                                                // 严格放行水平拖动给 HorizontalPager 切图
-                                                verticalAxisRejected = true
-                                            }
-                                            com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.NONE -> Unit
-                                        }
-                                    }
-                                    if (verticalAxisLocked) {
-                                        change.consume()
-                                        velocityTracker.addPosition(change.uptimeMillis, change.position)
-                                        val mappedY = if (totalVertDy >= 0f) {
-                                            totalVertDy
-                                        } else {
-                                            val rawUp = -totalVertDy
-                                            val dampedUp = if (rawUp <= upDetailsTriggerPx) {
-                                                rawUp
-                                            } else {
-                                                upDetailsTriggerPx + com.example.albumassistant.ui.components.GestureMotionPhysics.applyLogResistance(
-                                                    deltaPx = rawUp - upDetailsTriggerPx,
-                                                    cPx = vertLogCPx * 0.75f,
-                                                    dPx = vertLogDPx
-                                                )
-                                            }
-                                            -dampedUp
-                                        }
-                                        val armed = (totalVertDy > 0f && totalVertDy >= maxHeightPx * 0.25f) ||
-                                            (totalVertDy < 0f && -totalVertDy >= upDetailsTriggerPx)
-                                        if (armed && !verticalHapticTriggered) {
-                                            verticalHapticTriggered = true
-                                            viewerHaptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
-                                        } else if (!armed) {
-                                            verticalHapticTriggered = false
-                                        }
-                                        gestureScope.launch {
-                                            verticalGestureY.snapTo(mappedY)
-                                        }
-                                    }
-                                }
                             }
                         } while (event.changes.any { it.pressed })
                         } finally {
                             isFingerDown = false
                         }
 
-                        // 松手：处理未放大态纵向手势（下滑折叠退场 / 上推展开详情 / 速度继承弹簧回正）
-                        if (verticalAxisLocked) {
-                            val vel = velocityTracker.calculateVelocity()
-                            val shouldDismiss = totalVertDy > 0f &&
-                                currentOnVerticalDismiss != null &&
-                                (totalVertDy >= maxHeightPx * 0.25f || vel.y >= dismissVelPx)
-                            val shouldOpenDetails = totalVertDy < 0f &&
-                                currentOnSwipeUpDetails != null &&
-                                (-totalVertDy >= upDetailsTriggerPx || vel.y <= -upDetailsVelPx)
-                            if (shouldDismiss) {
-                                currentOnVerticalDismiss?.invoke()
-                                gestureScope.launch { verticalGestureY.snapTo(0f) }
-                            } else if (shouldOpenDetails) {
-                                currentOnSwipeUpDetails?.invoke()
-                                gestureScope.launch {
-                                    verticalGestureY.animateTo(
-                                        targetValue = 0f,
-                                        animationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.verticalSpring(),
-                                        initialVelocity = vel.y * 0.25f
-                                    )
-                                }
-                            } else {
-                                gestureScope.launch {
-                                    verticalGestureY.animateTo(
-                                        targetValue = 0f,
-                                        animationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.verticalSpring(),
-                                        initialVelocity = vel.y
-                                    )
-                                }
-                            }
-                        } else if (scaleAnim.value < 1f) {
+                        // 松手：若缩小于 1x 自动弹性回弹到 1x；若单指拖动则执行惯性滑行
+                        if (scaleAnim.value < 1f) {
                             val rebound = androidx.compose.animation.core.spring<Float>(
                                 dampingRatio = 0.85f,
                                 stiffness = androidx.compose.animation.core.Spring.StiffnessMedium
