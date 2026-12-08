@@ -159,6 +159,8 @@ fun GalleryScreen(
     onHideBottomBar: (Boolean) -> Unit,
     navigateToTarget: com.example.albumassistant.ui.navigation.NavigateToTarget? = null,
     onNavigateToTargetConsumed: () -> Unit = {},
+    pendingViewScenario: String? = null,
+    onPendingViewScenarioConsumed: () -> Unit = {},
     hasStoragePermission: Boolean = true,
     onRequestStoragePermission: () -> Unit = {},
     viewModel: GalleryViewModel = hiltViewModel()
@@ -284,6 +286,31 @@ fun GalleryScreen(
     val isImmersiveEligible = (isPhotoStreamMode && !isInSubfolder) || (isInSubfolder && folderImmersiveEnabled)
     var isImmersiveChromeHidden by remember { mutableStateOf(false) }
     var lastImmersiveWakeMs by remember { androidx.compose.runtime.mutableLongStateOf(System.currentTimeMillis()) }
+
+    androidx.compose.runtime.LaunchedEffect(pendingViewScenario) {
+        val scenario = pendingViewScenario ?: return@LaunchedEffect
+        when (scenario) {
+            "photos" -> {
+                prevGalleryPath = ""
+                if (uiState.currentPath.isNotEmpty()) {
+                    viewModel.navigateToRoot()
+                }
+                viewModel.setViewMode(lastPhotoStreamMode)
+                isImmersiveChromeHidden = false
+                lastImmersiveWakeMs = System.currentTimeMillis()
+            }
+            "folders" -> {
+                prevGalleryPath = ""
+                if (uiState.currentPath.isNotEmpty()) {
+                    viewModel.navigateToRoot()
+                }
+                viewModel.setViewMode(lastFolderBrowseMode)
+                isImmersiveChromeHidden = false
+                lastImmersiveWakeMs = System.currentTimeMillis()
+            }
+        }
+        onPendingViewScenarioConsumed()
+    }
 
     // 锁存系统状态栏高度：进入全屏隐藏 systemBars 瞬间顶栏高度不坍塌，彻底消除沉浸动画跳动
     val density = androidx.compose.ui.platform.LocalDensity.current

@@ -2,9 +2,8 @@ package com.example.albumassistant.ui.navigation
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -13,34 +12,10 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,20 +24,26 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.example.albumassistant.ui.components.FloatingGestureShortcutBar
+import com.example.albumassistant.ui.components.QuickScenarioAction
+import com.example.albumassistant.ui.components.QuickScenarioDeckOverlay
 import com.example.albumassistant.ui.screens.gallery.GalleryScreen
 import com.example.albumassistant.ui.screens.search.SearchScreen
 import com.example.albumassistant.ui.screens.settings.SettingsScreen
 import com.example.albumassistant.ui.screens.tasks.TasksScreen
+
+private val FluidTabEasing = CubicBezierEasing(0.20f, 1.0f, 0.32f, 1.0f)
+
+private fun bottomTabOrderIndex(route: String?): Int {
+    val clean = route?.substringBefore("?") ?: return -1
+    return BottomNavDestination.items.indexOfFirst { it.route == clean }
+}
 
 /**
  * 导航目标：目录路径 + 可选的图片名
@@ -160,7 +141,16 @@ fun AlbumAssistantNavHost(
         }
     }
     var showBottomBar by rememberSaveable { mutableStateOf(true) }
-    
+    var isBottomBarCollapsed by rememberSaveable { mutableStateOf(false) }
+    var isScenarioDeckOpen by remember { mutableStateOf(false) }
+    var pendingGalleryScenario by rememberSaveable { mutableStateOf<String?>(null) }
+
+    androidx.compose.runtime.LaunchedEffect(isViewerRoute, isAssistantRoute, isPrivacyVaultRoute, showBottomBar) {
+        if (isViewerRoute || isAssistantRoute || isPrivacyVaultRoute || !showBottomBar) {
+            isScenarioDeckOpen = false
+        }
+    }
+
     var navigateToTarget by rememberSaveable { mutableStateOf<NavigateToTarget?>(null) }
 
     androidx.compose.runtime.LaunchedEffect(pendingOpenTab) {
@@ -187,9 +177,42 @@ fun AlbumAssistantNavHost(
             navController = navController,
             startDestination = BottomNavDestination.Gallery.route,
             modifier = Modifier.fillMaxSize(),
-            enterTransition = { fadeIn(tween(110)) },
-            exitTransition = { ExitTransition.None },
-            popEnterTransition = { fadeIn(tween(110)) },
+            enterTransition = {
+                val fromIdx = bottomTabOrderIndex(initialState.destination.route)
+                val toIdx = bottomTabOrderIndex(targetState.destination.route)
+                if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
+                    val dir = if (toIdx > fromIdx) 1 else -1
+                    slideInHorizontally(tween(260, easing = FluidTabEasing)) { (it * 0.14f * dir).toInt() } +
+                        scaleIn(initialScale = 0.96f, animationSpec = tween(260, easing = FluidTabEasing)) +
+                        fadeIn(tween(180))
+                } else {
+                    fadeIn(tween(130))
+                }
+            },
+            exitTransition = {
+                val fromIdx = bottomTabOrderIndex(initialState.destination.route)
+                val toIdx = bottomTabOrderIndex(targetState.destination.route)
+                if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
+                    val dir = if (toIdx > fromIdx) -1 else 1
+                    slideOutHorizontally(tween(220, easing = FluidTabEasing)) { (it * 0.10f * dir).toInt() } +
+                        scaleOut(targetScale = 0.97f, animationSpec = tween(220, easing = FluidTabEasing)) +
+                        fadeOut(tween(150))
+                } else {
+                    ExitTransition.None
+                }
+            },
+            popEnterTransition = {
+                val fromIdx = bottomTabOrderIndex(initialState.destination.route)
+                val toIdx = bottomTabOrderIndex(targetState.destination.route)
+                if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
+                    val dir = if (toIdx > fromIdx) 1 else -1
+                    slideInHorizontally(tween(240, easing = FluidTabEasing)) { (it * 0.12f * dir).toInt() } +
+                        scaleIn(initialScale = 0.97f, animationSpec = tween(240, easing = FluidTabEasing)) +
+                        fadeIn(tween(160))
+                } else {
+                    fadeIn(tween(130))
+                }
+            },
             popExitTransition = { ExitTransition.None }
         ) {
             composable(BottomNavDestination.Gallery.route) {
@@ -203,6 +226,8 @@ fun AlbumAssistantNavHost(
                     onHideBottomBar = { showBottomBar = !it },
                     navigateToTarget = navigateToTarget,
                     onNavigateToTargetConsumed = { navigateToTarget = null },
+                    pendingViewScenario = pendingGalleryScenario,
+                    onPendingViewScenarioConsumed = { pendingGalleryScenario = null },
                     hasStoragePermission = hasStoragePermission,
                     onRequestStoragePermission = onRequestStoragePermission
                 )
@@ -352,19 +377,47 @@ fun AlbumAssistantNavHost(
             }
         }
 
+        // 上滑底栏唤出的「快捷场景面板」（6 枚场景卡 16ms 交错入场，下滑实时跟手关闭）
+        QuickScenarioDeckOverlay(
+            visible = isScenarioDeckOpen && showBottomBar && !isViewerRoute && !isAssistantRoute && !isPrivacyVaultRoute,
+            onDismiss = { isScenarioDeckOpen = false },
+            onSelectScenario = { scenario ->
+                isScenarioDeckOpen = false
+                isBottomBarCollapsed = false
+                when (scenario) {
+                    QuickScenarioAction.PHOTOS_STREAM -> {
+                        pendingGalleryScenario = "photos"
+                        navigateToBottomTab(BottomNavDestination.Gallery.route)
+                    }
+                    QuickScenarioAction.FOLDERS_BROWSER -> {
+                        pendingGalleryScenario = "folders"
+                        navigateToBottomTab(BottomNavDestination.Gallery.route)
+                    }
+                    QuickScenarioAction.AI_ASSISTANT -> openAssistant()
+                    QuickScenarioAction.PRIVACY_VAULT -> openPrivacyVault()
+                    QuickScenarioAction.QUICK_SEARCH -> navigateToBottomTab(BottomNavDestination.Search.route)
+                    QuickScenarioAction.TASKS_HUB -> navigateToBottomTab(BottomNavDestination.Tasks.route)
+                }
+            }
+        )
+
+        val activeTabIndex = BottomNavDestination.items.indexOfFirst { destination ->
+            currentDestination?.hierarchy?.any {
+                it.route?.substringBefore("?") == destination.route
+            } == true
+        }.coerceAtLeast(0)
+
         AnimatedVisibility(
             visible = showBottomBar && !isViewerRoute && !isAssistantRoute && !isPrivacyVaultRoute,
-            enter = slideInVertically(tween(240, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { it } + fadeIn(tween(200)),
-            exit = slideOutVertically(tween(220, easing = androidx.compose.animation.core.FastOutSlowInEasing)) { it } + fadeOut(tween(180)),
+            enter = slideInVertically(tween(240, easing = FluidTabEasing)) { it } + fadeIn(tween(200)),
+            exit = slideOutVertically(tween(220, easing = FluidTabEasing)) { it } + fadeOut(tween(180)),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
-            FloatingCapsuleBottomBar(
+            FloatingGestureShortcutBar(
                 items = BottomNavDestination.items,
-                isSelected = { destination ->
-                    currentDestination?.hierarchy?.any {
-                        it.route?.substringBefore("?") == destination.route
-                    } == true
-                },
+                selectedIndex = activeTabIndex,
+                isCollapsed = isBottomBarCollapsed,
+                isScenarioDeckOpen = isScenarioDeckOpen,
                 onSelect = { destination, selected ->
                     if (selected && destination.route == BottomNavDestination.Gallery.route) {
                         navController.navigate(destination.route) {
@@ -382,124 +435,10 @@ fun AlbumAssistantNavHost(
                             restoreState = true
                         }
                     }
-                }
+                },
+                onOpenScenarioDeck = { isScenarioDeckOpen = true },
+                onCollapsedChange = { isBottomBarCollapsed = it }
             )
-        }
-    }
-}
-
-/**
- * 2026 现代悬浮胶囊底部导航栏
- */
-@Composable
-private fun FloatingCapsuleBottomBar(
-    items: List<BottomNavDestination>,
-    isSelected: (BottomNavDestination) -> Boolean,
-    onSelect: (BottomNavDestination, Boolean) -> Unit
-) {
-    // 锁存系统导航栏高度：沉浸隐藏 systemBars 时防止底栏退场动画中途高度坍塌跳动
-    val density = androidx.compose.ui.platform.LocalDensity.current
-    val liveNavBottomPx = androidx.compose.foundation.layout.WindowInsets.navigationBars.getBottom(density)
-    var stableNavBottomPx by remember { androidx.compose.runtime.mutableIntStateOf(liveNavBottomPx) }
-    if (liveNavBottomPx > 0) {
-        stableNavBottomPx = liveNavBottomPx
-    }
-    val stableNavBottomDp = with(density) { stableNavBottomPx.toDp() }
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(bottom = stableNavBottomDp)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(26.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            tonalElevation = 6.dp,
-            shadowElevation = 6.dp,
-            border = BorderStroke(
-                width = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
-            )
-        ) {
-            val selectedIndex = items.indexOfFirst { isSelected(it) }.coerceAtLeast(0)
-            BoxWithConstraints(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(62.dp)
-                    .padding(horizontal = 6.dp, vertical = 6.dp)
-            ) {
-                val tabWidth = maxWidth / items.size.coerceAtLeast(1)
-                // 单一滑块指示器：切 Tab 时仅这一个胶囊丝滑平移动位，彻底杜绝旧/新两边同时渐隐渐显的 0.25s 双重残影
-                val indicatorOffset by animateDpAsState(
-                    targetValue = tabWidth * selectedIndex,
-                    animationSpec = spring(
-                        dampingRatio = 0.85f,
-                        stiffness = Spring.StiffnessMedium
-                    ),
-                    label = "nav_single_pill_x"
-                )
-                Box(
-                    modifier = Modifier
-                        .offset(x = indicatorOffset)
-                        .width(tabWidth)
-                        .fillMaxHeight()
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f))
-                )
-                Row(
-                    modifier = Modifier.fillMaxSize(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    val strings = com.example.albumassistant.ui.i18n.LocalAppStrings.current
-                    items.forEachIndexed { idx, destination ->
-                        val selected = idx == selectedIndex
-                        val tabLabel = when (destination) {
-                            BottomNavDestination.Gallery -> strings.navGallery
-                            BottomNavDestination.Search -> strings.navSearch
-                            BottomNavDestination.Tasks -> strings.navTasks
-                            BottomNavDestination.Settings -> strings.navSettings
-                        }
-                        val contentColor = if (selected) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                        val interactionSource = remember { MutableInteractionSource() }
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .clip(CircleShape)
-                                .clickable(
-                                    interactionSource = interactionSource,
-                                    indication = null
-                                ) { onSelect(destination, selected) },
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Icon(
-                                imageVector = if (selected) destination.selectedIcon else destination.unselectedIcon,
-                                contentDescription = tabLabel,
-                                tint = contentColor,
-                                modifier = Modifier.size(21.dp)
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = tabLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = contentColor,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                }
-            }
         }
     }
 }

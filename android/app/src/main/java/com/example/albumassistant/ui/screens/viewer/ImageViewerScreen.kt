@@ -372,6 +372,25 @@ fun ImageViewerScreen(
                         } else null
                     )
                 } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                                    .coerceIn(-1f, 1f)
+                                val s = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalScale(
+                                    normalizedOffset = pageOffset,
+                                    maxShrink = 0.08f
+                                )
+                                scaleX = s
+                                scaleY = s
+                                rotationY = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalRotationY(
+                                    normalizedOffset = pageOffset,
+                                    maxDeg = 8.5f
+                                )
+                                cameraDistance = 14f * this.density
+                            }
+                    ) {
                     ZoomableImagePage(
                         path = path,
                         thumbUrl = resolvedMedia?.thumbUrl ?: pageAsset?.thumbUrl,
@@ -395,12 +414,19 @@ fun ImageViewerScreen(
                             showFullscreenControls = !showFullscreenControls
                             if (showFullscreenControls) controlsInteractionTick++
                         },
+                        onVerticalDismiss = { isFullscreen = false },
+                        onSwipeUpDetails = {
+                            isFullscreen = false
+                            detailsSheetInitialTab = 0
+                            showDetailsSheet = true
+                        },
                         onRequestRefreshAlist = { viewModel.resolveAlistMediaForPath(path, forceRefresh = true) },
                         onTileStatusChange = { status -> if (isCurrentPage) activeTileStatus = status },
                         tileStreamDensity = uiState.tileStreamDensity,
                         alistUrl = uiState.alistUrl,
                         alistToken = uiState.alistToken
                     )
+                    }
                 }
             }
             
@@ -832,6 +858,25 @@ fun ImageViewerScreen(
                             } else null
                         )
                     } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                                        .coerceIn(-1f, 1f)
+                                    val s = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalScale(
+                                        normalizedOffset = pageOffset,
+                                        maxShrink = 0.08f
+                                    )
+                                    scaleX = s
+                                    scaleY = s
+                                    rotationY = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalRotationY(
+                                        normalizedOffset = pageOffset,
+                                        maxDeg = 8.5f
+                                    )
+                                    cameraDistance = 14f * this.density
+                                }
+                        ) {
                         ZoomableImagePage(
                             path = path,
                             thumbUrl = resolvedMedia?.thumbUrl ?: pageAsset?.thumbUrl,
@@ -844,12 +889,18 @@ fun ImageViewerScreen(
                                 showFullscreenControls = true
                                 isFullscreen = true
                             },
+                            onVerticalDismiss = onBack,
+                            onSwipeUpDetails = {
+                                detailsSheetInitialTab = if (currentImage?.label != null) 0 else 1
+                                showDetailsSheet = true
+                            },
                             onRequestRefreshAlist = { viewModel.resolveAlistMediaForPath(path, forceRefresh = true) },
                             onTileStatusChange = { status -> if (isCurrentPage) activeTileStatus = status },
                             tileStreamDensity = uiState.tileStreamDensity,
                             alistUrl = uiState.alistUrl,
                             alistToken = uiState.alistToken
                         )
+                        }
                     }
                 }
             }
@@ -1604,6 +1655,8 @@ private fun ZoomableImagePage(
     onZoomChange: (Boolean) -> Unit,
 
     onTap: () -> Unit,
+    onVerticalDismiss: (() -> Unit)? = null,
+    onSwipeUpDetails: (() -> Unit)? = null,
     onRequestRefreshAlist: (() -> Unit)? = null,
     onTileStatusChange: ((ViewerTileStatus?) -> Unit)? = null,
     tileStreamDensity: String = "auto",
@@ -1614,7 +1667,11 @@ private fun ZoomableImagePage(
     val scaleAnim = remember(path) { androidx.compose.animation.core.Animatable(scale) }
     val offsetXAnim = remember(path) { androidx.compose.animation.core.Animatable(offsetX) }
     val offsetYAnim = remember(path) { androidx.compose.animation.core.Animatable(offsetY) }
+    val verticalGestureY = remember(path) { androidx.compose.animation.core.Animatable(0f) }
     val gestureScope = androidx.compose.runtime.rememberCoroutineScope()
+    val viewerHaptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val currentOnVerticalDismiss by androidx.compose.runtime.rememberUpdatedState(onVerticalDismiss)
+    val currentOnSwipeUpDetails by androidx.compose.runtime.rememberUpdatedState(onSwipeUpDetails)
     var isFingerDown by remember(path) { mutableStateOf(false) }
     var predictedZoomTarget by remember(path) { mutableStateOf<ViewerZoomTarget?>(null) }
 
@@ -1736,6 +1793,40 @@ private fun ZoomableImagePage(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    val dy = verticalGestureY.value
+                    if (dy != 0f) {
+                        translationY = dy
+                        if (dy > 0f) {
+                            val s = com.example.albumassistant.ui.components.GestureMotionPhysics.pullDownScale(
+                                deltaY = dy,
+                                viewportHeight = maxHeightPx.coerceAtLeast(1f),
+                                minScale = 0.86f
+                            )
+                            scaleX = s
+                            scaleY = s
+                            alpha = com.example.albumassistant.ui.components.GestureMotionPhysics.pullDownBackdropAlpha(
+                                deltaY = dy,
+                                viewportHeight = maxHeightPx.coerceAtLeast(1f)
+                            )
+                            val cornerDp = com.example.albumassistant.ui.components.GestureMotionPhysics.pullDownCornerRadiusDp(
+                                deltaY = dy,
+                                viewportHeight = maxHeightPx.coerceAtLeast(1f),
+                                maxRadiusDp = 28f
+                            )
+                            if (cornerDp > 0.5f) {
+                                shape = RoundedCornerShape(cornerDp.dp)
+                                clip = true
+                            }
+                        } else {
+                            // 上推唤出详情时的轻微弹性托举感
+                            val upProgress = (kotlin.math.abs(dy) / (maxHeightPx.coerceAtLeast(1f) * 0.25f)).coerceIn(0f, 1f)
+                            val s = 1f - upProgress * 0.03f
+                            scaleX = s
+                            scaleY = s
+                        }
+                    }
+                }
                 .pointerInput(path, maxWidthPx, maxHeightPx, maxScale) {
                     detectTapGestures(
                         onTap = { onTap() },
@@ -1807,6 +1898,17 @@ private fun ZoomableImagePage(
                         val velocityTracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
                         var wasMultiTouch = false
                         var didPan = false
+                        var verticalAxisLocked = false
+                        var verticalAxisRejected = false
+                        var totalVertDx = 0f
+                        var totalVertDy = 0f
+                        var verticalHapticTriggered = false
+                        val vertSlopPx = 10.dp.toPx()
+                        val vertLogCPx = com.example.albumassistant.ui.components.GestureMotionPhysics.LOG_RESISTANCE_C_DP.dp.toPx()
+                        val vertLogDPx = com.example.albumassistant.ui.components.GestureMotionPhysics.LOG_RESISTANCE_D_DP.dp.toPx()
+                        val upDetailsTriggerPx = 64.dp.toPx()
+                        val dismissVelPx = com.example.albumassistant.ui.components.GestureMotionPhysics.VERTICAL_DISMISS_VELOCITY_DP_S.dp.toPx()
+                        val upDetailsVelPx = com.example.albumassistant.ui.components.GestureMotionPhysics.VERTICAL_TRIGGER_VELOCITY_DP_S.dp.toPx()
 
                         try {
                         do {
@@ -1814,6 +1916,12 @@ private fun ZoomableImagePage(
                             val activePointers = event.changes.count { it.pressed }
                             if (activePointers >= 2) {
                                 wasMultiTouch = true
+                                if (verticalAxisLocked) {
+                                    verticalAxisLocked = false
+                                    gestureScope.launch {
+                                        verticalGestureY.animateTo(0f, com.example.albumassistant.ui.components.GestureMotionPhysics.verticalSpring())
+                                    }
+                                }
                                 val zoomChange = event.calculateZoom()
                                 val panChange = event.calculatePan()
                                 val centroid = event.calculateCentroid(useCurrent = true)
@@ -1868,14 +1976,106 @@ private fun ZoomableImagePage(
                                         change.consume()
                                     }
                                 }
+                            } else if (activePointers == 1 && !wasMultiTouch && scaleAnim.value <= 1.02f &&
+                                (currentOnVerticalDismiss != null || currentOnSwipeUpDetails != null)
+                            ) {
+                                val change = event.changes.firstOrNull() ?: continue
+                                val pan = change.positionChange()
+                                if (pan != androidx.compose.ui.geometry.Offset.Zero && !verticalAxisRejected) {
+                                    totalVertDx += pan.x
+                                    totalVertDy += pan.y
+                                    if (!verticalAxisLocked) {
+                                        val axis = com.example.albumassistant.ui.components.GestureMotionPhysics.resolveAxisLock(
+                                            totalDx = totalVertDx,
+                                            totalDy = totalVertDy,
+                                            slopPx = vertSlopPx
+                                        )
+                                        when (axis) {
+                                            com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.VERTICAL -> {
+                                                val allowed = (totalVertDy > 0f && currentOnVerticalDismiss != null) ||
+                                                    (totalVertDy < 0f && currentOnSwipeUpDetails != null)
+                                                if (allowed) {
+                                                    verticalAxisLocked = true
+                                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                                } else {
+                                                    verticalAxisRejected = true
+                                                }
+                                            }
+                                            com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.HORIZONTAL -> {
+                                                // 严格放行水平拖动给 HorizontalPager 切图
+                                                verticalAxisRejected = true
+                                            }
+                                            com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.NONE -> Unit
+                                        }
+                                    }
+                                    if (verticalAxisLocked) {
+                                        change.consume()
+                                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                        val mappedY = if (totalVertDy >= 0f) {
+                                            totalVertDy
+                                        } else {
+                                            val rawUp = -totalVertDy
+                                            val dampedUp = if (rawUp <= upDetailsTriggerPx) {
+                                                rawUp
+                                            } else {
+                                                upDetailsTriggerPx + com.example.albumassistant.ui.components.GestureMotionPhysics.applyLogResistance(
+                                                    deltaPx = rawUp - upDetailsTriggerPx,
+                                                    cPx = vertLogCPx * 0.75f,
+                                                    dPx = vertLogDPx
+                                                )
+                                            }
+                                            -dampedUp
+                                        }
+                                        val armed = (totalVertDy > 0f && totalVertDy >= maxHeightPx * 0.25f) ||
+                                            (totalVertDy < 0f && -totalVertDy >= upDetailsTriggerPx)
+                                        if (armed && !verticalHapticTriggered) {
+                                            verticalHapticTriggered = true
+                                            viewerHaptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                        } else if (!armed) {
+                                            verticalHapticTriggered = false
+                                        }
+                                        gestureScope.launch {
+                                            verticalGestureY.snapTo(mappedY)
+                                        }
+                                    }
+                                }
                             }
                         } while (event.changes.any { it.pressed })
                         } finally {
                             isFingerDown = false
                         }
 
-                        // 松手：若缩小于 1x 自动弹性回弹到 1x；若单指拖动则执行惯性滑行
-                        if (scaleAnim.value < 1f) {
+                        // 松手：处理未放大态纵向手势（下滑折叠退场 / 上推展开详情 / 速度继承弹簧回正）
+                        if (verticalAxisLocked) {
+                            val vel = velocityTracker.calculateVelocity()
+                            val shouldDismiss = totalVertDy > 0f &&
+                                currentOnVerticalDismiss != null &&
+                                (totalVertDy >= maxHeightPx * 0.25f || vel.y >= dismissVelPx)
+                            val shouldOpenDetails = totalVertDy < 0f &&
+                                currentOnSwipeUpDetails != null &&
+                                (-totalVertDy >= upDetailsTriggerPx || vel.y <= -upDetailsVelPx)
+                            if (shouldDismiss) {
+                                currentOnVerticalDismiss?.invoke()
+                                gestureScope.launch { verticalGestureY.snapTo(0f) }
+                            } else if (shouldOpenDetails) {
+                                currentOnSwipeUpDetails?.invoke()
+                                gestureScope.launch {
+                                    verticalGestureY.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.verticalSpring(),
+                                        initialVelocity = vel.y * 0.25f
+                                    )
+                                }
+                            } else {
+                                gestureScope.launch {
+                                    verticalGestureY.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.verticalSpring(),
+                                        initialVelocity = vel.y
+                                    )
+                                }
+                            }
+                        } else if (scaleAnim.value < 1f) {
                             val rebound = androidx.compose.animation.core.spring<Float>(
                                 dampingRatio = 0.85f,
                                 stiffness = androidx.compose.animation.core.Spring.StiffnessMedium
