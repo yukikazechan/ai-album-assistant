@@ -1,8 +1,11 @@
 package com.example.albumassistant.ui.navigation
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -12,20 +15,31 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.navigation.NavDestination.Companion.hierarchy
-import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -37,7 +51,12 @@ import com.example.albumassistant.ui.screens.gallery.GalleryScreen
 import com.example.albumassistant.ui.screens.search.SearchScreen
 import com.example.albumassistant.ui.screens.settings.SettingsScreen
 import com.example.albumassistant.ui.screens.tasks.TasksScreen
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
+private const val ROUTE_MAIN_TABS = "main_tabs"
 private val FluidTabEasing = CubicBezierEasing(0.20f, 1.0f, 0.32f, 1.0f)
 
 private fun bottomTabOrderIndex(route: String?): Int {
@@ -54,10 +73,14 @@ data class NavigateToTarget(
 ) : java.io.Serializable
 
 /**
- * 应用主导航宿主
- * 
- * 包含底部导航栏和各个页面的导航逻辑
+ * 应用主导航宿主（3.0.7 全局 HorizontalPager 四向实时手势架构）
+ *
+ * - 四大主页面（相册 / 搜索 / 任务 / 设置）常驻统一 `HorizontalPager`，支持全屏任意位置与底栏/快捷面板
+ *   1:1 实时跟手横向滑切并展示完整中间过渡（零冷重建延迟、零跳变断层）；
+ * - 快捷场景面板支持 1:1 上滑托举与下滑收起，与底栏、分段条、主页面四方同步；
+ * - 看图器 / AI 助手 / 隐私空间保持独立全屏叠层路由，退回时无损保留所有主页面滚动状态。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AlbumAssistantNavHost(
     hasStoragePermission: Boolean = true,
@@ -69,31 +92,107 @@ fun AlbumAssistantNavHost(
 ) {
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
-    val currentDestination = navBackStackEntry?.destination
-    val isViewerRoute = currentDestination?.route?.startsWith("viewer/") == true
-    val isAssistantRoute = currentDestination?.route == "assistant"
-    val isPrivacyVaultRoute = currentDestination?.route == "privacy_vault"
+    val currentRoute = navBackStackEntry?.destination?.route
+    val isMainTabsRoute = currentRoute == null || currentRoute == ROUTE_MAIN_TABS
+    val isViewerRoute = currentRoute?.startsWith("viewer/") == true
+    val isAssistantRoute = currentRoute == "assistant"
+    val isPrivacyVaultRoute = currentRoute == "privacy_vault"
+
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val fallbackScreenWidthPx = with(density) { LocalConfiguration.current.screenWidthDp.dp.toPx() }.coerceAtLeast(1f)
+
+    val tabItems = BottomNavDestination.items
+    val mainPagerState = rememberPagerState(initialPage = 0, pageCount = { tabItems.size })
+    var pagerScrollJob by remember { mutableStateOf<Job?>(null) }
+    var scrubStartContinuousPage by remember { mutableFloatStateOf(0f) }
+
+    // 快捷场景面板 1:1 实时跟手展开进度（0f=关闭，1f=全开）
+    val deckRevealAnim = remember { Animatable(0f) }
+    var isDeckScrubbing by remember { mutableStateOf(false) }
+    var liveDeckReveal by remember { mutableFloatStateOf(0f) }
+    val currentDeckProgress: () -> Float = {
+        if (isDeckScrubbing) liveDeckReveal else deckRevealAnim.value
+    }
+    val isDeckVisible by remember {
+        derivedStateOf {
+            isDeckScrubbing || deckRevealAnim.value > 0.005f
+        }
+    }
+
+    fun animateDeckTo(open: Boolean, initialVelocityNorm: Float = 0f) {
+        val start = currentDeckProgress().coerceIn(0f, 1.04f)
+        isDeckScrubbing = false
+        scope.launch {
+            deckRevealAnim.snapTo(start)
+            deckRevealAnim.animateTo(
+                targetValue = if (open) 1f else 0f,
+                animationSpec = spring(
+                    dampingRatio = if (open) 0.88f else 0.92f,
+                    stiffness = if (open) 520f else 580f,
+                    visibilityThreshold = 0.002f
+                ),
+                initialVelocity = initialVelocityNorm.coerceIn(-6f, 6f)
+            )
+        }
+    }
+
+    fun closeDeckImmediately() {
+        isDeckScrubbing = false
+        liveDeckReveal = 0f
+        scope.launch { deckRevealAnim.snapTo(0f) }
+    }
+
+    fun scrollToMainTab(index: Int, animate: Boolean = true) {
+        val target = index.coerceIn(0, tabItems.lastIndex)
+        if (!isMainTabsRoute) {
+            navController.popBackStack(ROUTE_MAIN_TABS, inclusive = false)
+        }
+        pagerScrollJob?.cancel()
+        pagerScrollJob = scope.launch {
+            if (animate) {
+                mainPagerState.animateScrollToPage(
+                    page = target,
+                    animationSpec = spring(dampingRatio = 0.88f, stiffness = 540f)
+                )
+            } else {
+                mainPagerState.scrollToPage(target)
+            }
+        }
+    }
+
     val openAssistant: () -> Unit = {
+        closeDeckImmediately()
         navController.navigate("assistant") {
             launchSingleTop = true
         }
     }
     val openPrivacyVault: () -> Unit = {
+        closeDeckImmediately()
         navController.navigate("privacy_vault") {
             launchSingleTop = true
         }
     }
+
     var pendingSettingsSectionKey by rememberSaveable { mutableStateOf<String?>(null) }
-    val navigateToBottomTab: (String) -> Unit = { route ->
-        navController.navigate(route) {
-            popUpTo(navController.graph.findStartDestination().id) {
-                saveState = true
-            }
-            launchSingleTop = true
-            restoreState = true
-        }
+    var galleryHideBottomBar by remember { mutableStateOf(false) }
+    var searchHideBottomBar by remember { mutableStateOf(false) }
+    var isBottomBarCollapsed by rememberSaveable { mutableStateOf(false) }
+    var pendingGalleryScenario by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingSearchAction by rememberSaveable { mutableStateOf<String?>(null) }
+    var scenarioNonce by remember { mutableIntStateOf(0) }
+    var navigateToTarget by rememberSaveable { mutableStateOf<NavigateToTarget?>(null) }
+
+    val searchViewModel: com.example.albumassistant.ui.screens.search.SearchViewModel =
+        androidx.hilt.navigation.compose.hiltViewModel()
+
+    val openSearch: (String) -> Unit = { link ->
+        closeDeckImmediately()
+        searchViewModel.openSearchLink(link)
+        scrollToMainTab(1, animate = true)
     }
-    androidx.compose.runtime.LaunchedEffect(pendingGuideAction) {
+
+    LaunchedEffect(pendingGuideAction) {
         val action = pendingGuideAction ?: return@LaunchedEffect
         when (action) {
             com.example.albumassistant.ui.components.GuideAction.REQUEST_STORAGE_PERMISSION -> {
@@ -101,29 +200,29 @@ fun AlbumAssistantNavHost(
             }
             com.example.albumassistant.ui.components.GuideAction.OPEN_SETTINGS_SOURCE -> {
                 pendingSettingsSectionKey = "source"
-                navigateToBottomTab(BottomNavDestination.Settings.route)
+                scrollToMainTab(3, animate = true)
             }
             com.example.albumassistant.ui.components.GuideAction.OPEN_SETTINGS_AI_CLOUD -> {
                 pendingSettingsSectionKey = "ai"
-                navigateToBottomTab(BottomNavDestination.Settings.route)
+                scrollToMainTab(3, animate = true)
             }
             com.example.albumassistant.ui.components.GuideAction.OPEN_SETTINGS_AI_TWO_STAGE -> {
                 pendingSettingsSectionKey = "ai_two_stage"
-                navigateToBottomTab(BottomNavDestination.Settings.route)
+                scrollToMainTab(3, animate = true)
             }
             com.example.albumassistant.ui.components.GuideAction.OPEN_SETTINGS_MODEL_STORE -> {
                 pendingSettingsSectionKey = "model_store"
-                navigateToBottomTab(BottomNavDestination.Settings.route)
+                scrollToMainTab(3, animate = true)
             }
             com.example.albumassistant.ui.components.GuideAction.OPEN_SETTINGS_STORAGE -> {
                 pendingSettingsSectionKey = "storage"
-                navigateToBottomTab(BottomNavDestination.Settings.route)
+                scrollToMainTab(3, animate = true)
             }
             com.example.albumassistant.ui.components.GuideAction.OPEN_GALLERY_TO_TAG -> {
-                navigateToBottomTab(BottomNavDestination.Gallery.route)
+                scrollToMainTab(0, animate = true)
             }
             com.example.albumassistant.ui.components.GuideAction.OPEN_TASKS_TAB -> {
-                navigateToBottomTab(BottomNavDestination.Tasks.route)
+                scrollToMainTab(2, animate = true)
             }
             com.example.albumassistant.ui.components.GuideAction.OPEN_ASSISTANT -> {
                 openAssistant()
@@ -131,45 +230,82 @@ fun AlbumAssistantNavHost(
         }
         onPendingGuideActionConsumed()
     }
-    val searchViewModel: com.example.albumassistant.ui.screens.search.SearchViewModel = androidx.hilt.navigation.compose.hiltViewModel()
-    val openSearch: (String) -> Unit = { link ->
-        searchViewModel.openSearchLink(link)
-        navController.navigate(BottomNavDestination.Search.route) {
-            popUpTo(navController.graph.findStartDestination().id) { saveState = true }
-            launchSingleTop = true
-            restoreState = true
-        }
-    }
-    var showBottomBar by rememberSaveable { mutableStateOf(true) }
-    var isBottomBarCollapsed by rememberSaveable { mutableStateOf(false) }
-    var isScenarioDeckOpen by remember { mutableStateOf(false) }
-    var pendingGalleryScenario by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingSearchAction by rememberSaveable { mutableStateOf<String?>(null) }
-    var scenarioNonce by remember { androidx.compose.runtime.mutableIntStateOf(0) }
 
-    androidx.compose.runtime.LaunchedEffect(isViewerRoute, isAssistantRoute, isPrivacyVaultRoute, showBottomBar) {
-        if (isViewerRoute || isAssistantRoute || isPrivacyVaultRoute || !showBottomBar) {
-            isScenarioDeckOpen = false
-        }
-    }
-
-    var navigateToTarget by rememberSaveable { mutableStateOf<NavigateToTarget?>(null) }
-
-    androidx.compose.runtime.LaunchedEffect(pendingOpenTab) {
+    LaunchedEffect(pendingOpenTab) {
         if (pendingOpenTab == com.example.albumassistant.service.ClassificationService.TAB_TASKS) {
-            navController.navigate(BottomNavDestination.Tasks.route) {
-                popUpTo(navController.graph.findStartDestination().id) {
-                    saveState = true
-                }
-                launchSingleTop = true
-                restoreState = true
-            }
+            scrollToMainTab(2, animate = true)
             onPendingOpenTabConsumed()
         }
     }
-    
-    // 悬浮底栏采用叠层覆盖而非 Scaffold.bottomBar 动态挤压 NavHost 高度，
-    // 彻底消除从画报/图库进入看图器或 AI 助手时因底栏退场导致画面持续纵向位移的跳动问题
+
+    val activeHideBottomBar = when (mainPagerState.currentPage) {
+        0 -> galleryHideBottomBar
+        1 -> searchHideBottomBar
+        else -> false
+    }
+    val showBottomBar = isMainTabsRoute && !activeHideBottomBar
+
+    LaunchedEffect(showBottomBar, isViewerRoute, isAssistantRoute, isPrivacyVaultRoute) {
+        if (!showBottomBar || isViewerRoute || isAssistantRoute || isPrivacyVaultRoute) {
+            closeDeckImmediately()
+        }
+    }
+
+    BackHandler(enabled = isMainTabsRoute && isDeckVisible) {
+        animateDeckTo(false)
+    }
+
+    val continuousPageProvider: () -> Float = {
+        (mainPagerState.currentPage + mainPagerState.currentPageOffsetFraction)
+            .coerceIn(0f, (tabItems.size - 1).toFloat())
+    }
+
+    val onHorizontalScrubStart: () -> Unit = {
+        pagerScrollJob?.cancel()
+        scrubStartContinuousPage = continuousPageProvider()
+    }
+
+    val onHorizontalScrubPagesDelta: (Float) -> Unit = { deltaPages ->
+        val layoutInfo = mainPagerState.layoutInfo
+        val stride = (layoutInfo.pageSize + layoutInfo.pageSpacing).toFloat()
+            .takeIf { it > 1f } ?: fallbackScreenWidthPx
+        // Compose PagerState.dispatchRawDelta 约定：正值向前翻页（0→1→2→3），负值向后回退（3→2→1→0）
+        mainPagerState.dispatchRawDelta(deltaPages * stride)
+    }
+
+    val onHorizontalScrubEnd: (Float, Float) -> Unit = { totalDeltaPages, velocityPagesPerSec ->
+        val currentContinuous = continuousPageProvider()
+        val startSlot = scrubStartContinuousPage.roundToInt().coerceIn(0, tabItems.lastIndex)
+        val movedPages = abs(currentContinuous - startSlot)
+        val target = when {
+            movedPages >= 0.65f -> {
+                val boost = (velocityPagesPerSec * 0.08f).coerceIn(-0.45f, 0.45f)
+                (currentContinuous + boost).roundToInt().coerceIn(0, tabItems.lastIndex)
+            }
+            velocityPagesPerSec >= 1.4f -> (startSlot + 1).coerceAtMost(tabItems.lastIndex)
+            velocityPagesPerSec <= -1.4f -> (startSlot - 1).coerceAtLeast(0)
+            abs(totalDeltaPages) >= 0.22f -> {
+                (startSlot + if (totalDeltaPages > 0f) 1 else -1).coerceIn(0, tabItems.lastIndex)
+            }
+            else -> currentContinuous.roundToInt().coerceIn(0, tabItems.lastIndex)
+        }
+        scrollToMainTab(target, animate = true)
+    }
+
+    val onDeckScrubStart: () -> Unit = {
+        liveDeckReveal = currentDeckProgress()
+        isDeckScrubbing = true
+    }
+
+    val onDeckScrubProgress: (Float) -> Unit = { progress ->
+        liveDeckReveal = progress
+    }
+
+    val onDeckScrubEnd: (Boolean, Float) -> Unit = { shouldOpen, velNorm ->
+        animateDeckTo(shouldOpen, velNorm)
+    }
+
+    // 悬浮底栏采用叠层覆盖而非 Scaffold.bottomBar 动态挤压高度，消除进入看图器/助手时纵向跳动
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -177,126 +313,103 @@ fun AlbumAssistantNavHost(
     ) {
         NavHost(
             navController = navController,
-            startDestination = BottomNavDestination.Gallery.route,
+            startDestination = ROUTE_MAIN_TABS,
             modifier = Modifier.fillMaxSize(),
-            enterTransition = {
-                val fromIdx = bottomTabOrderIndex(initialState.destination.route)
-                val toIdx = bottomTabOrderIndex(targetState.destination.route)
-                if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
-                    val dir = if (toIdx > fromIdx) 1 else -1
-                    slideInHorizontally(tween(260, easing = FluidTabEasing)) { (it * 0.14f * dir).toInt() } +
-                        scaleIn(initialScale = 0.96f, animationSpec = tween(260, easing = FluidTabEasing)) +
-                        fadeIn(tween(180))
-                } else {
-                    fadeIn(tween(130))
-                }
-            },
-            exitTransition = {
-                val fromIdx = bottomTabOrderIndex(initialState.destination.route)
-                val toIdx = bottomTabOrderIndex(targetState.destination.route)
-                if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
-                    val dir = if (toIdx > fromIdx) -1 else 1
-                    slideOutHorizontally(tween(220, easing = FluidTabEasing)) { (it * 0.10f * dir).toInt() } +
-                        scaleOut(targetScale = 0.97f, animationSpec = tween(220, easing = FluidTabEasing)) +
-                        fadeOut(tween(150))
-                } else {
-                    ExitTransition.None
-                }
-            },
-            popEnterTransition = {
-                val fromIdx = bottomTabOrderIndex(initialState.destination.route)
-                val toIdx = bottomTabOrderIndex(targetState.destination.route)
-                if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
-                    val dir = if (toIdx > fromIdx) 1 else -1
-                    slideInHorizontally(tween(240, easing = FluidTabEasing)) { (it * 0.12f * dir).toInt() } +
-                        scaleIn(initialScale = 0.97f, animationSpec = tween(240, easing = FluidTabEasing)) +
-                        fadeIn(tween(160))
-                } else {
-                    fadeIn(tween(130))
-                }
-            },
+            enterTransition = { fadeIn(tween(150)) },
+            exitTransition = { ExitTransition.None },
+            popEnterTransition = { fadeIn(tween(150)) },
             popExitTransition = { ExitTransition.None }
         ) {
-            composable(BottomNavDestination.Gallery.route) {
-                GalleryScreen(
-                    onNavigateToSearch = openSearch,
-                    onNavigateToViewer = { image ->
-                        val encodedPath = java.net.URLEncoder.encode(image.path, "UTF-8")
-                        navController.navigate("viewer/$encodedPath")
-                    },
-                    onOpenPrivacyVault = openPrivacyVault,
-                    onHideBottomBar = { showBottomBar = !it },
-                    navigateToTarget = navigateToTarget,
-                    onNavigateToTargetConsumed = { navigateToTarget = null },
-                    pendingViewScenario = pendingGalleryScenario,
-                    onPendingViewScenarioConsumed = { pendingGalleryScenario = null },
-                    hasStoragePermission = hasStoragePermission,
-                    onRequestStoragePermission = onRequestStoragePermission
+            composable(ROUTE_MAIN_TABS) {
+                val pagerFlingBehavior = PagerDefaults.flingBehavior(
+                    state = mainPagerState,
+                    snapPositionalThreshold = 0.24f,
+                    snapAnimationSpec = spring(dampingRatio = 0.88f, stiffness = 540f)
                 )
-            }
-            
-            composable(
-                route = "${BottomNavDestination.Search.route}?query={query}",
-                arguments = listOf(
-                    androidx.navigation.navArgument("query") { 
-                        type = androidx.navigation.NavType.StringType
-                        nullable = true
-                        defaultValue = null
-                    }
-                )
-            ) { entry ->
-                val initialQuery = entry.arguments?.getString("query")
-                SearchScreen(
-                    initialQuery = initialQuery,
-                    viewModel = searchViewModel,
-                    onNavigateToViewer = { image ->
-                        val encodedPath = java.net.URLEncoder.encode(image.path, "UTF-8")
-                        navController.navigate("viewer/$encodedPath")
-                    },
-                    onOpenAssistant = openAssistant,
-                    onHideBottomBar = { showBottomBar = !it },
-                    pendingSearchAction = pendingSearchAction,
-                    onPendingSearchActionConsumed = { pendingSearchAction = null }
-                )
-            }
-            
-            composable(BottomNavDestination.Tasks.route) {
-                TasksScreen(
-                    onOpenAssistant = openAssistant,
-                    onNavigateToPath = { path ->
-                        // 判断是文件路径还是目录路径
-                        val isFile = path.substringAfterLast('/').contains('.')
-                        val target = if (isFile) {
-                            NavigateToTarget(
-                                dirPath = path.substringBeforeLast('/'),
-                                imageName = path.substringAfterLast('/')
-                            )
-                        } else {
-                            NavigateToTarget(dirPath = path)
-                        }
-                        navigateToTarget = target
-                        navController.navigate(BottomNavDestination.Gallery.route) {
-                            popUpTo(navController.graph.findStartDestination().id) {
-                                saveState = false
+                HorizontalPager(
+                    state = mainPagerState,
+                    beyondBoundsPageCount = 1,
+                    userScrollEnabled = !isDeckVisible && !activeHideBottomBar,
+                    flingBehavior = pagerFlingBehavior,
+                    modifier = Modifier.fillMaxSize()
+                ) { page ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val pageOffset = ((mainPagerState.currentPage - page) + mainPagerState.currentPageOffsetFraction)
+                                    .coerceIn(-1f, 1f)
+                                val dist = abs(pageOffset)
+                                val s = 1f - dist * 0.032f
+                                scaleX = s
+                                scaleY = s
+                                alpha = 1f - dist * 0.14f
                             }
-                            launchSingleTop = true
-                            restoreState = false
+                    ) {
+                        when (page) {
+                            0 -> GalleryScreen(
+                                isActivePage = isMainTabsRoute && mainPagerState.currentPage == 0,
+                                isExternalOverlayOpen = isDeckVisible,
+                                onNavigateToSearch = openSearch,
+                                onNavigateToViewer = { image ->
+                                    closeDeckImmediately()
+                                    val encodedPath = java.net.URLEncoder.encode(image.path, "UTF-8")
+                                    navController.navigate("viewer/$encodedPath")
+                                },
+                                onOpenPrivacyVault = openPrivacyVault,
+                                onHideBottomBar = { galleryHideBottomBar = it },
+                                navigateToTarget = navigateToTarget,
+                                onNavigateToTargetConsumed = { navigateToTarget = null },
+                                pendingViewScenario = pendingGalleryScenario,
+                                onPendingViewScenarioConsumed = { pendingGalleryScenario = null },
+                                hasStoragePermission = hasStoragePermission,
+                                onRequestStoragePermission = onRequestStoragePermission
+                            )
+
+                            1 -> SearchScreen(
+                                isActivePage = isMainTabsRoute && mainPagerState.currentPage == 1,
+                                initialQuery = null,
+                                viewModel = searchViewModel,
+                                onNavigateToViewer = { image ->
+                                    closeDeckImmediately()
+                                    val encodedPath = java.net.URLEncoder.encode(image.path, "UTF-8")
+                                    navController.navigate("viewer/$encodedPath")
+                                },
+                                onOpenAssistant = openAssistant,
+                                onHideBottomBar = { searchHideBottomBar = it },
+                                pendingSearchAction = pendingSearchAction,
+                                onPendingSearchActionConsumed = { pendingSearchAction = null }
+                            )
+
+                            2 -> TasksScreen(
+                                onOpenAssistant = openAssistant,
+                                onNavigateToPath = { path ->
+                                    val isFile = path.substringAfterLast('/').contains('.')
+                                    navigateToTarget = if (isFile) {
+                                        NavigateToTarget(
+                                            dirPath = path.substringBeforeLast('/'),
+                                            imageName = path.substringAfterLast('/')
+                                        )
+                                    } else {
+                                        NavigateToTarget(dirPath = path)
+                                    }
+                                    scrollToMainTab(0, animate = true)
+                                }
+                            )
+
+                            else -> SettingsScreen(
+                                hasStoragePermission = hasStoragePermission,
+                                onRequestStoragePermission = onRequestStoragePermission,
+                                onNavigateToGallery = { scrollToMainTab(0, animate = true) },
+                                onNavigateToTasks = { scrollToMainTab(2, animate = true) },
+                                onOpenAssistant = openAssistant,
+                                onOpenPrivacyVault = openPrivacyVault,
+                                pendingSectionKey = pendingSettingsSectionKey,
+                                onPendingSectionConsumed = { pendingSettingsSectionKey = null }
+                            )
                         }
                     }
-                )
-            }
-            
-            composable(BottomNavDestination.Settings.route) {
-                SettingsScreen(
-                    hasStoragePermission = hasStoragePermission,
-                    onRequestStoragePermission = onRequestStoragePermission,
-                    onNavigateToGallery = { navigateToBottomTab(BottomNavDestination.Gallery.route) },
-                    onNavigateToTasks = { navigateToBottomTab(BottomNavDestination.Tasks.route) },
-                    onOpenAssistant = openAssistant,
-                    onOpenPrivacyVault = openPrivacyVault,
-                    pendingSectionKey = pendingSettingsSectionKey,
-                    onPendingSectionConsumed = { pendingSettingsSectionKey = null }
-                )
+                }
             }
 
             composable(
@@ -329,137 +442,117 @@ fun AlbumAssistantNavHost(
                         navController.navigate("viewer/$encodedPath")
                     },
                     onOpenTasksTab = {
-                        navController.navigate(BottomNavDestination.Tasks.route) {
-                            popUpTo(navController.graph.findStartDestination().id) {
-                                saveState = true
-                            }
-                            launchSingleTop = true
-                            restoreState = true
-                        }
+                        scrollToMainTab(2, animate = true)
                     },
                     onNavigateToGalleryPath = { dirPath, highlightName ->
                         navigateToTarget = NavigateToTarget(dirPath = dirPath, imageName = highlightName)
-                        navController.navigate(BottomNavDestination.Gallery.route) {
-                            popUpTo(navController.graph.findStartDestination().id) {
-                                saveState = false
-                            }
-                            launchSingleTop = true
-                            restoreState = false
-                        }
+                        scrollToMainTab(0, animate = true)
                     },
                     onNavigateToSearch = openSearch
                 )
             }
-            
+
             composable(
                 route = "viewer/{path}",
                 arguments = listOf(
                     androidx.navigation.navArgument("path") { type = androidx.navigation.NavType.StringType }
                 ),
-                enterTransition = { fadeIn(tween(200)) + scaleIn(initialScale = 0.96f, animationSpec = tween(220)) },
-                exitTransition = { fadeOut(tween(150)) },
-                popEnterTransition = { fadeIn(tween(180)) },
-                popExitTransition = { fadeOut(tween(160)) + scaleOut(targetScale = 0.96f, animationSpec = tween(160)) }
+                enterTransition = { fadeIn(tween(190)) + scaleIn(initialScale = 0.96f, animationSpec = tween(210)) },
+                exitTransition = { fadeOut(tween(140)) },
+                popEnterTransition = { fadeIn(tween(160)) },
+                popExitTransition = { fadeOut(tween(150)) + scaleOut(targetScale = 0.96f, animationSpec = tween(150)) }
             ) {
                 com.example.albumassistant.ui.screens.viewer.ImageViewerScreen(
                     onBack = { navController.popBackStack() },
                     onNavigateToSearch = openSearch,
                     onNavigateToPath = { dirPath ->
-                        // 从图片路径提取目录和文件名
                         val dir = dirPath.substringBeforeLast('/')
                         val fileName = dirPath.substringAfterLast('/')
                         navigateToTarget = NavigateToTarget(dir, fileName)
-                        navController.navigate(BottomNavDestination.Gallery.route) {
-                            popUpTo(navController.graph.findStartDestination().id) {
-                                saveState = false
-                            }
-                            launchSingleTop = true
-                            restoreState = false
-                        }
+                        scrollToMainTab(0, animate = true)
                     }
                 )
             }
         }
 
-        val activeTabIndex = BottomNavDestination.items.indexOfFirst { destination ->
-            currentDestination?.hierarchy?.any {
-                it.route?.substringBefore("?") == destination.route
-            } == true
-        }.coerceAtLeast(0)
-
-        // 上滑底栏唤出的「场景感知快捷面板」（按相册/搜索/任务/设置动态展示对应功能，支持面板内左右滑切换）
+        // 1:1 实时跟手展开/下滑关闭的「主题纯色场景快捷面板」
         QuickScenarioDeckOverlay(
-            visible = isScenarioDeckOpen && showBottomBar && !isViewerRoute && !isAssistantRoute && !isPrivacyVaultRoute,
-            activeTabIndex = activeTabIndex,
-            onSwitchTab = { idx ->
-                val dest = BottomNavDestination.items.getOrNull(idx) ?: return@QuickScenarioDeckOverlay
-                navigateToBottomTab(dest.route)
-            },
-            onDismiss = { isScenarioDeckOpen = false },
+            isVisible = isDeckVisible && showBottomBar && !isViewerRoute && !isAssistantRoute && !isPrivacyVaultRoute,
+            revealProgressProvider = currentDeckProgress,
+            activeTabIndex = mainPagerState.currentPage,
+            continuousPageProvider = continuousPageProvider,
+            onSwitchTab = { idx -> scrollToMainTab(idx, animate = true) },
+            onHorizontalScrubStart = onHorizontalScrubStart,
+            onHorizontalScrubPagesDelta = onHorizontalScrubPagesDelta,
+            onHorizontalScrubEnd = onHorizontalScrubEnd,
+            onDeckScrubStart = onDeckScrubStart,
+            onDeckScrubProgress = onDeckScrubProgress,
+            onDeckScrubEnd = onDeckScrubEnd,
+            onDismiss = { animateDeckTo(false) },
             onSelectScenario = { scenario ->
-                isScenarioDeckOpen = false
+                animateDeckTo(false)
                 isBottomBarCollapsed = false
                 scenarioNonce += 1
                 when (scenario) {
                     QuickScenarioAction.GALLERY_PHOTOS_STREAM -> {
                         pendingGalleryScenario = "photos#$scenarioNonce"
-                        navigateToBottomTab(BottomNavDestination.Gallery.route)
+                        scrollToMainTab(0, animate = true)
                     }
                     QuickScenarioAction.GALLERY_FOLDERS_VIEW -> {
                         pendingGalleryScenario = "folders#$scenarioNonce"
-                        navigateToBottomTab(BottomNavDestination.Gallery.route)
+                        scrollToMainTab(0, animate = true)
                     }
                     QuickScenarioAction.GALLERY_REFRESH -> {
                         pendingGalleryScenario = "refresh#$scenarioNonce"
-                        navigateToBottomTab(BottomNavDestination.Gallery.route)
+                        scrollToMainTab(0, animate = true)
                     }
                     QuickScenarioAction.GALLERY_OPEN_MENU -> {
                         pendingGalleryScenario = "menu#$scenarioNonce"
-                        navigateToBottomTab(BottomNavDestination.Gallery.route)
+                        scrollToMainTab(0, animate = true)
                     }
                     QuickScenarioAction.SEARCH_OPEN_BAR -> {
                         pendingSearchAction = "open_bar#$scenarioNonce"
-                        navigateToBottomTab(BottomNavDestination.Search.route)
+                        scrollToMainTab(1, animate = true)
                     }
                     QuickScenarioAction.SEARCH_SHUFFLE -> {
                         searchViewModel.shuffleRandomPoster()
-                        navigateToBottomTab(BottomNavDestination.Search.route)
+                        scrollToMainTab(1, animate = true)
                     }
                     QuickScenarioAction.SEARCH_ALL_TAGS -> {
                         pendingSearchAction = "all_tags#$scenarioNonce"
-                        navigateToBottomTab(BottomNavDestination.Search.route)
+                        scrollToMainTab(1, animate = true)
                     }
                     QuickScenarioAction.SEARCH_TOGGLE_ALIST -> {
                         searchViewModel.togglePosterIncludeAlist()
-                        navigateToBottomTab(BottomNavDestination.Search.route)
+                        scrollToMainTab(1, animate = true)
                     }
                     QuickScenarioAction.SEARCH_TOGGLE_NSFW -> {
                         searchViewModel.toggleShowNsfw()
-                        navigateToBottomTab(BottomNavDestination.Search.route)
+                        scrollToMainTab(1, animate = true)
                     }
                     QuickScenarioAction.OPEN_AI_ASSISTANT -> openAssistant()
                     QuickScenarioAction.OPEN_PRIVACY_VAULT -> openPrivacyVault()
-                    QuickScenarioAction.GOTO_GALLERY -> navigateToBottomTab(BottomNavDestination.Gallery.route)
-                    QuickScenarioAction.GOTO_SEARCH -> navigateToBottomTab(BottomNavDestination.Search.route)
+                    QuickScenarioAction.GOTO_GALLERY -> scrollToMainTab(0, animate = true)
+                    QuickScenarioAction.GOTO_SEARCH -> scrollToMainTab(1, animate = true)
                     QuickScenarioAction.SETTINGS_SOURCE -> {
                         pendingSettingsSectionKey = "source"
-                        navigateToBottomTab(BottomNavDestination.Settings.route)
+                        scrollToMainTab(3, animate = true)
                     }
                     QuickScenarioAction.SETTINGS_AI_CLOUD -> {
                         pendingSettingsSectionKey = "ai"
-                        navigateToBottomTab(BottomNavDestination.Settings.route)
+                        scrollToMainTab(3, animate = true)
                     }
                     QuickScenarioAction.SETTINGS_AI_TWO_STAGE -> {
                         pendingSettingsSectionKey = "ai_two_stage"
-                        navigateToBottomTab(BottomNavDestination.Settings.route)
+                        scrollToMainTab(3, animate = true)
                     }
                     QuickScenarioAction.SETTINGS_MODEL_STORE -> {
                         pendingSettingsSectionKey = "model_store"
-                        navigateToBottomTab(BottomNavDestination.Settings.route)
+                        scrollToMainTab(3, animate = true)
                     }
                     QuickScenarioAction.SETTINGS_STORAGE -> {
                         pendingSettingsSectionKey = "storage"
-                        navigateToBottomTab(BottomNavDestination.Settings.route)
+                        scrollToMainTab(3, animate = true)
                     }
                 }
             }
@@ -467,34 +560,34 @@ fun AlbumAssistantNavHost(
 
         AnimatedVisibility(
             visible = showBottomBar && !isViewerRoute && !isAssistantRoute && !isPrivacyVaultRoute,
-            enter = slideInVertically(tween(240, easing = FluidTabEasing)) { it } + fadeIn(tween(200)),
-            exit = slideOutVertically(tween(220, easing = FluidTabEasing)) { it } + fadeOut(tween(180)),
+            enter = slideInVertically(tween(220, easing = FluidTabEasing)) { it } + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(200, easing = FluidTabEasing)) { it } + fadeOut(tween(160)),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             FloatingGestureShortcutBar(
-                items = BottomNavDestination.items,
-                selectedIndex = activeTabIndex,
+                items = tabItems,
+                selectedIndex = mainPagerState.currentPage,
+                continuousPageProvider = continuousPageProvider,
                 isCollapsed = isBottomBarCollapsed,
-                isScenarioDeckOpen = isScenarioDeckOpen,
-                onSelect = { destination, selected ->
-                    if (selected && destination.route == BottomNavDestination.Gallery.route) {
-                        navController.navigate(destination.route) {
-                            popUpTo(navController.graph.findStartDestination().id) {
-                                inclusive = true
-                            }
-                            launchSingleTop = true
-                        }
+                deckRevealProvider = currentDeckProgress,
+                onSelect = { destination, alreadySelected ->
+                    if (isDeckVisible) {
+                        animateDeckTo(false)
+                    }
+                    val idx = tabItems.indexOf(destination).coerceAtLeast(0)
+                    if (alreadySelected && destination == BottomNavDestination.Gallery) {
+                        scenarioNonce += 1
+                        pendingGalleryScenario = "root#$scenarioNonce"
                     } else {
-                        navController.navigate(destination.route) {
-                            popUpTo(navController.graph.findStartDestination().id) {
-                                saveState = true
-                            }
-                            launchSingleTop = true
-                            restoreState = true
-                        }
+                        scrollToMainTab(idx, animate = true)
                     }
                 },
-                onOpenScenarioDeck = { isScenarioDeckOpen = true },
+                onHorizontalScrubStart = onHorizontalScrubStart,
+                onHorizontalScrubPagesDelta = onHorizontalScrubPagesDelta,
+                onHorizontalScrubEnd = onHorizontalScrubEnd,
+                onDeckScrubStart = onDeckScrubStart,
+                onDeckScrubProgress = onDeckScrubProgress,
+                onDeckScrubEnd = onDeckScrubEnd,
                 onCollapsedChange = { isBottomBarCollapsed = it }
             )
         }

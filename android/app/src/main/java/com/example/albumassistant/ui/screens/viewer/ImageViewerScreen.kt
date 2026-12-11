@@ -1699,11 +1699,12 @@ private fun ViewerMediaGestureStage(
                 cameraDistance = 14f * this.density
             }
             .pointerInput(mediaKey) {
-                val slopPx = 10.dp.toPx()
+                val slopPx = 6.dp.toPx()
                 val bottomExcludePx = 92.dp.toPx()
-                val upDetailsTriggerPx = 54.dp.toPx()
-                val dismissVelPx = 480.dp.toPx()
-                val upDetailsVelPx = 420.dp.toPx()
+                val upDetailsTriggerPx = 44.dp.toPx()
+                val dismissVelPx = 360.dp.toPx()
+                val upDetailsVelPx = 320.dp.toPx()
+                val dismissContinuePx = 180.dp.toPx()
                 val logCPx = com.example.albumassistant.ui.components.GestureMotionPhysics.LOG_RESISTANCE_C_DP.dp.toPx()
                 val logDPx = com.example.albumassistant.ui.components.GestureMotionPhysics.LOG_RESISTANCE_D_DP.dp.toPx()
 
@@ -1774,7 +1775,7 @@ private fun ViewerMediaGestureStage(
                                     liveDragY = mappedY
 
                                     val hPx = size.height.toFloat().coerceAtLeast(1f)
-                                    val armed = (totalDy > 0f && totalDy >= hPx * 0.20f) ||
+                                    val armed = (totalDy > 0f && totalDy >= hPx * 0.14f) ||
                                         (totalDy < 0f && -totalDy >= upDetailsTriggerPx)
                                     if (armed && !hapticFired) {
                                         hapticFired = true
@@ -1789,21 +1790,35 @@ private fun ViewerMediaGestureStage(
                         if (verticalLocked) {
                             val vel = velocityTracker.calculateVelocity()
                             val hPx = size.height.toFloat().coerceAtLeast(1f)
-                            val shouldDismiss = totalDy > 0f && (totalDy >= hPx * 0.20f || vel.y >= dismissVelPx)
+                            val shouldDismiss = totalDy > 0f && (totalDy >= hPx * 0.14f || vel.y >= dismissVelPx)
                             val shouldOpenDetails = totalDy < 0f && (-totalDy >= upDetailsTriggerPx || vel.y <= -upDetailsVelPx)
                             val snapY = lastMappedY
                             isDraggingVertical = false
 
                             if (shouldDismiss) {
+                                // 保持当前位置顺势向下滑出，彻底杜绝退出瞬间弹回屏幕中央 1 帧闪烁
+                                scope.launch {
+                                    settleYAnim.snapTo(snapY)
+                                    settleYAnim.animateTo(
+                                        targetValue = snapY + dismissContinuePx,
+                                        animationSpec = androidx.compose.animation.core.spring(
+                                            dampingRatio = 0.92f,
+                                            stiffness = 520f
+                                        ),
+                                        initialVelocity = vel.y.coerceAtLeast(0f)
+                                    )
+                                }
                                 currentOnDismiss()
-                                scope.launch { settleYAnim.snapTo(0f) }
                             } else if (shouldOpenDetails) {
                                 currentOnDetails()
                                 scope.launch {
                                     settleYAnim.snapTo(snapY)
                                     settleYAnim.animateTo(
                                         targetValue = 0f,
-                                        animationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.verticalSpring(),
+                                        animationSpec = androidx.compose.animation.core.spring(
+                                            dampingRatio = 0.88f,
+                                            stiffness = 540f
+                                        ),
                                         initialVelocity = vel.y * 0.25f
                                     )
                                 }
@@ -1812,7 +1827,10 @@ private fun ViewerMediaGestureStage(
                                     settleYAnim.snapTo(snapY)
                                     settleYAnim.animateTo(
                                         targetValue = 0f,
-                                        animationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.verticalSpring(),
+                                        animationSpec = androidx.compose.animation.core.spring(
+                                            dampingRatio = 0.88f,
+                                            stiffness = 540f
+                                        ),
                                         initialVelocity = vel.y
                                     )
                                 }

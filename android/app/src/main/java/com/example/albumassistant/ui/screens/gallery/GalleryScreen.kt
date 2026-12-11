@@ -11,7 +11,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.statusBars
@@ -157,6 +157,8 @@ import com.example.albumassistant.domain.model.ImageAsset
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GalleryScreen(
+    isActivePage: Boolean = true,
+    isExternalOverlayOpen: Boolean = false,
     onNavigateToSearch: (String) -> Unit = {},
     onNavigateToViewer: (ImageAsset) -> Unit,
     onOpenPrivacyVault: () -> Unit = {},
@@ -312,20 +314,14 @@ fun GalleryScreen(
         isInSubfolder && !uiState.hasSelection -> stableStatusBarTopDp + 114.dp
         else -> stableStatusBarTopDp + 64.dp
     }
-    val targetOverlayTopPaddingDp = when {
+    // 保持滚动容器顶部安全距完全稳定（不在滑动期间动画变更 contentPadding），
+    // 避免沉浸顶栏收起/展开时触发连续 230ms 全屏 500+ 网格项重排掉帧！
+    val stableOverlayTopPaddingDp = when {
         !isImmersiveEligible -> 0.dp
-        isImmersiveChromeHidden && !uiState.hasSelection && !uiState.isPasteMode -> 8.dp
         measuredTopBarHeightPx > 0 -> measuredTopBarHeightDp
         else -> fallbackOverlayTopPaddingDp
     }
-    val floatingOverlayTopPaddingDp by androidx.compose.animation.core.animateDpAsState(
-        targetValue = targetOverlayTopPaddingDp,
-        animationSpec = androidx.compose.animation.core.tween(
-            durationMillis = 230,
-            easing = androidx.compose.animation.core.FastOutSlowInEasing
-        ),
-        label = "gallery_immersive_top_padding"
-    )
+    val floatingOverlayTopPaddingDp = stableOverlayTopPaddingDp
 
     // 下拉顶部进入隐私空间（橡胶阻尼偏移）
     val hapticFeedback = androidx.compose.ui.platform.LocalHapticFeedback.current
@@ -346,23 +342,23 @@ fun GalleryScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // 不满足沉浸条件、进入多选/粘贴模式时自动退出沉浸态
-    androidx.compose.runtime.LaunchedEffect(isImmersiveEligible, uiState.hasSelection, uiState.isPasteMode) {
-        if (!isImmersiveEligible || uiState.hasSelection || uiState.isPasteMode) {
+    // 不满足沉浸条件、离开相册页、或进入多选/粘贴模式时自动退出沉浸态
+    androidx.compose.runtime.LaunchedEffect(isActivePage, isImmersiveEligible, uiState.hasSelection, uiState.isPasteMode) {
+        if (!isActivePage || !isImmersiveEligible || uiState.hasSelection || uiState.isPasteMode) {
             isImmersiveChromeHidden = false
             lastImmersiveWakeMs = System.currentTimeMillis()
         }
     }
 
     // 进入多选、粘贴或全屏沉浸态时隐藏底部悬浮导航胶囊
-    val shouldHideFloatingNavBar = uiState.hasSelection || uiState.isPasteMode || (isImmersiveEligible && isImmersiveChromeHidden)
+    val shouldHideFloatingNavBar = uiState.hasSelection || uiState.isPasteMode || (isActivePage && isImmersiveEligible && isImmersiveChromeHidden)
     androidx.compose.runtime.LaunchedEffect(shouldHideFloatingNavBar) {
         onHideBottomBar(shouldHideFloatingNavBar)
     }
 
     // 真正全屏沉浸：延迟 70ms 再通知 WindowManager 隐藏系统栏，与手指拖拽首帧解耦防卡顿抖动
     val hostView = androidx.compose.ui.platform.LocalView.current
-    val enableSystemImmersive = isImmersiveEligible && isImmersiveChromeHidden && !uiState.hasSelection && !uiState.isPasteMode
+    val enableSystemImmersive = isActivePage && isImmersiveEligible && isImmersiveChromeHidden && !uiState.hasSelection && !uiState.isPasteMode
     androidx.compose.runtime.LaunchedEffect(enableSystemImmersive) {
         val window = (context as? android.app.Activity)?.window ?: return@LaunchedEffect
         val controller = androidx.core.view.WindowInsetsControllerCompat(window, hostView)
@@ -461,6 +457,13 @@ fun GalleryScreen(
             }
             "menu" -> {
                 showMenu = true
+            }
+            "root" -> {
+                if (uiState.currentPath.isNotEmpty()) {
+                    viewModel.navigateToRoot()
+                }
+                isImmersiveChromeHidden = false
+                lastImmersiveWakeMs = System.currentTimeMillis()
             }
         }
         onPendingViewScenarioConsumed()
@@ -583,8 +586,8 @@ fun GalleryScreen(
         )
     }
 
-    // Handle system back press
-    androidx.activity.compose.BackHandler(enabled = uiState.hasSelection || uiState.isPasteMode || uiState.currentPath.isNotEmpty()) {
+    // Handle system back press (only when Gallery tab is active)
+    androidx.activity.compose.BackHandler(enabled = isActivePage && (uiState.hasSelection || uiState.isPasteMode || uiState.currentPath.isNotEmpty())) {
         when {
             uiState.hasSelection -> viewModel.clearSelection()
             uiState.isPasteMode -> viewModel.cancelPaste()
@@ -620,16 +623,16 @@ fun GalleryScreen(
         }
     }
 
-    val anyOverlayOpen = showMenu || showViewModeMenu || showJumpDialog || showClassifyDialog || showDeleteDialog ||
+    val anyOverlayOpen = isExternalOverlayOpen || showMenu || showViewModeMenu || showJumpDialog || showClassifyDialog || showDeleteDialog ||
         showClearCurrentPathDialog || showClearSelectionDialog ||
         uiState.showCrossFolderSheet || uiState.showCrossFolderTagSheet || uiState.showFolderConvertSheet
 
     // 首页照片流或文件夹/子文件夹沉浸态无操作 3 秒自动隐藏顶栏、底栏与系统状态栏
     androidx.compose.runtime.LaunchedEffect(
-        isImmersiveEligible, isImmersiveChromeHidden, lastImmersiveWakeMs,
+        isActivePage, isImmersiveEligible, isImmersiveChromeHidden, lastImmersiveWakeMs,
         anyOverlayOpen, uiState.hasSelection, uiState.isPasteMode, uiState.isLoading, uiState.images.isNotEmpty(), uiState.folders.isNotEmpty()
     ) {
-        if (isImmersiveEligible && !isImmersiveChromeHidden && !anyOverlayOpen &&
+        if (isActivePage && isImmersiveEligible && !isImmersiveChromeHidden && !anyOverlayOpen &&
             !uiState.hasSelection && !uiState.isPasteMode && !uiState.isLoading &&
             (uiState.images.isNotEmpty() || uiState.folders.isNotEmpty())
         ) {
@@ -713,8 +716,8 @@ fun GalleryScreen(
                     if (isImmersiveEligible) MaterialTheme.colorScheme.background.copy(alpha = 0.96f)
                     else MaterialTheme.colorScheme.background
                 )
-                .onGloballyPositioned { coords ->
-                    val h = coords.size.height
+                .onSizeChanged { sz ->
+                    val h = sz.height
                     if (h > 0 && h != measuredTopBarHeightPx) {
                         measuredTopBarHeightPx = h
                     }
@@ -1765,65 +1768,6 @@ fun GalleryScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .weight(1f)
-                    .pointerInput(uiState.currentPath, uiState.hasSelection, isPhotoStreamMode, lastPhotoStreamMode, lastFolderBrowseMode) {
-                        if (uiState.currentPath.isNotEmpty() || uiState.hasSelection) return@pointerInput
-                        val edgeMarginPx = 32.dp.toPx()
-                        val triggerPx = 68.dp.toPx()
-                        val flingVelPx = 340.dp.toPx()
-                        val slopPx = 12.dp.toPx()
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            if (down.position.x < edgeMarginPx || down.position.x > size.width - edgeMarginPx) {
-                                return@awaitEachGesture
-                            }
-                            val tracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
-                            tracker.addPosition(down.uptimeMillis, down.position)
-                            var totalDx = 0f
-                            var totalDy = 0f
-                            var locked = com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.NONE
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                if (event.changes.count { it.pressed } > 1) return@awaitEachGesture
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!change.pressed) break
-                                if (change.isConsumed) return@awaitEachGesture
-                                val d = change.positionChange()
-                                if (d != androidx.compose.ui.geometry.Offset.Zero) {
-                                    totalDx += d.x
-                                    totalDy += d.y
-                                    tracker.addPosition(change.uptimeMillis, change.position)
-                                    if (locked == com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.NONE) {
-                                        locked = com.example.albumassistant.ui.components.GestureMotionPhysics.resolveAxisLock(
-                                            totalDx = totalDx,
-                                            totalDy = totalDy,
-                                            slopPx = slopPx
-                                        )
-                                        if (locked == com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.VERTICAL) {
-                                            return@awaitEachGesture
-                                        }
-                                    }
-                                    if (locked == com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.HORIZONTAL) {
-                                        change.consume()
-                                    }
-                                }
-                            }
-                            if (locked == com.example.albumassistant.ui.components.GestureMotionPhysics.LockedAxis.HORIZONTAL) {
-                                val velX = tracker.calculateVelocity().x
-                                // 顶栏顺序「照片 | 文件夹」：左滑进入文件夹，右滑回到照片流
-                                if (isPhotoStreamMode && (totalDx <= -triggerPx || velX <= -flingVelPx)) {
-                                    hapticFeedback.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
-                                    viewModel.setViewMode(lastFolderBrowseMode)
-                                    isImmersiveChromeHidden = false
-                                    lastImmersiveWakeMs = System.currentTimeMillis()
-                                } else if (!isPhotoStreamMode && (totalDx >= triggerPx || velX >= flingVelPx)) {
-                                    hapticFeedback.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
-                                    viewModel.setViewMode(lastPhotoStreamMode)
-                                    isImmersiveChromeHidden = false
-                                    lastImmersiveWakeMs = System.currentTimeMillis()
-                                }
-                            }
-                        }
-                    }
             ) {
             when {
                 uiState.isLoading -> {
@@ -2973,6 +2917,7 @@ private fun GalleryContent(
                 showStickyControls = showTimelineStickyControls,
                 timelineMonthIndex = timelineMonthIndex,
                 onEnsureTimelineMonthLoaded = onEnsureTimelineMonthLoaded,
+                onLoadMore = onLoadMore,
                 syncBadgeResolver = resolveFileSyncBadge,
                 showFormatBadges = showFormatBadges
             )

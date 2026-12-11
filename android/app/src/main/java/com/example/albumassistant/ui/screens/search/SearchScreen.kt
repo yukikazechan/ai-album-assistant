@@ -24,6 +24,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -145,6 +146,7 @@ import com.example.albumassistant.domain.model.userVisibleTags
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SearchScreen(
+    isActivePage: Boolean = true,
     initialQuery: String? = null,
     onNavigateToViewer: (ImageAsset) -> Unit,
     onOpenAssistant: () -> Unit = {},
@@ -199,10 +201,46 @@ fun SearchScreen(
         onPendingSearchActionConsumed()
     }
 
-    BackHandler(enabled = hasSelection || searchBarVisible) {
+    BackHandler(enabled = isActivePage && (hasSelection || searchBarVisible)) {
         when {
             searchBarVisible -> searchBarVisible = false
             hasSelection -> viewModel.clearSelection()
+        }
+    }
+
+    // 顶缘下拉直接展开悬浮搜索栏，上滑收起（补全搜索页纵向快捷手势）
+    val searchDensity = androidx.compose.ui.platform.LocalDensity.current
+    val searchPullThresholdPx = with(searchDensity) { 46.dp.toPx() }
+    var searchPullDownAcc by remember { mutableStateOf(0f) }
+    val searchPullNestedScroll = remember(searchPullThresholdPx) {
+        object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
+            override fun onPostScroll(
+                consumed: androidx.compose.ui.geometry.Offset,
+                available: androidx.compose.ui.geometry.Offset,
+                source: androidx.compose.ui.input.nestedscroll.NestedScrollSource
+            ): androidx.compose.ui.geometry.Offset {
+                if (source != androidx.compose.ui.input.nestedscroll.NestedScrollSource.Drag) {
+                    return androidx.compose.ui.geometry.Offset.Zero
+                }
+                if (available.y > 0f && !searchBarVisible && !hasSelection) {
+                    searchPullDownAcc += available.y
+                    if (searchPullDownAcc >= searchPullThresholdPx) {
+                        searchPullDownAcc = 0f
+                        searchBarVisible = true
+                    }
+                } else if (consumed.y < -10f || available.y < -10f) {
+                    searchPullDownAcc = 0f
+                    if (searchBarVisible) {
+                        searchBarVisible = false
+                    }
+                }
+                return androidx.compose.ui.geometry.Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: androidx.compose.ui.unit.Velocity): androidx.compose.ui.unit.Velocity {
+                searchPullDownAcc = 0f
+                return androidx.compose.ui.unit.Velocity.Zero
+            }
         }
     }
 
@@ -351,7 +389,9 @@ fun SearchScreen(
                 ),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .nestedScroll(searchPullNestedScroll)
             ) {
                 // 仅当有激活的搜索/筛选条件时，顶部展示精简单行状态栏（绝不挤压闲置画报）
                 if (hasQuery) {
@@ -571,7 +611,7 @@ fun SearchScreen(
                                 viewerBackground = uiState.viewerBackground,
                                 slideshowInterval = uiState.slideshowInterval,
                                 autoPlay = uiState.enableSlideshow, // Use auto-play setting
-                                isInfinite = true, // Infinite loop for random
+                                isInfinite = false, // 有限边界：滑到首尾自然让渡给全局主 HorizontalPager，零手势困死
                                 isRandomDeck = true,
                                 posterIncludeAlist = uiState.posterIncludeAlist,
                                 alistUrl = uiState.alistUrl,
@@ -986,10 +1026,11 @@ private fun PosterSlideshow(
 ) {
     if (images.isEmpty()) return
 
+    val effectiveInfinite = isInfinite && images.size > 1
     // For infinite mode, use large page count with base aligned to exact multiple of images.size so initial index is always 0 (1 / N)
-    val pageCount = if (isInfinite) 10000 else images.size
-    val initialPage = remember(isInfinite) {
-        if (isInfinite) (5000 / images.size.coerceAtLeast(1)) * images.size.coerceAtLeast(1) else 0
+    val pageCount = if (effectiveInfinite) 10000 else images.size
+    val initialPage = remember(effectiveInfinite, images.size) {
+        if (effectiveInfinite) (5000 / images.size.coerceAtLeast(1)) * images.size.coerceAtLeast(1) else 0
     }
     
     val pagerState = rememberPagerState(
@@ -1004,9 +1045,9 @@ private fun PosterSlideshow(
         val targetPath = anchoredPath ?: return@LaunchedEffect
         val targetIdx = images.indexOfFirst { it.path == targetPath }
         if (targetIdx >= 0) {
-            val curMod = if (isInfinite) pagerState.currentPage % images.size else pagerState.currentPage
+            val curMod = if (effectiveInfinite) pagerState.currentPage % images.size else pagerState.currentPage
             if (curMod != targetIdx) {
-                val alignedPage = if (isInfinite) {
+                val alignedPage = if (effectiveInfinite) {
                     val base = (pagerState.currentPage / images.size) * images.size
                     (base + targetIdx).coerceIn(0, pageCount - 1)
                 } else {
@@ -1025,9 +1066,13 @@ private fun PosterSlideshow(
             while (true) {
                 kotlinx.coroutines.delay(slideshowInterval)
                 try {
-                    // Only loop if infinite or not at end
-                    if (isInfinite || pagerState.currentPage < pageCount - 1) {
-                         pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                    if (pageCount > 1) {
+                        val nextPage = if (effectiveInfinite) {
+                            pagerState.currentPage + 1
+                        } else {
+                            (pagerState.currentPage + 1) % pageCount
+                        }
+                        pagerState.animateScrollToPage(nextPage)
                     }
                 } catch (e: Exception) {
                     // Ignore cancellation
@@ -1040,7 +1085,7 @@ private fun PosterSlideshow(
 
     // Page change callback + update anchor + proactively resolve AList signed links for current & neighbor slides
     androidx.compose.runtime.LaunchedEffect(pagerState.currentPage, images) {
-        val actualIndex = if (isInfinite) pagerState.currentPage % images.size else pagerState.currentPage
+        val actualIndex = if (effectiveInfinite) pagerState.currentPage % images.size else pagerState.currentPage
         anchoredPath = images.getOrNull(actualIndex)?.path
         onPageChanged?.invoke(actualIndex)
         if (images.isNotEmpty()) {
@@ -1065,7 +1110,7 @@ private fun PosterSlideshow(
     // 静默预热下一张画报的 Coil 缓存（复用与 PosterCard 完全一致的 memoryCacheKey，切卡首帧即清零等待）
     androidx.compose.runtime.LaunchedEffect(pagerState.currentPage, images, resolvedAlistMedia, alistUrl, alistToken) {
         if (images.size <= 1) return@LaunchedEffect
-        val actualIndex = if (isInfinite) pagerState.currentPage % images.size else pagerState.currentPage
+        val actualIndex = if (effectiveInfinite) pagerState.currentPage % images.size else pagerState.currentPage
         val nextImg = images.getOrNull((actualIndex + 1) % images.size) ?: return@LaunchedEffect
         val loader = coil.Coil.imageLoader(slideshowContext)
         val nextSyncedLocal = if (nextImg.path.startsWith("alist://")) {
@@ -1117,7 +1162,7 @@ private fun PosterSlideshow(
         }
     }
     
-    val currentRealIndex = if (isInfinite) pagerState.currentPage % images.size else pagerState.currentPage
+    val currentRealIndex = if (effectiveInfinite) pagerState.currentPage % images.size else pagerState.currentPage
 
     Column(
         modifier = Modifier
@@ -1127,11 +1172,12 @@ private fun PosterSlideshow(
     ) {
         HorizontalPager(
             state = pagerState,
+            userScrollEnabled = images.size > 1,
             pageSpacing = 14.dp,
             contentPadding = PaddingValues(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) { page ->
-            val index = if (isInfinite) page % images.size else page
+            val index = if (effectiveInfinite) page % images.size else page
             val image = images.getOrNull(index)
             val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue.coerceIn(0f, 1f)
             val cardScale = 1f - (pageOffset * 0.06f)

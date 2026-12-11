@@ -427,7 +427,7 @@ class GalleryViewModel @Inject constructor(
                     flatLocalStream -> fileRepository.listFlattenedMedia(
                         scopePath = path,
                         page = 1,
-                        pageSize = 240,
+                        pageSize = 480,
                         forceRefresh = true
                     )
                     else -> fileRepository.listFolder(path, page = 1, pageSize = firstPageSize, targetImageName = scrollToImage)
@@ -503,7 +503,7 @@ class GalleryViewModel @Inject constructor(
                     currentState.currentPath == FAVORITE_IMAGES_PATH ->
                         fileRepository.listFavoriteImages(favoritePaths = currentState.favoriteImages, page = nextPage, pageSize = 50)
                     flatLocalStream ->
-                        fileRepository.listFlattenedMedia(scopePath = currentState.currentPath, page = nextPage, pageSize = 240, forceRefresh = false)
+                        fileRepository.listFlattenedMedia(scopePath = currentState.currentPath, page = nextPage, pageSize = 480, forceRefresh = false)
                     else ->
                         fileRepository.listFolder(currentState.currentPath, page = nextPage, pageSize = 60)
                 }

@@ -138,28 +138,111 @@ data class FolderContents(
     val timelineMonthIndex: List<TimelineMonthIndexItem> = emptyList()
 )
 
+private val TIMELINE_PARSE_CALENDAR = object : ThreadLocal<java.util.Calendar>() {
+    override fun initialValue(): java.util.Calendar = java.util.Calendar.getInstance()
+}
+
+private val TIMELINE_FALLBACK_FORMATS = object : ThreadLocal<Array<java.text.SimpleDateFormat>>() {
+    override fun initialValue(): Array<java.text.SimpleDateFormat> = arrayOf(
+        java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US),
+        java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US),
+        java.text.SimpleDateFormat("yyyy/MM/dd HH:mm:ss", java.util.Locale.US),
+        java.text.SimpleDateFormat("yyyy/MM/dd HH:mm", java.util.Locale.US),
+        java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", java.util.Locale.US),
+        java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US),
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+    )
+}
+
+private fun parseAsciiInt(s: String, start: Int, len: Int): Int {
+    if (start < 0 || start + len > s.length) return -1
+    var acc = 0
+    for (i in start until start + len) {
+        val d = s[i] - '0'
+        if (d !in 0..9) return -1
+        acc = acc * 10 + d
+    }
+    return acc
+}
+
+/**
+ * 零分配高速解析 `ImageAsset.modified` 为毫秒时间戳：
+ * - 纯数字 epoch 直接解析；
+ * - 常见 ISO/日期串 `YYYY-MM-DD[ T]HH:MM[:SS]` 纯整数快路径，零 `SimpleDateFormat` 堆分配；
+ * - 仅非常规格式回退 `ThreadLocal<SimpleDateFormat>`。
+ */
 fun parseTimelineEpochMs(modified: String): Long {
-    val raw = modified.trim()
-    if (raw.isEmpty()) return 0L
-    raw.toLongOrNull()?.let { value ->
-        return when {
-            value > 1_000_000_000_000L -> value
-            value > 1_000_000_000L -> value * 1000L
-            else -> value
+    val len = modified.length
+    if (len == 0) return 0L
+    var start = 0
+    var end = len
+    while (start < end && modified[start] <= ' ') start++
+    while (end > start && modified[end - 1] <= ' ') end--
+    val trimmedLen = end - start
+    if (trimmedLen <= 0) return 0L
+
+    // 1. 纯数字时间戳快路径（零字符串拷贝）
+    var allDigits = true
+    var num = 0L
+    if (trimmedLen <= 16) {
+        for (i in start until end) {
+            val d = modified[i] - '0'
+            if (d !in 0..9) {
+                allDigits = false
+                break
+            }
+            num = num * 10L + d
+        }
+        if (allDigits) {
+            return when {
+                num > 1_000_000_000_000L -> num
+                num > 1_000_000_000L -> num * 1000L
+                else -> num
+            }
         }
     }
-    val patterns = listOf(
-        "yyyy-MM-dd HH:mm:ss",
-        "yyyy-MM-dd HH:mm",
-        "yyyy/MM/dd HH:mm:ss",
-        "yyyy/MM/dd HH:mm",
-        "yyyy-MM-dd'T'HH:mm:ss",
-        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
-        "yyyy-MM-dd"
-    )
-    for (p in patterns) {
+
+    // 2. YYYY-MM-DD / YYYY/MM/DD [T| ]HH:MM[:SS] 零分配快路径
+    if (trimmedLen >= 10) {
+        val sep1 = modified[start + 4]
+        val sep2 = modified[start + 7]
+        if ((sep1 == '-' || sep1 == '/') && sep2 == sep1) {
+            val year = parseAsciiInt(modified, start, 4)
+            val month = parseAsciiInt(modified, start + 5, 2)
+            val day = parseAsciiInt(modified, start + 8, 2)
+            if (year in 1970..2200 && month in 1..12 && day in 1..31) {
+                var hour = 0
+                var minute = 0
+                var second = 0
+                if (trimmedLen >= 16) {
+                    val mid = modified[start + 10]
+                    if ((mid == ' ' || mid == 'T') && modified[start + 13] == ':') {
+                        val h = parseAsciiInt(modified, start + 11, 2)
+                        val m = parseAsciiInt(modified, start + 14, 2)
+                        if (h in 0..23 && m in 0..59) {
+                            hour = h
+                            minute = m
+                            if (trimmedLen >= 19 && modified[start + 16] == ':') {
+                                val sec = parseAsciiInt(modified, start + 17, 2)
+                                if (sec in 0..59) second = sec
+                            }
+                        }
+                    }
+                }
+                val cal = TIMELINE_PARSE_CALENDAR.get()!!
+                cal.clear()
+                cal.set(year, month - 1, day, hour, minute, second)
+                return cal.timeInMillis
+            }
+        }
+    }
+
+    // 3. 兜底回退（复用 ThreadLocal SimpleDateFormat）
+    val raw = if (start == 0 && end == len) modified else modified.substring(start, end)
+    val formats = TIMELINE_FALLBACK_FORMATS.get()!!
+    for (fmt in formats) {
         try {
-            val parsed = java.text.SimpleDateFormat(p, java.util.Locale.US).parse(raw)?.time
+            val parsed = fmt.parse(raw)?.time
             if (parsed != null && parsed > 0L) return parsed
         } catch (_: Exception) {
         }
