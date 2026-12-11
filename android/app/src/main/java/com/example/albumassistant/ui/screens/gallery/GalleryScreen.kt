@@ -452,6 +452,16 @@ fun GalleryScreen(
                 isImmersiveChromeHidden = false
                 lastImmersiveWakeMs = System.currentTimeMillis()
             }
+            "year_toggle" -> {
+                if (uiState.viewMode != ViewMode.TIMELINE) {
+                    viewModel.setViewMode(ViewMode.TIMELINE)
+                }
+                val nextCols = if (gridColumnCount >= 12) 4 else 16
+                gridColumnCount = nextCols
+                displayPreferences.edit().putInt("gallery_grid_columns", nextCols).apply()
+                isImmersiveChromeHidden = false
+                lastImmersiveWakeMs = System.currentTimeMillis()
+            }
             "refresh" -> {
                 viewModel.refresh()
             }

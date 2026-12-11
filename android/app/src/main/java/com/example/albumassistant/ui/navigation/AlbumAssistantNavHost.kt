@@ -502,8 +502,8 @@ fun AlbumAssistantNavHost(
                         pendingGalleryScenario = "folders#$scenarioNonce"
                         scrollToMainTab(0, animate = true)
                     }
-                    QuickScenarioAction.GALLERY_REFRESH -> {
-                        pendingGalleryScenario = "refresh#$scenarioNonce"
+                    QuickScenarioAction.GALLERY_TOGGLE_YEAR_VIEW -> {
+                        pendingGalleryScenario = "year_toggle#$scenarioNonce"
                         scrollToMainTab(0, animate = true)
                     }
                     QuickScenarioAction.GALLERY_OPEN_MENU -> {
@@ -532,8 +532,6 @@ fun AlbumAssistantNavHost(
                     }
                     QuickScenarioAction.OPEN_AI_ASSISTANT -> openAssistant()
                     QuickScenarioAction.OPEN_PRIVACY_VAULT -> openPrivacyVault()
-                    QuickScenarioAction.GOTO_GALLERY -> scrollToMainTab(0, animate = true)
-                    QuickScenarioAction.GOTO_SEARCH -> scrollToMainTab(1, animate = true)
                     QuickScenarioAction.SETTINGS_SOURCE -> {
                         pendingSettingsSectionKey = "source"
                         scrollToMainTab(3, animate = true)

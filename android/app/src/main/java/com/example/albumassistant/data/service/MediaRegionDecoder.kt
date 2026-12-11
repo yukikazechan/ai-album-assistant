@@ -1151,10 +1151,54 @@ object MediaRegionDecoder {
                 if (chunk.bitmap.isRecycled) continue
                 val l = chunk.crop.left * scale
                 val t = chunk.crop.top * scale
-                val r = (chunk.crop.left + chunk.crop.width) * scale + 0.6f
-                val b = (chunk.crop.top + chunk.crop.height) * scale + 0.6f
+                val r = (chunk.crop.left + chunk.crop.width) * scale + 0.5f
+                val b = (chunk.crop.top + chunk.crop.height) * scale + 0.5f
                 dst.set(l, t, r.coerceAtMost(outW.toFloat()), b.coerceAtMost(outH.toFloat()))
                 canvas.drawBitmap(chunk.bitmap, null, dst, paint)
+            }
+            out
+        } catch (_: Throwable) {
+            if (!out.isRecycled) out.recycle()
+            null
+        }
+    }
+
+    /**
+     * 将当前 1:1 放大视口解码完成的全部 ROI 子块在后台无缝合成为单张完整 Bitmap：
+     * - 彻底消除高倍率（3x~16x）缩放下逐子块独立绘制产生的接缝分割线；
+     * - 合并后单次 GPU `drawBitmap` 渲染，零接缝且降低每帧绘制开销。
+     */
+    fun compositeRoiSubTilesToBitmap(
+        unionCrop: JxlTileCropRegion,
+        chunks: List<Pair<JxlTileCropRegion, Bitmap>>,
+        maxOutW: Int,
+        maxOutH: Int
+    ): Bitmap? {
+        if (unionCrop.width <= 0 || unionCrop.height <= 0 || chunks.size <= 1) return null
+        val scale = min(
+            1f,
+            min(maxOutW.toFloat() / unionCrop.width.toFloat(), maxOutH.toFloat() / unionCrop.height.toFloat())
+        ).coerceAtLeast(0.05f)
+        val outW = (unionCrop.width * scale).roundToInt().coerceIn(64, maxOutW.coerceAtLeast(64))
+        val outH = (unionCrop.height * scale).roundToInt().coerceIn(64, maxOutH.coerceAtLeast(64))
+        val out = runCatching { Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888) }.getOrNull() ?: return null
+        return try {
+            val canvas = Canvas(out)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG) // 严格关闭 ANTI_ALIAS_FLAG，避免子块边缘半透明渗缝
+            val dst = android.graphics.RectF()
+            for ((subCrop, bmp) in chunks) {
+                if (bmp.isRecycled) continue
+                val l = (subCrop.left - unionCrop.left) * scale
+                val t = (subCrop.top - unionCrop.top) * scale
+                val r = (subCrop.left + subCrop.width - unionCrop.left) * scale + 0.5f
+                val b = (subCrop.top + subCrop.height - unionCrop.top) * scale + 0.5f
+                dst.set(
+                    l.coerceAtLeast(0f),
+                    t.coerceAtLeast(0f),
+                    r.coerceAtMost(outW.toFloat()),
+                    b.coerceAtMost(outH.toFloat())
+                )
+                canvas.drawBitmap(bmp, null, dst, paint)
             }
             out
         } catch (_: Throwable) {

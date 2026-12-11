@@ -71,8 +71,8 @@ data class GalleryUiState(
     val isPasteMode: Boolean = false,
     val itemsToPaste: List<String> = emptyList(),
     val pasteOp: String = "copy", // copy or move
-    // 视图模式
-    val viewMode: ViewMode = ViewMode.GRID,
+    // 视图模式（默认照片时间轴，告别旧版默认宫格）
+    val viewMode: ViewMode = ViewMode.TIMELINE,
     // 文件夹内是否递归展平全部子目录（仅本地文件夹生效）
     val includeSubfoldersInFolder: Boolean = false,
     // 任务模式 (用于提示)
@@ -261,7 +261,8 @@ class GalleryViewModel @Inject constructor(
                     "waterfall" -> ViewMode.WATERFALL
                     "list" -> ViewMode.LIST
                     "gallery" -> ViewMode.GALLERY
-                    else -> ViewMode.GRID
+                    // 旧版遗留的 "grid" 兜底迁移到照片时间轴，防止任何路径把用户退回旧宫格
+                    else -> ViewMode.TIMELINE
                 }
                 val wantFlat = shouldUseFlatLocalStream(
                     path = _uiState.value.currentPath,

@@ -139,7 +139,7 @@ data class SettingsUiState(
     val albumsRoot: String = "",
     val outputAlbums: Boolean = false,
     val moveMode: String = "copy",
-    val viewMode: String = "grid",
+    val viewMode: String = "timeline",
 
     // 文件重命名规则
     val enableRenameByRules: Boolean = false,
@@ -214,6 +214,7 @@ class SettingsViewModel @Inject constructor(
             )
         }
         loadConfig()
+        observeExternalConfigMutations()
         refreshOnnxPackages()
         observeOnnxDownloads()
         refreshMnnPackages()
@@ -1690,6 +1691,36 @@ class SettingsViewModel @Inject constructor(
     }
     
     /**
+     * 主框架常驻保活期间，相册/搜索/隐私空间会直接修改 viewMode、viewerBackground 等配置；
+     * 持续同步外部变更到 SettingsUiState，彻底防止在设置页改主题色时把旧状态写回覆盖！
+     */
+    private fun observeExternalConfigMutations() {
+        viewModelScope.launch {
+            configRepository.configFlow.collect { config ->
+                if (pendingSaveJob?.isActive == true) return@collect
+                _uiState.update { cur ->
+                    if (cur.viewMode == config.viewMode &&
+                        cur.viewerBackground == config.viewerBackground &&
+                        cur.posterIncludeAlist == config.posterIncludeAlist &&
+                        cur.nsfwThreshold == config.nsfwThreshold &&
+                        cur.alistToken == config.alistToken
+                    ) {
+                        cur
+                    } else {
+                        cur.copy(
+                            viewMode = config.viewMode,
+                            viewerBackground = config.viewerBackground,
+                            posterIncludeAlist = config.posterIncludeAlist,
+                            nsfwThreshold = config.nsfwThreshold,
+                            alistToken = config.alistToken
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * 保存配置
      */
     private fun saveConfig(immediate: Boolean = false) {
@@ -1699,9 +1730,10 @@ class SettingsViewModel @Inject constructor(
             if (!immediate) delay(180)
             _uiState.update { it.copy(isSaving = true) }
             try {
-                // 保留 lastRunVersionCode，避免被重置
+                // 保留非设置页独占管理的字段（含 viewMode），避免改主题色/设置项把相册视图重置为旧状态
                 val currentConfig = configRepository.loadConfig()
                 val newConfig = _uiState.value.toConfig().copy(
+                    viewMode = currentConfig.viewMode,
                     lastRunVersionCode = currentConfig.lastRunVersionCode,
                     favoriteFolders = currentConfig.favoriteFolders,
                     favoriteImages = currentConfig.favoriteImages,
@@ -2463,7 +2495,7 @@ data class AppConfig(
     val albumsRoot: String = "",
     val outputAlbums: Boolean = false,
     val moveMode: String = "copy", // copy or move
-    val viewMode: String = "grid",
+    val viewMode: String = "timeline",
     val enableRenameByRules: Boolean = false,
     val renameIncludeCategory: Boolean = true,
     val renameIncludeSubcategory: Boolean = false,

@@ -30,7 +30,7 @@ data class SearchUiState(
     val results: List<ImageAsset> = emptyList(),
     val total: Int = 0,
     val page: Int = 1,
-    val pageSize: Int = 25,
+    val pageSize: Int = 60,
     val isSearching: Boolean = false,
     val isLoadingMore: Boolean = false,
     val error: String? = null,
@@ -533,10 +533,15 @@ class SearchViewModel @Inject constructor(
                     viewerBackground = state.viewerBackground
                 )
                 _uiState.update {
+                    val merged = if (state.page > 1) {
+                        (it.results + result.items).distinctBy { item -> item.id }
+                    } else {
+                        result.items
+                    }
                     it.copy(
                         isSearching = false,
                         isLoadingMore = false,
-                        results = if (state.page > 1) it.results + result.items else result.items,
+                        results = merged,
                         total = result.total
                     )
                 }
@@ -551,11 +556,11 @@ class SearchViewModel @Inject constructor(
     }
     
     /**
-     * 加载更多结果
+     * 加载更多结果（防重复并发与超界请求）
      */
     fun loadMore() {
         val state = _uiState.value
-        if (state.isSearching || state.results.size >= state.total) return
+        if (state.isSearching || state.isLoadingMore || state.results.size >= state.total) return
         
         _uiState.update { it.copy(page = it.page + 1) }
         performSearch()

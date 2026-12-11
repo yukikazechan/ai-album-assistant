@@ -149,6 +149,7 @@ fun ImageViewerScreen(
     val uiState by viewModel.uiState.collectAsState()
     val imageList by viewModel.imageList.collectAsState()
     var isFullscreen by remember { mutableStateOf(false) }
+    var isCarouselStripMode by remember { mutableStateOf(false) }
     var showFullscreenControls by remember { mutableStateOf(true) }
     var controlsInteractionTick by remember { mutableIntStateOf(0) }
     var showEditDialog by remember { mutableStateOf(false) }
@@ -175,8 +176,11 @@ fun ImageViewerScreen(
         }
     }
 
-    BackHandler(enabled = isFullscreen) {
-        isFullscreen = false
+    BackHandler(enabled = isCarouselStripMode || isFullscreen) {
+        when {
+            isCarouselStripMode -> isCarouselStripMode = false
+            isFullscreen -> isFullscreen = false
+        }
     }
 
     // 全屏工具栏（收藏 / 切换背景 / 缩放 / 1:1 / 旋转）展示 2.8 秒后自动隐藏，操作按钮自动续期，单击图片随时切换显隐
@@ -293,9 +297,53 @@ fun ImageViewerScreen(
         }
     }
     
+    // 缩小三图速览模式（双指捏小 < 0.80x 自动进入，支持一次甩滑连翻最多 6 张 + 轻点展开回 1x）
+    val stripHorizontalPad by androidx.compose.animation.core.animateDpAsState(
+        targetValue = if (isCarouselStripMode) 76.dp else 0.dp,
+        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.86f, stiffness = 440f),
+        label = "viewer_strip_hpad"
+    )
+    val stripPageSpacing by androidx.compose.animation.core.animateDpAsState(
+        targetValue = if (isCarouselStripMode) 12.dp else 0.dp,
+        animationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.86f, stiffness = 440f),
+        label = "viewer_strip_spacing"
+    )
+    val viewerPagerFlingBehavior = if (isCarouselStripMode) {
+        androidx.compose.foundation.pager.PagerDefaults.flingBehavior(
+            state = pagerState,
+            pagerSnapDistance = androidx.compose.foundation.pager.PagerSnapDistance.atMost(6),
+            snapPositionalThreshold = 0.22f,
+            snapAnimationSpec = androidx.compose.animation.core.spring(dampingRatio = 0.88f, stiffness = 480f)
+        )
+    } else {
+        androidx.compose.foundation.pager.PagerDefaults.flingBehavior(
+            state = pagerState,
+            snapPositionalThreshold = 0.28f,
+            snapAnimationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalSpring()
+        )
+    }
+    val viewerHaptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val enterCarouselStrip: () -> Unit = {
+        if (imageList.size > 1 && !isCarouselStripMode) {
+            viewerHaptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+            isCarouselStripMode = true
+            isZoomed = false
+            splitZoomed = false
+            fsScale = 1f
+            fsOffsetX = 0f
+            fsOffsetY = 0f
+        }
+    }
+    val exitCarouselStrip: () -> Unit = {
+        if (isCarouselStripMode) {
+            viewerHaptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+            isCarouselStripMode = false
+        }
+    }
+
     // 增加预加载页数，减少滑动黑屏
-    val beyondBoundsPageCount = 2
-    
+    val beyondBoundsPageCount = if (isCarouselStripMode) 3 else 2
+
     if (isFullscreen) {
         // 全屏模式
         Box(
@@ -308,12 +356,10 @@ fun ImageViewerScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .clipToBounds(),
-                userScrollEnabled = !isZoomed,
-                flingBehavior = androidx.compose.foundation.pager.PagerDefaults.flingBehavior(
-                    state = pagerState,
-                    snapPositionalThreshold = 0.28f,
-                    snapAnimationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalSpring()
-                ),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = stripHorizontalPad),
+                pageSpacing = stripPageSpacing,
+                userScrollEnabled = isCarouselStripMode || !isZoomed,
+                flingBehavior = viewerPagerFlingBehavior,
                 beyondBoundsPageCount = beyondBoundsPageCount,
                 key = { page -> imageList.getOrNull(page) ?: page } // 使用路径作为 Key，提高稳定性
             ) { page ->
@@ -328,7 +374,8 @@ fun ImageViewerScreen(
                     page = page,
                     pagerState = pagerState,
                     mediaKey = path,
-                    verticalGestureEnabled = isVideoMedia || !isZoomed,
+                    isCarouselStripMode = isCarouselStripMode,
+                    verticalGestureEnabled = !isCarouselStripMode && (isVideoMedia || !isZoomed),
                     excludeBottomControlZone = isVideoMedia,
                     onVerticalDismiss = { isFullscreen = false },
                     onSwipeUpDetails = {
@@ -409,9 +456,20 @@ fun ImageViewerScreen(
                             }
                         },
                         onZoomChange = { zoomed -> if (isCurrentPage) isZoomed = zoomed },
+                        isStripMode = isCarouselStripMode,
+                        onEnterStripMode = enterCarouselStrip,
+                        onExitStripMode = exitCarouselStrip,
                         onTap = {
-                            showFullscreenControls = !showFullscreenControls
-                            if (showFullscreenControls) controlsInteractionTick++
+                            if (isCarouselStripMode) {
+                                if (isCurrentPage) {
+                                    exitCarouselStrip()
+                                } else {
+                                    scope.launch { pagerState.animateScrollToPage(page) }
+                                }
+                            } else {
+                                showFullscreenControls = !showFullscreenControls
+                                if (showFullscreenControls) controlsInteractionTick++
+                            }
                         },
                         onRequestRefreshAlist = { viewModel.resolveAlistMediaForPath(path, forceRefresh = true) },
                         onTileStatusChange = { status -> if (isCurrentPage) activeTileStatus = status },
@@ -786,12 +844,10 @@ fun ImageViewerScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .clipToBounds(),
-                    userScrollEnabled = !splitZoomed,
-                    flingBehavior = androidx.compose.foundation.pager.PagerDefaults.flingBehavior(
-                        state = pagerState,
-                        snapPositionalThreshold = 0.28f,
-                        snapAnimationSpec = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalSpring()
-                    ),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = stripHorizontalPad),
+                    pageSpacing = stripPageSpacing,
+                    userScrollEnabled = isCarouselStripMode || !splitZoomed,
+                    flingBehavior = viewerPagerFlingBehavior,
                     beyondBoundsPageCount = beyondBoundsPageCount,
                     key = { page -> imageList.getOrNull(page) ?: page }
                 ) { page ->
@@ -804,7 +860,8 @@ fun ImageViewerScreen(
                         page = page,
                         pagerState = pagerState,
                         mediaKey = path,
-                        verticalGestureEnabled = isVideoMedia || !splitZoomed,
+                        isCarouselStripMode = isCarouselStripMode,
+                        verticalGestureEnabled = !isCarouselStripMode && (isVideoMedia || !splitZoomed),
                         excludeBottomControlZone = isVideoMedia,
                         onVerticalDismiss = onBack,
                         onSwipeUpDetails = {
@@ -876,9 +933,20 @@ fun ImageViewerScreen(
                             alistSign = pageAsset?.alistSign,
                             maxScale = 16f,
                             onZoomChange = { zoomed -> if (isCurrentPage) splitZoomed = zoomed },
+                            isStripMode = isCarouselStripMode,
+                            onEnterStripMode = enterCarouselStrip,
+                            onExitStripMode = exitCarouselStrip,
                             onTap = {
-                                showFullscreenControls = true
-                                isFullscreen = true
+                                if (isCarouselStripMode) {
+                                    if (isCurrentPage) {
+                                        exitCarouselStrip()
+                                    } else {
+                                        scope.launch { pagerState.animateScrollToPage(page) }
+                                    }
+                                } else {
+                                    showFullscreenControls = true
+                                    isFullscreen = true
+                                }
                             },
                             onRequestRefreshAlist = { viewModel.resolveAlistMediaForPath(path, forceRefresh = true) },
                             onTileStatusChange = { status -> if (isCurrentPage) activeTileStatus = status },
@@ -887,6 +955,39 @@ fun ImageViewerScreen(
                             alistToken = uiState.alistToken
                         )
                     }
+                    }
+                }
+
+                // 缩小三图速览模式浮标提示（轻点立即展开回 1x 单图）
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = isCarouselStripMode,
+                    enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { it / 2 },
+                    exit = fadeOut(tween(150)) + slideOutVertically(tween(160)) { it / 2 },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 14.dp)
+                ) {
+                    val isEnStrip = com.example.albumassistant.ui.i18n.LocalAppStrings.current.isEnglish
+                    Surface(
+                        onClick = exitCarouselStrip,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+                        shadowElevation = 4.dp
+                    ) {
+                        Text(
+                            text = if (isEnStrip) {
+                                "3-Up Strip · ${pagerState.currentPage + 1}/${imageList.size} · Tap to open"
+                            } else {
+                                "三图速览 · ${pagerState.currentPage + 1}/${imageList.size} · 轻点展开"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        )
                     }
                 }
             }
@@ -1632,6 +1733,7 @@ private fun ViewerMediaGestureStage(
     page: Int,
     pagerState: androidx.compose.foundation.pager.PagerState,
     mediaKey: String,
+    isCarouselStripMode: Boolean = false,
     verticalGestureEnabled: Boolean,
     excludeBottomControlZone: Boolean,
     onVerticalDismiss: () -> Unit,
@@ -1657,14 +1759,19 @@ private fun ViewerMediaGestureStage(
                     .coerceIn(-1f, 1f)
                 val horizScale = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalScale(
                     normalizedOffset = pageOffset,
-                    maxShrink = 0.08f
+                    maxShrink = if (isCarouselStripMode) 0.10f else 0.08f
                 )
                 val dy = if (isDraggingVertical) liveDragY else settleYAnim.value
                 val hPx = size.height.coerceAtLeast(1f)
 
                 var finalScale = horizScale
-                var finalAlpha = 1f
-                if (dy > 0f) {
+                var finalAlpha = if (isCarouselStripMode) {
+                    (1f - kotlin.math.abs(pageOffset) * 0.24f).coerceIn(0.65f, 1f)
+                } else 1f
+                if (isCarouselStripMode) {
+                    shape = RoundedCornerShape(16.dp)
+                    clip = true
+                } else if (dy > 0f) {
                     finalScale *= com.example.albumassistant.ui.components.GestureMotionPhysics.pullDownScale(
                         deltaY = dy,
                         viewportHeight = hPx,
@@ -1688,14 +1795,18 @@ private fun ViewerMediaGestureStage(
                     finalScale *= (1f - upProgress * 0.03f)
                 }
 
-                translationY = dy
+                translationY = if (isCarouselStripMode) 0f else dy
                 scaleX = finalScale
                 scaleY = finalScale
                 alpha = finalAlpha
-                rotationY = com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalRotationY(
-                    normalizedOffset = pageOffset,
-                    maxDeg = 8.5f
-                )
+                rotationY = if (isCarouselStripMode) {
+                    0f
+                } else {
+                    com.example.albumassistant.ui.components.GestureMotionPhysics.horizontalRotationY(
+                        normalizedOffset = pageOffset,
+                        maxDeg = 8.5f
+                    )
+                }
                 cameraDistance = 14f * this.density
             }
             .pointerInput(mediaKey) {
@@ -1866,6 +1977,9 @@ private fun ZoomableImagePage(
     onScaleChange: ((Float) -> Unit)? = null,
     onOffsetChange: ((Float, Float) -> Unit)? = null,
     onZoomChange: (Boolean) -> Unit,
+    isStripMode: Boolean = false,
+    onEnterStripMode: (() -> Unit)? = null,
+    onExitStripMode: (() -> Unit)? = null,
 
     onTap: () -> Unit,
     onRequestRefreshAlist: (() -> Unit)? = null,
@@ -1879,6 +1993,11 @@ private fun ZoomableImagePage(
     val offsetXAnim = remember(path) { androidx.compose.animation.core.Animatable(offsetX) }
     val offsetYAnim = remember(path) { androidx.compose.animation.core.Animatable(offsetY) }
     val gestureScope = androidx.compose.runtime.rememberCoroutineScope()
+    val currentOnTap by androidx.compose.runtime.rememberUpdatedState(onTap)
+    val currentOnZoomChange by androidx.compose.runtime.rememberUpdatedState(onZoomChange)
+    val currentIsStripMode by androidx.compose.runtime.rememberUpdatedState(isStripMode)
+    val currentOnEnterStripMode by androidx.compose.runtime.rememberUpdatedState(onEnterStripMode)
+    val currentOnExitStripMode by androidx.compose.runtime.rememberUpdatedState(onExitStripMode)
     var isFingerDown by remember(path) { mutableStateOf(false) }
     var predictedZoomTarget by remember(path) { mutableStateOf<ViewerZoomTarget?>(null) }
 
@@ -2002,8 +2121,12 @@ private fun ZoomableImagePage(
                 .fillMaxSize()
                 .pointerInput(path, maxWidthPx, maxHeightPx, maxScale) {
                     detectTapGestures(
-                        onTap = { onTap() },
+                        onTap = { currentOnTap() },
                         onDoubleTap = { tapOffset ->
+                            if (currentIsStripMode) {
+                                currentOnExitStripMode?.invoke()
+                                return@detectTapGestures
+                            }
                             val cur = scaleAnim.value
                             val info = mediaResInfo
                             val isUltraHighMp = (info?.megapixels ?: 0.0) >= 80.0
@@ -2054,7 +2177,7 @@ private fun ZoomableImagePage(
                             )
                             reportScale(targetScale)
                             reportOffset(targetX, targetY)
-                            onZoomChange(targetScale > 1.01f)
+                            currentOnZoomChange(targetScale > 1.01f)
                             gestureScope.launch {
                                 launch { scaleAnim.animateTo(targetScale, animSpec) }
                                 launch { offsetXAnim.animateTo(targetX, animSpec) }
@@ -2083,15 +2206,17 @@ private fun ZoomableImagePage(
                                 val centroid = event.calculateCentroid(useCurrent = true)
                                 if (zoomChange != 1f || panChange != androidx.compose.ui.geometry.Offset.Zero) {
                                     val oldScale = scaleAnim.value
-                                    val newScale = (oldScale * zoomChange).coerceIn(minScale, maxScale)
+                                    val effMin = if (currentIsStripMode) 0.85f else minScale
+                                    val effMax = if (currentIsStripMode) 1.55f else maxScale
+                                    val newScale = (oldScale * zoomChange).coerceIn(effMin, effMax)
                                     val ratio = newScale / oldScale.coerceAtLeast(0.01f)
                                     val cx = centroid.x - maxWidthPx / 2f
                                     val cy = centroid.y - maxHeightPx / 2f
                                     val (bx, by) = computeBounds(newScale)
-                                    val newX = if (newScale > 1f) {
+                                    val newX = if (!currentIsStripMode && newScale > 1f) {
                                         (offsetXAnim.value + panChange.x + (cx - offsetXAnim.value) * (1f - ratio)).coerceIn(-bx, bx)
                                     } else 0f
-                                    val newY = if (newScale > 1f) {
+                                    val newY = if (!currentIsStripMode && newScale > 1f) {
                                         (offsetYAnim.value + panChange.y + (cy - offsetYAnim.value) * (1f - ratio)).coerceIn(-by, by)
                                     } else 0f
 
@@ -2102,10 +2227,10 @@ private fun ZoomableImagePage(
                                     }
                                     reportScale(newScale)
                                     reportOffset(newX, newY)
-                                    onZoomChange(newScale > 1.01f)
+                                    currentOnZoomChange(!currentIsStripMode && newScale > 1.01f)
                                     event.changes.forEach { if (it.positionChanged()) it.consume() }
                                 }
-                            } else if (activePointers == 1 && scaleAnim.value > 1.02f) {
+                            } else if (activePointers == 1 && !currentIsStripMode && scaleAnim.value > 1.02f) {
                                 val change = event.changes.firstOrNull() ?: continue
                                 val pan = change.positionChange()
                                 if (pan != androidx.compose.ui.geometry.Offset.Zero) {
@@ -2117,7 +2242,7 @@ private fun ZoomableImagePage(
                                     val mostlyHorizontal = kotlin.math.abs(pan.x) > kotlin.math.abs(pan.y) * 1.4f
                                     // 拖到图片左右边缘且继续横滑时，自动放行给 HorizontalPager 丝滑切下一张
                                     if (!wasMultiTouch && mostlyHorizontal && (atLeftEdge || atRightEdge)) {
-                                        onZoomChange(false)
+                                        currentOnZoomChange(false)
                                     } else {
                                         didPan = true
                                         velocityTracker.addPosition(change.uptimeMillis, change.position)
@@ -2128,7 +2253,7 @@ private fun ZoomableImagePage(
                                             offsetYAnim.snapTo(nextY)
                                         }
                                         reportOffset(nextX, nextY)
-                                        onZoomChange(true)
+                                        currentOnZoomChange(true)
                                         change.consume()
                                     }
                                 }
@@ -2138,15 +2263,46 @@ private fun ZoomableImagePage(
                             isFingerDown = false
                         }
 
-                        // 松手：若缩小于 1x 自动弹性回弹到 1x；若单指拖动则执行惯性滑行
-                        if (scaleAnim.value < 1f) {
+                        // 松手：三图速览模式双指张开 > 1.12x 平滑展开回单图；单图双指捏小 < 0.80x 锁入三图速览；其余轻度缩小弹性回 1x
+                        if (currentIsStripMode) {
+                            val shouldExitStrip = scaleAnim.value > 1.12f
+                            reportScale(1f)
+                            reportOffset(0f, 0f)
+                            currentOnZoomChange(false)
+                            gestureScope.launch {
+                                val rebound = androidx.compose.animation.core.spring<Float>(
+                                    dampingRatio = 0.86f,
+                                    stiffness = androidx.compose.animation.core.Spring.StiffnessMedium
+                                )
+                                launch { scaleAnim.animateTo(1f, rebound) }
+                                launch { offsetXAnim.animateTo(0f, rebound) }
+                                launch { offsetYAnim.animateTo(0f, rebound) }
+                            }
+                            if (shouldExitStrip) {
+                                currentOnExitStripMode?.invoke()
+                            }
+                        } else if (scaleAnim.value < 0.80f && currentOnEnterStripMode != null) {
+                            reportScale(1f)
+                            reportOffset(0f, 0f)
+                            currentOnZoomChange(false)
+                            gestureScope.launch {
+                                val settle = androidx.compose.animation.core.spring<Float>(
+                                    dampingRatio = 0.88f,
+                                    stiffness = androidx.compose.animation.core.Spring.StiffnessMedium
+                                )
+                                launch { scaleAnim.animateTo(1f, settle) }
+                                launch { offsetXAnim.animateTo(0f, settle) }
+                                launch { offsetYAnim.animateTo(0f, settle) }
+                            }
+                            currentOnEnterStripMode?.invoke()
+                        } else if (scaleAnim.value < 1f) {
                             val rebound = androidx.compose.animation.core.spring<Float>(
                                 dampingRatio = 0.85f,
                                 stiffness = androidx.compose.animation.core.Spring.StiffnessMedium
                             )
                             reportScale(1f)
                             reportOffset(0f, 0f)
-                            onZoomChange(false)
+                            currentOnZoomChange(false)
                             gestureScope.launch {
                                 launch { scaleAnim.animateTo(1f, rebound) }
                                 launch { offsetXAnim.animateTo(0f, rebound) }
@@ -2592,6 +2748,30 @@ private fun ZoomableImagePage(
             }
 
             if (receivedAny) {
+                // 所有子块流式解码完毕后，在后台合成为单张无缝 ROI 位图，彻底根治高倍率放大时的分块分割线！
+                if (activeRoiSubTiles.size > 1) {
+                    val snapshot = activeRoiSubTiles.map { it.crop to it.bitmap }
+                    val mergedRoi = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        com.example.albumassistant.data.service.MediaRegionDecoder.compositeRoiSubTilesToBitmap(
+                            unionCrop = crop,
+                            chunks = snapshot,
+                            maxOutW = maxOutW,
+                            maxOutH = maxOutH
+                        )
+                    }
+                    if (mergedRoi != null) {
+                        runCatching { mergedRoi.prepareToDraw() }
+                        val mergedElapsed = android.os.SystemClock.elapsedRealtime() - tStart
+                        activeRoiSubTiles.clear()
+                        activeRoiSubTiles.add(
+                            ViewerTiledRoiOverlay(
+                                crop = crop,
+                                bitmap = mergedRoi,
+                                decodeMs = mergedElapsed
+                            )
+                        )
+                    }
+                }
                 val totalElapsed = android.os.SystemClock.elapsedRealtime() - tStart
                 activeRoiCoverage = crop
                 previousRoiSubTiles = emptyList()
@@ -2617,10 +2797,9 @@ private fun ZoomableImagePage(
                 },
             contentAlignment = Alignment.Center
         ) {
+            // 严格仅启用 FILTER_BITMAP_FLAG（关闭 ANTI_ALIAS_FLAG），防止 Skia 在高倍缩放分块边界混入底色形成细线！
             val bitmapPaint = remember {
-                android.graphics.Paint(
-                    android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.ANTI_ALIAS_FLAG
-                )
+                android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
             }
             val drawRectF = remember { android.graphics.RectF() }
 
@@ -2790,9 +2969,12 @@ private fun ZoomableImagePage(
                 }
             }
 
-            // 1:1 放大视口双缓冲中心优先子块叠加层
+            // 1:1 放大视口双缓冲中心优先子块叠加层（零分块分割线：精确浮点坐标 + 按缩放比自适配子像素内缝融合 + 绝不逐块填黑底）
             val tileInfo = mediaResInfo
             if ((activeRoiSubTiles.isNotEmpty() || previousRoiSubTiles.isNotEmpty()) && tileInfo != null && (rotation % 360f) == 0f) {
+                val isTransparentFormat = tileInfo.format.equals("png", ignoreCase = true) ||
+                    tileInfo.format.equals("webp", ignoreCase = true) ||
+                    tileInfo.format.equals("avif", ignoreCase = true)
                 val roiBackdropPaint = remember(pageBackdropColor) {
                     android.graphics.Paint().apply {
                         color = android.graphics.Color.argb(
@@ -2810,7 +2992,34 @@ private fun ZoomableImagePage(
                     val h = size.height
                     if (w <= 1f || h <= 1f) return@Canvas
                     val native = drawContext.canvas.nativeCanvas
+                    val currentZoom = scaleAnim.value.coerceAtLeast(1f)
+                    val fullImgBounds = com.example.albumassistant.ui.components.JxlTileRoiViewportCalculator.computeStaticBaseRect(
+                        crop = com.example.albumassistant.ui.components.JxlTileCropRegion(0, 0, tileInfo.width, tileInfo.height),
+                        srcW = tileInfo.width,
+                        srcH = tileInfo.height,
+                        boxW = w,
+                        boxH = h
+                    )
+                    val imgMaxRight = fullImgBounds.leftPx + fullImgBounds.widthPx
+                    val imgMaxBottom = fullImgBounds.topPx + fullImgBounds.heightPx
                     bitmapPaint.alpha = 255
+
+                    // 透明格式仅在整张合并完成后的 ROI 总外框垫底一次，绝不在逐子块循环中画黑底导致子块间出现黑线！
+                    if (isTransparentFormat && activeRoiSubTiles.size == 1 && previousRoiSubTiles.isEmpty()) {
+                        val single = activeRoiSubTiles[0]
+                        if (!single.bitmap.isRecycled && single.bitmap.hasAlpha()) {
+                            val sr = com.example.albumassistant.ui.components.JxlTileRoiViewportCalculator.computeStaticBaseRect(
+                                crop = single.crop,
+                                srcW = tileInfo.width,
+                                srcH = tileInfo.height,
+                                boxW = w,
+                                boxH = h
+                            )
+                            drawRectF.set(sr.leftPx, sr.topPx, sr.leftPx + sr.widthPx, sr.topPx + sr.heightPx)
+                            native.drawRect(drawRectF, roiBackdropPaint)
+                        }
+                    }
+
                     for (prev in previousRoiSubTiles) {
                         if (prev.bitmap.isRecycled) continue
                         val pr = com.example.albumassistant.ui.components.JxlTileRoiViewportCalculator.computeStaticBaseRect(
@@ -2820,9 +3029,16 @@ private fun ZoomableImagePage(
                             boxW = w,
                             boxH = h
                         )
-                        val snapped = snapRoiTileBounds(pr.leftPx, pr.topPx, pr.widthPx, pr.heightPx)
-                        drawRectF.set(snapped[0], snapped[1], snapped[2], snapped[3])
-                        native.drawRect(drawRectF, roiBackdropPaint)
+                        val seamless = computeSeamlessTileDrawRect(
+                            leftPx = pr.leftPx,
+                            topPx = pr.topPx,
+                            widthPx = pr.widthPx,
+                            heightPx = pr.heightPx,
+                            zoomScale = currentZoom,
+                            maxRightPx = imgMaxRight,
+                            maxBottomPx = imgMaxBottom
+                        )
+                        drawRectF.set(seamless[0], seamless[1], seamless[2], seamless[3])
                         native.drawBitmap(prev.bitmap, null, drawRectF, bitmapPaint)
                     }
                     for (cur in activeRoiSubTiles) {
@@ -2834,9 +3050,16 @@ private fun ZoomableImagePage(
                             boxW = w,
                             boxH = h
                         )
-                        val snapped = snapRoiTileBounds(cr.leftPx, cr.topPx, cr.widthPx, cr.heightPx)
-                        drawRectF.set(snapped[0], snapped[1], snapped[2], snapped[3])
-                        native.drawRect(drawRectF, roiBackdropPaint)
+                        val seamless = computeSeamlessTileDrawRect(
+                            leftPx = cr.leftPx,
+                            topPx = cr.topPx,
+                            widthPx = cr.widthPx,
+                            heightPx = cr.heightPx,
+                            zoomScale = currentZoom,
+                            maxRightPx = imgMaxRight,
+                            maxBottomPx = imgMaxBottom
+                        )
+                        drawRectF.set(seamless[0], seamless[1], seamless[2], seamless[3])
                         native.drawBitmap(cur.bitmap, null, drawRectF, bitmapPaint)
                     }
                 }
@@ -2853,6 +3076,22 @@ private fun ZoomableImagePage(
         }
         }
     }
+}
+
+internal fun computeSeamlessTileDrawRect(
+    leftPx: Float,
+    topPx: Float,
+    widthPx: Float,
+    heightPx: Float,
+    zoomScale: Float,
+    maxRightPx: Float,
+    maxBottomPx: Float
+): FloatArray {
+    // 按当前放大倍率反比计算 0.65 物理屏幕像素的内缝覆盖量，杜绝 8x~16x 放大后整像素取整误差被放大成黑/白缝
+    val bleed = 0.65f / zoomScale.coerceAtLeast(1f)
+    val right = (leftPx + widthPx + bleed).coerceAtMost(maxRightPx).coerceAtLeast(leftPx + 0.5f)
+    val bottom = (topPx + heightPx + bleed).coerceAtMost(maxBottomPx).coerceAtLeast(topPx + 0.5f)
+    return floatArrayOf(leftPx, topPx, right, bottom)
 }
 
 internal fun snapRoiTileBounds(

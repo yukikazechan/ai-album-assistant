@@ -33,6 +33,8 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -507,7 +509,7 @@ fun SearchScreen(
                 // ITEMS: Results
                 if (uiState.results.isNotEmpty()) {
                     if (uiState.enableSearchPoster && preferPosterForResults && !hasSelection) {
-                        // Search Results Poster View (仅当用户主动切画报浏览筛选结果时)
+                        // Search Results Poster View (线性顺序浏览，彻底杜绝首尾回绕触发 1→30→31 异常分页)
                          item(span = { GridItemSpan(maxLineSpan) }) {
                                 PosterSlideshow(
                                 images = posterResults,
@@ -518,7 +520,10 @@ fun SearchScreen(
                                 viewerBackground = uiState.viewerBackground,
                                 slideshowInterval = uiState.slideshowInterval,
                                 autoPlay = uiState.enableSlideshow,
-                                isInfinite = true, // Loop for search results
+                                isInfinite = false,
+                                totalCountHint = if (!shouldFilterPosterNsfw) uiState.total.coerceAtLeast(posterResults.size) else null,
+                                hasMoreHint = uiState.results.size < uiState.total,
+                                resetKey = "${uiState.query}|${uiState.selectedTags.sorted().joinToString(",")}|${uiState.filterMode.name}",
                                 alistUrl = uiState.alistUrl,
                                 alistToken = uiState.alistToken,
                                 resolvedAlistMedia = uiState.resolvedAlistMedia,
@@ -529,8 +534,8 @@ fun SearchScreen(
                                     onNavigateToViewer(image)
                                 },
                                 onPageChanged = { page ->
-                                    // Trigger load more near end
-                                    if (page >= posterResults.size - 5) {
+                                    // 提前 15 张静默预加载下一页，高速连续滑览不断档
+                                    if (uiState.results.size < uiState.total && page >= posterResults.size - 15) {
                                         viewModel.loadMore()
                                     }
                                 }
@@ -1013,6 +1018,9 @@ private fun PosterSlideshow(
     autoPlay: Boolean = true,
     isInfinite: Boolean = true,
     isRandomDeck: Boolean = false,
+    totalCountHint: Int? = null,
+    hasMoreHint: Boolean = false,
+    resetKey: Any? = null,
     posterIncludeAlist: Boolean = false,
     alistUrl: String,
     alistToken: String,
@@ -1041,6 +1049,16 @@ private fun PosterSlideshow(
     // 锚定当前展示图片路径：即使列表因加载更多或筛选变更长度，依然自动锁在当前图片不跳页
     var anchoredPath by remember { mutableStateOf<String?>(null) }
 
+    // 新搜索条件生效时自动复位到第 1 张，避免停留在上一次搜索的页码
+    var lastResetKey by remember { mutableStateOf(resetKey) }
+    androidx.compose.runtime.LaunchedEffect(resetKey) {
+        if (resetKey != lastResetKey) {
+            lastResetKey = resetKey
+            anchoredPath = null
+            pagerState.scrollToPage(initialPage.coerceIn(0, (pageCount - 1).coerceAtLeast(0)))
+        }
+    }
+
     androidx.compose.runtime.LaunchedEffect(images) {
         val targetPath = anchoredPath ?: return@LaunchedEffect
         val targetIdx = images.indexOfFirst { it.path == targetPath }
@@ -1061,12 +1079,16 @@ private fun PosterSlideshow(
     // Auto-play logic
     val isDragged by pagerState.interactionSource.collectIsDraggedAsState()
     
-    androidx.compose.runtime.LaunchedEffect(isDragged, autoPlay) {
+    androidx.compose.runtime.LaunchedEffect(isDragged, autoPlay, hasMoreHint) {
         if (!isDragged && autoPlay) {
             while (true) {
                 kotlinx.coroutines.delay(slideshowInterval)
                 try {
                     if (pageCount > 1) {
+                        if (!effectiveInfinite && hasMoreHint && pagerState.currentPage >= pageCount - 1) {
+                            // 还有后续页正在加载时暂不回跳第 1 张，等待下一页追加后顺滑继续
+                            continue
+                        }
                         val nextPage = if (effectiveInfinite) {
                             pagerState.currentPage + 1
                         } else {
@@ -1163,6 +1185,17 @@ private fun PosterSlideshow(
     }
     
     val currentRealIndex = if (effectiveInfinite) pagerState.currentPage % images.size else pagerState.currentPage
+    val displayTotalCount = (totalCountHint ?: images.size).coerceAtLeast(images.size)
+    val totalCountSuffix = if (totalCountHint == null && hasMoreHint) "+" else ""
+    val posterFlingBehavior = PagerDefaults.flingBehavior(
+        state = pagerState,
+        pagerSnapDistance = PagerSnapDistance.atMost(4),
+        snapPositionalThreshold = 0.22f,
+        snapAnimationSpec = androidx.compose.animation.core.spring(
+            dampingRatio = 0.88f,
+            stiffness = 480f
+        )
+    )
 
     Column(
         modifier = Modifier
@@ -1173,19 +1206,23 @@ private fun PosterSlideshow(
         HorizontalPager(
             state = pagerState,
             userScrollEnabled = images.size > 1,
-            pageSpacing = 14.dp,
-            contentPadding = PaddingValues(horizontal = 16.dp),
+            beyondBoundsPageCount = 2,
+            pageSpacing = 12.dp,
+            contentPadding = PaddingValues(horizontal = 24.dp),
+            flingBehavior = posterFlingBehavior,
             verticalAlignment = Alignment.CenterVertically
         ) { page ->
             val index = if (effectiveInfinite) page % images.size else page
             val image = images.getOrNull(index)
-            val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction).absoluteValue.coerceIn(0f, 1f)
-            val cardScale = 1f - (pageOffset * 0.06f)
-            val cardAlpha = 1f - (pageOffset * 0.24f)
 
             if (image != null) {
                 Box(
                     modifier = Modifier.graphicsLayer {
+                        val pageOffset = ((pagerState.currentPage - page) + pagerState.currentPageOffsetFraction)
+                            .absoluteValue
+                            .coerceIn(0f, 1.25f)
+                        val cardScale = 1f - (pageOffset * 0.065f)
+                        val cardAlpha = (1f - (pageOffset * 0.22f)).coerceIn(0.62f, 1f)
                         scaleX = cardScale
                         scaleY = cardScale
                         alpha = cardAlpha
@@ -1195,9 +1232,9 @@ private fun PosterSlideshow(
                     PosterCard(
                         image = image,
                         indexLabel = if (isRandomDeck) {
-                            if (isEnPoster) "Random ${index + 1}/${images.size}" else "随机画报 ${index + 1}/${images.size}"
+                            if (isEnPoster) "Random ${index + 1}/$displayTotalCount" else "随机画报 ${index + 1}/$displayTotalCount"
                         } else {
-                            "${index + 1} / ${images.size}"
+                            "${index + 1} / $displayTotalCount$totalCountSuffix"
                         },
                         cardHeight = cardHeight,
                         blurNsfw = blurNsfw,
@@ -1233,10 +1270,10 @@ private fun PosterSlideshow(
                 ) {
                     Text(
                         text = if (isRandomDeck) {
-                            if (isEnDeck) "Random ${currentRealIndex + 1}/${images.size}"
-                            else "随机 ${currentRealIndex + 1}/${images.size}"
+                            if (isEnDeck) "Random ${currentRealIndex + 1}/$displayTotalCount"
+                            else "随机 ${currentRealIndex + 1}/$displayTotalCount"
                         } else {
-                            "${currentRealIndex + 1} / ${images.size}"
+                            "${currentRealIndex + 1} / $displayTotalCount$totalCountSuffix"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Medium,

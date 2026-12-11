@@ -29,15 +29,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CloudSync
-import androidx.compose.material.icons.filled.Collections
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Storage
@@ -64,6 +62,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.positionChanged
@@ -88,13 +87,13 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * 场景感知快捷动作：根据当前所在主页面（相册 / 搜索 / 任务 / 设置）展示并执行对应功能
+ * 场景感知快捷动作：每个主页面只保留高频实用动作，杜绝凑数
  */
 enum class QuickScenarioAction {
     // 相册页专属
     GALLERY_PHOTOS_STREAM,
     GALLERY_FOLDERS_VIEW,
-    GALLERY_REFRESH,
+    GALLERY_TOGGLE_YEAR_VIEW,
     GALLERY_OPEN_MENU,
 
     // 搜索页专属
@@ -104,11 +103,9 @@ enum class QuickScenarioAction {
     SEARCH_TOGGLE_ALIST,
     SEARCH_TOGGLE_NSFW,
 
-    // 全局与页面跳转
+    // 全局核心工具
     OPEN_AI_ASSISTANT,
     OPEN_PRIVACY_VAULT,
-    GOTO_GALLERY,
-    GOTO_SEARCH,
 
     // 设置与任务直达分区
     SETTINGS_SOURCE,
@@ -118,230 +115,224 @@ enum class QuickScenarioAction {
     SETTINGS_STORAGE
 }
 
-private data class QuickScenarioTileSpec(
+private data class QuickHeroSpec(
     val action: QuickScenarioAction,
     val icon: ImageVector,
     val labelZh: String,
     val labelEn: String,
     val subZh: String,
     val subEn: String,
-    val isPrimaryTone: Boolean = false
+    val isAccent: Boolean = false
 )
 
-private fun quickTilesForTab(tabIndex: Int): List<QuickScenarioTileSpec> = when (tabIndex) {
-    // 0: 相册专属功能
-    0 -> listOf(
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.GALLERY_PHOTOS_STREAM,
-            icon = Icons.Default.PhotoLibrary,
-            labelZh = "照片流",
-            labelEn = "Photos",
-            subZh = "原目录切时间轴",
-            subEn = "Stay in folder",
-            isPrimaryTone = true
+private data class QuickChipSpec(
+    val action: QuickScenarioAction,
+    val icon: ImageVector,
+    val labelZh: String,
+    val labelEn: String
+)
+
+private data class QuickTabDeckSpec(
+    val heroes: List<QuickHeroSpec>,
+    val chips: List<QuickChipSpec>
+)
+
+/**
+ * 方向感知的非对称展开/收起决策：
+ * - 已展开时下拉：仅需下滑 >= 20dp（或轻甩 >= 140dp/s）即可干脆收起，绝不弹回；
+ * - 未展开时上拉：上滑 >= 24dp（或轻甩 <= -200dp/s）即可顺滑展开。
+ */
+internal fun resolveDeckReleaseOpenState(
+    startedOpen: Boolean,
+    totalDyPx: Float,
+    velocityYPxPerSec: Float,
+    progressNow: Float,
+    openTriggerPx: Float,
+    dismissTriggerPx: Float,
+    openFlingVelPx: Float,
+    closeFlingVelPx: Float
+): Boolean {
+    return if (startedOpen) {
+        when {
+            velocityYPxPerSec >= closeFlingVelPx -> false
+            velocityYPxPerSec <= -openFlingVelPx -> true
+            totalDyPx >= dismissTriggerPx -> false
+            else -> progressNow > 0.86f
+        }
+    } else {
+        when {
+            velocityYPxPerSec <= -openFlingVelPx -> true
+            velocityYPxPerSec >= closeFlingVelPx -> false
+            -totalDyPx >= openTriggerPx -> true
+            else -> progressNow >= 0.16f
+        }
+    }
+}
+
+private fun quickDeckForTab(tabIndex: Int): QuickTabDeckSpec = when (tabIndex) {
+    // 0: 相册 — 2 主操作 + 3 精选高频工具（无凑数）
+    0 -> QuickTabDeckSpec(
+        heroes = listOf(
+            QuickHeroSpec(
+                action = QuickScenarioAction.GALLERY_PHOTOS_STREAM,
+                icon = Icons.Default.PhotoLibrary,
+                labelZh = "照片流",
+                labelEn = "Photos",
+                subZh = "原位切时间轴",
+                subEn = "Stay in folder",
+                isAccent = true
+            ),
+            QuickHeroSpec(
+                action = QuickScenarioAction.GALLERY_FOLDERS_VIEW,
+                icon = Icons.Default.FolderOpen,
+                labelZh = "文件夹",
+                labelEn = "Folders",
+                subZh = "原位切目录",
+                subEn = "Folder view"
+            )
         ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.GALLERY_FOLDERS_VIEW,
-            icon = Icons.Default.FolderOpen,
-            labelZh = "文件夹",
-            labelEn = "Folders",
-            subZh = "原目录切宫格",
-            subEn = "Folder grid",
-            isPrimaryTone = true
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.GALLERY_REFRESH,
-            icon = Icons.Default.Refresh,
-            labelZh = "刷新目录",
-            labelEn = "Refresh",
-            subZh = "重新扫描当前页",
-            subEn = "Rescan view"
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.GALLERY_OPEN_MENU,
-            icon = Icons.Default.Tune,
-            labelZh = "视图与排序",
-            labelEn = "View & Sort",
-            subZh = "列数 / 排序面板",
-            subEn = "Layout options"
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.OPEN_PRIVACY_VAULT,
-            icon = Icons.Default.Lock,
-            labelZh = "隐私空间",
-            labelEn = "Vault",
-            subZh = "加密私密图库",
-            subEn = "Locked media"
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.OPEN_AI_ASSISTANT,
-            icon = Icons.Default.AutoAwesome,
-            labelZh = "AI 助手",
-            labelEn = "Assistant",
-            subZh = "自然语言整理",
-            subEn = "Smart organize"
+        chips = listOf(
+            QuickChipSpec(
+                action = QuickScenarioAction.GALLERY_TOGGLE_YEAR_VIEW,
+                icon = Icons.Default.DateRange,
+                labelZh = "年度视图",
+                labelEn = "Year View"
+            ),
+            QuickChipSpec(
+                action = QuickScenarioAction.GALLERY_OPEN_MENU,
+                icon = Icons.Default.Tune,
+                labelZh = "视图排序",
+                labelEn = "Sort"
+            ),
+            QuickChipSpec(
+                action = QuickScenarioAction.OPEN_PRIVACY_VAULT,
+                icon = Icons.Default.Lock,
+                labelZh = "隐私空间",
+                labelEn = "Vault"
+            )
         )
     )
 
-    // 1: 搜索专属功能
-    1 -> listOf(
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SEARCH_OPEN_BAR,
-            icon = Icons.Default.Search,
-            labelZh = "关键词搜索",
-            labelEn = "Search Bar",
-            subZh = "展开输入与筛选",
-            subEn = "Type & filter",
-            isPrimaryTone = true
+    // 1: 搜索 — 2 主操作 + 3 精选筛选项
+    1 -> QuickTabDeckSpec(
+        heroes = listOf(
+            QuickHeroSpec(
+                action = QuickScenarioAction.SEARCH_OPEN_BAR,
+                icon = Icons.Default.Search,
+                labelZh = "关键词搜索",
+                labelEn = "Search",
+                subZh = "展开筛选栏",
+                subEn = "Type & filter",
+                isAccent = true
+            ),
+            QuickHeroSpec(
+                action = QuickScenarioAction.SEARCH_SHUFFLE,
+                icon = Icons.Default.Shuffle,
+                labelZh = "换一批画报",
+                labelEn = "Shuffle",
+                subZh = "随机漫游",
+                subEn = "Fresh picks"
+            )
         ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SEARCH_SHUFFLE,
-            icon = Icons.Default.Shuffle,
-            labelZh = "换一批画报",
-            labelEn = "Shuffle",
-            subZh = "随机漫游推荐",
-            subEn = "Fresh picks",
-            isPrimaryTone = true
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SEARCH_ALL_TAGS,
-            icon = Icons.AutoMirrored.Filled.Label,
-            labelZh = "全部标签",
-            labelEn = "All Tags",
-            subZh = "按 AI 标签速筛",
-            subEn = "Browse tags"
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SEARCH_TOGGLE_ALIST,
-            icon = Icons.Default.CloudSync,
-            labelZh = "切换图源",
-            labelEn = "Local / Cloud",
-            subZh = "本机 ↔ 含 AList",
-            subEn = "Toggle AList"
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SEARCH_TOGGLE_NSFW,
-            icon = Icons.Default.Visibility,
-            labelZh = "敏感显示",
-            labelEn = "NSFW Blur",
-            subZh = "一键切模糊防护",
-            subEn = "Toggle filter"
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.OPEN_AI_ASSISTANT,
-            icon = Icons.Default.AutoAwesome,
-            labelZh = "AI 语义找图",
-            labelEn = "AI Find",
-            subZh = "对话式检索图库",
-            subEn = "Ask assistant"
+        chips = listOf(
+            QuickChipSpec(
+                action = QuickScenarioAction.SEARCH_ALL_TAGS,
+                icon = Icons.AutoMirrored.Filled.Label,
+                labelZh = "全部标签",
+                labelEn = "Tags"
+            ),
+            QuickChipSpec(
+                action = QuickScenarioAction.SEARCH_TOGGLE_ALIST,
+                icon = Icons.Default.CloudSync,
+                labelZh = "本机/网盘",
+                labelEn = "Source"
+            ),
+            QuickChipSpec(
+                action = QuickScenarioAction.SEARCH_TOGGLE_NSFW,
+                icon = Icons.Default.Visibility,
+                labelZh = "敏感防护",
+                labelEn = "NSFW"
+            )
         )
     )
 
-    // 2: 任务专属功能
-    2 -> listOf(
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.OPEN_AI_ASSISTANT,
-            icon = Icons.Default.AutoAwesome,
-            labelZh = "AI 整理计划",
-            labelEn = "AI Planner",
-            subZh = "对话批量归档",
-            subEn = "Batch organize",
-            isPrimaryTone = true
+    // 2: 任务 — 2 主操作 + 2 精选模型入口（不塞凑数回跳）
+    2 -> QuickTabDeckSpec(
+        heroes = listOf(
+            QuickHeroSpec(
+                action = QuickScenarioAction.OPEN_AI_ASSISTANT,
+                icon = Icons.Default.AutoAwesome,
+                labelZh = "AI 相册助手",
+                labelEn = "AI Assistant",
+                subZh = "对话批量整理",
+                subEn = "Smart organize",
+                isAccent = true
+            ),
+            QuickHeroSpec(
+                action = QuickScenarioAction.SETTINGS_STORAGE,
+                icon = Icons.Default.CloudSync,
+                labelZh = "云同步策略",
+                labelEn = "Cloud Sync",
+                subZh = "AList 自动备份",
+                subEn = "AList policy"
+            )
         ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SETTINGS_STORAGE,
-            icon = Icons.Default.CloudSync,
-            labelZh = "云同步配置",
-            labelEn = "Cloud Sync",
-            subZh = "AList 自动备份",
-            subEn = "AList policy",
-            isPrimaryTone = true
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SETTINGS_AI_CLOUD,
-            icon = Icons.Default.Hub,
-            labelZh = "云端模型",
-            labelEn = "Cloud AI",
-            subZh = "接口与并发策略",
-            subEn = "API profiles"
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SETTINGS_MODEL_STORE,
-            icon = Icons.Default.Download,
-            labelZh = "离线模型库",
-            labelEn = "Model Store",
-            subZh = "ONNX / MNN 权重",
-            subEn = "Local weights"
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.GOTO_GALLERY,
-            icon = Icons.Default.Collections,
-            labelZh = "回到相册",
-            labelEn = "Gallery",
-            subZh = "查看识别成果",
-            subEn = "Browse albums"
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.GOTO_SEARCH,
-            icon = Icons.Default.Search,
-            labelZh = "标签检视",
-            labelEn = "Search",
-            subZh = "按结果快速复查",
-            subEn = "Verify tags"
+        chips = listOf(
+            QuickChipSpec(
+                action = QuickScenarioAction.SETTINGS_AI_CLOUD,
+                icon = Icons.Default.Hub,
+                labelZh = "云端模型",
+                labelEn = "Cloud AI"
+            ),
+            QuickChipSpec(
+                action = QuickScenarioAction.SETTINGS_MODEL_STORE,
+                icon = Icons.Default.Download,
+                labelZh = "离线模型库",
+                labelEn = "Local Models"
+            )
         )
     )
 
-    // 3: 设置专属功能
-    else -> listOf(
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SETTINGS_SOURCE,
-            icon = Icons.Default.FolderOpen,
-            labelZh = "图源与网盘",
-            labelEn = "Sources",
-            subZh = "本地目录与 AList",
-            subEn = "Local & AList",
-            isPrimaryTone = true
+    // 3: 设置 — 2 主分区 + 3 精选高频入口
+    else -> QuickTabDeckSpec(
+        heroes = listOf(
+            QuickHeroSpec(
+                action = QuickScenarioAction.SETTINGS_SOURCE,
+                icon = Icons.Default.FolderOpen,
+                labelZh = "图源与网盘",
+                labelEn = "Sources",
+                subZh = "本地与 AList",
+                subEn = "Local & AList",
+                isAccent = true
+            ),
+            QuickHeroSpec(
+                action = QuickScenarioAction.SETTINGS_AI_CLOUD,
+                icon = Icons.Default.Hub,
+                labelZh = "AI 识别引擎",
+                labelEn = "AI Engine",
+                subZh = "云端与分流",
+                subEn = "Cloud & route"
+            )
         ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SETTINGS_AI_CLOUD,
-            icon = Icons.Default.Hub,
-            labelZh = "云端 AI",
-            labelEn = "Cloud AI",
-            subZh = "大模型配置组",
-            subEn = "LLM endpoints",
-            isPrimaryTone = true
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SETTINGS_AI_TWO_STAGE,
-            icon = Icons.Default.Memory,
-            labelZh = "两步分流",
-            labelEn = "Two-Stage",
-            subZh = "极速决策与混跑",
-            subEn = "Hybrid routing"
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SETTINGS_MODEL_STORE,
-            icon = Icons.Default.Download,
-            labelZh = "模型商店",
-            labelEn = "Models",
-            subZh = "端侧视觉下载",
-            subEn = "ONNX & MNN"
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.SETTINGS_STORAGE,
-            icon = Icons.Default.Storage,
-            labelZh = "存储与备份",
-            labelEn = "Storage",
-            subZh = "体检与脱敏导出",
-            subEn = "Backup & trim"
-        ),
-        QuickScenarioTileSpec(
-            action = QuickScenarioAction.OPEN_PRIVACY_VAULT,
-            icon = Icons.Default.Lock,
-            labelZh = "隐私空间",
-            labelEn = "Vault",
-            subZh = "进入加密图库",
-            subEn = "Locked media"
+        chips = listOf(
+            QuickChipSpec(
+                action = QuickScenarioAction.SETTINGS_MODEL_STORE,
+                icon = Icons.Default.Download,
+                labelZh = "模型商店",
+                labelEn = "Models"
+            ),
+            QuickChipSpec(
+                action = QuickScenarioAction.SETTINGS_STORAGE,
+                icon = Icons.Default.Storage,
+                labelZh = "存储备份",
+                labelEn = "Storage"
+            ),
+            QuickChipSpec(
+                action = QuickScenarioAction.OPEN_PRIVACY_VAULT,
+                icon = Icons.Default.Lock,
+                labelZh = "隐私空间",
+                labelEn = "Vault"
+            )
         )
     )
 }
@@ -419,9 +410,13 @@ fun FloatingGestureShortcutBar(
     var liveFoldDownY by remember { mutableFloatStateOf(0f) }
 
     val slopPx = with(density) { 4.dp.toPx() }
-    val deckFullDragPx = with(density) { 170.dp.toPx() }
-    val downFoldTriggerPx = with(density) { 28.dp.toPx() }
-    val vertFlingVelPx = with(density) { 360.dp.toPx() }
+    val deckFullDragPx = with(density) { 145.dp.toPx() }
+    val deckOpenTriggerPx = with(density) { 24.dp.toPx() }
+    val deckDismissTriggerPx = with(density) { 20.dp.toPx() }
+    val downFoldTriggerPx = with(density) { 20.dp.toPx() }
+    val openFlingVelPx = with(density) { 200.dp.toPx() }
+    val closeFlingVelPx = with(density) { 140.dp.toPx() }
+    val foldFlingVelPx = with(density) { 180.dp.toPx() }
     val logCPx = with(density) { 20.dp.toPx() }
     val logDPx = with(density) { 72.dp.toPx() }
 
@@ -610,14 +605,19 @@ fun FloatingGestureShortcutBar(
                                         GestureMotionPhysics.LockedAxis.VERTICAL -> {
                                             if (verticalMode == -1) {
                                                 val progressNow = (deckBaseProgress + (-totalDy / deckFullDragPx)).coerceIn(0f, 1f)
-                                                val shouldOpen = when {
-                                                    velocity.y <= -vertFlingVelPx -> true
-                                                    velocity.y >= vertFlingVelPx -> false
-                                                    else -> progressNow >= 0.28f
-                                                }
+                                                val shouldOpen = resolveDeckReleaseOpenState(
+                                                    startedOpen = deckBaseProgress >= 0.5f,
+                                                    totalDyPx = totalDy,
+                                                    velocityYPxPerSec = velocity.y,
+                                                    progressNow = progressNow,
+                                                    openTriggerPx = deckOpenTriggerPx,
+                                                    dismissTriggerPx = deckDismissTriggerPx,
+                                                    openFlingVelPx = openFlingVelPx,
+                                                    closeFlingVelPx = closeFlingVelPx
+                                                )
                                                 currentOnDeckEnd(shouldOpen, -velocity.y / deckFullDragPx)
                                             } else {
-                                                val shouldFold = totalDy >= downFoldTriggerPx || velocity.y >= vertFlingVelPx
+                                                val shouldFold = totalDy >= downFoldTriggerPx || velocity.y >= foldFlingVelPx
                                                 val snapY = lastFoldY
                                                 isDraggingFoldDown = false
                                                 if (shouldFold) {
@@ -901,43 +901,27 @@ fun QuickScenarioDeckOverlay(
     val tabLabels = remember(strings) {
         listOf(strings.navGallery, strings.navSearch, strings.navTasks, strings.navSettings)
     }
-    val allTabRows = remember {
-        (0..3).map { tabIdx -> quickTilesForTab(tabIdx).chunked(3) }
+    val allTabDecks = remember {
+        (0..3).map { tabIdx -> quickDeckForTab(tabIdx) }
     }
 
-    val slideDistancePx = with(density) { 280.dp.toPx() }
-    val dismissDragSpanPx = with(density) { 180.dp.toPx() }
-    val slopPx = with(density) { 5.dp.toPx() }
-    val dismissVelPx = with(density) { 360.dp.toPx() }
+    val slideDistancePx = with(density) { 220.dp.toPx() }
+    val dismissDragSpanPx = with(density) { 140.dp.toPx() }
+    val slopPx = with(density) { 6.dp.toPx() }
+    val openTriggerPx = with(density) { 24.dp.toPx() }
+    val dismissTriggerPx = with(density) { 20.dp.toPx() }
+    val openFlingVelPx = with(density) { 200.dp.toPx() }
+    val closeFlingVelPx = with(density) { 140.dp.toPx() }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .graphicsLayer {
-                alpha = revealProgressProvider().coerceIn(0f, 1f)
-            }
-            .background(colorScheme.scrim.copy(alpha = if (isDarkCanvas) 0.46f else 0.28f))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss
-            )
-    ) {
-        Surface(
+    Box(modifier = Modifier.fillMaxSize()) {
+        // 独立兄弟遮罩层：仅接收面板外部的轻点或任意下拉手势，绝不误触面板内切换胶囊
+        Box(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .padding(bottom = stableNavBottomDp + 82.dp)
-                .padding(horizontal = 14.dp)
+                .fillMaxSize()
                 .graphicsLayer {
-                    val p = revealProgressProvider().coerceIn(0f, 1.04f)
-                    val clampedP = p.coerceIn(0f, 1f)
-                    translationY = (1f - clampedP) * slideDistancePx - ((p - 1f).coerceAtLeast(0f) * 28f)
-                    val s = 0.94f + 0.06f * clampedP
-                    scaleX = s
-                    scaleY = s
-                    alpha = (clampedP * 1.45f).coerceIn(0f, 1f)
+                    alpha = revealProgressProvider().coerceIn(0f, 1f)
                 }
+                .background(colorScheme.scrim.copy(alpha = if (isDarkCanvas) 0.44f else 0.24f))
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -946,9 +930,7 @@ fun QuickScenarioDeckOverlay(
                         var totalDx = 0f
                         var totalDy = 0f
                         var locked = GestureMotionPhysics.LockedAxis.NONE
-                        var deckStartProgress = 1f
-                        val widthPx = size.width.toFloat().coerceAtLeast(1f)
-
+                        var startProgress = 1f
                         try {
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -961,13 +943,93 @@ fun QuickScenarioDeckOverlay(
                                     tracker.addPosition(change.uptimeMillis, change.position)
                                     if (locked == GestureMotionPhysics.LockedAxis.NONE) {
                                         locked = GestureMotionPhysics.resolveAxisLock(totalDx, totalDy, slopPx)
+                                        if (locked == GestureMotionPhysics.LockedAxis.VERTICAL) {
+                                            startProgress = revealProgressProvider().coerceIn(0f, 1f)
+                                            currentOnDeckStart()
+                                            val nextP = (startProgress - totalDy / dismissDragSpanPx).coerceIn(0f, 1.04f)
+                                            currentOnDeckProgress(nextP)
+                                        }
+                                    } else if (locked == GestureMotionPhysics.LockedAxis.VERTICAL) {
+                                        change.consume()
+                                        val nextP = (startProgress - totalDy / dismissDragSpanPx).coerceIn(0f, 1.04f)
+                                        currentOnDeckProgress(nextP)
+                                    }
+                                }
+                            }
+                        } finally {
+                            val vel = tracker.calculateVelocity()
+                            when (locked) {
+                                GestureMotionPhysics.LockedAxis.NONE -> onDismiss()
+                                GestureMotionPhysics.LockedAxis.VERTICAL -> {
+                                    val progressNow = (startProgress - totalDy / dismissDragSpanPx).coerceIn(0f, 1f)
+                                    val stayOpen = resolveDeckReleaseOpenState(
+                                        startedOpen = startProgress >= 0.5f,
+                                        totalDyPx = totalDy,
+                                        velocityYPxPerSec = vel.y,
+                                        progressNow = progressNow,
+                                        openTriggerPx = openTriggerPx,
+                                        dismissTriggerPx = dismissTriggerPx,
+                                        openFlingVelPx = openFlingVelPx,
+                                        closeFlingVelPx = closeFlingVelPx
+                                    )
+                                    currentOnDeckEnd(stayOpen, -vel.y / dismissDragSpanPx)
+                                }
+                                GestureMotionPhysics.LockedAxis.HORIZONTAL -> Unit
+                            }
+                        }
+                    }
+                }
+        )
+
+        Surface(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(bottom = stableNavBottomDp + 82.dp)
+                .padding(horizontal = 14.dp)
+                .graphicsLayer {
+                    val p = revealProgressProvider().coerceIn(0f, 1.04f)
+                    val clampedP = p.coerceIn(0f, 1f)
+                    translationY = (1f - clampedP) * slideDistancePx - ((p - 1f).coerceAtLeast(0f) * 24f)
+                    val s = 0.95f + 0.05f * clampedP
+                    scaleX = s
+                    scaleY = s
+                    alpha = (clampedP * 1.45f).coerceIn(0f, 1f)
+                }
+                // 在 PointerEventPass.Initial 识别超出 slop 的拖拽：轻点 100% 放行子按钮，轻下拉/横滑即时接管不被卡片拦截！
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        val tracker = VelocityTracker()
+                        tracker.addPosition(down.uptimeMillis, down.position)
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var locked = GestureMotionPhysics.LockedAxis.NONE
+                        var deckStartProgress = 1f
+                        val widthPx = size.width.toFloat().coerceAtLeast(1f)
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) break
+                                if (change.positionChanged()) {
+                                    val delta = change.positionChange()
+                                    totalDx += delta.x
+                                    totalDy += delta.y
+                                    tracker.addPosition(change.uptimeMillis, change.position)
+                                    if (locked == GestureMotionPhysics.LockedAxis.NONE) {
+                                        locked = GestureMotionPhysics.resolveAxisLock(totalDx, totalDy, slopPx)
                                         if (locked == GestureMotionPhysics.LockedAxis.HORIZONTAL) {
+                                            change.consume()
                                             currentOnHorizStart()
-                                            // 面板内遵循自然页面手势：手指向左拖（dx < 0）进入下一页（deltaPages > 0）
                                             currentOnHorizDelta(-totalDx / widthPx)
                                         } else if (locked == GestureMotionPhysics.LockedAxis.VERTICAL) {
+                                            change.consume()
                                             deckStartProgress = revealProgressProvider().coerceIn(0f, 1f)
                                             currentOnDeckStart()
+                                            val nextP = (deckStartProgress - totalDy / dismissDragSpanPx).coerceIn(0f, 1.04f)
+                                            currentOnDeckProgress(nextP)
                                         }
                                     } else {
                                         when (locked) {
@@ -993,11 +1055,16 @@ fun QuickScenarioDeckOverlay(
                                 }
                                 GestureMotionPhysics.LockedAxis.VERTICAL -> {
                                     val progressNow = (deckStartProgress - totalDy / dismissDragSpanPx).coerceIn(0f, 1f)
-                                    val stayOpen = when {
-                                        vel.y >= dismissVelPx -> false
-                                        vel.y <= -dismissVelPx -> true
-                                        else -> progressNow >= 0.70f
-                                    }
+                                    val stayOpen = resolveDeckReleaseOpenState(
+                                        startedOpen = deckStartProgress >= 0.5f,
+                                        totalDyPx = totalDy,
+                                        velocityYPxPerSec = vel.y,
+                                        progressNow = progressNow,
+                                        openTriggerPx = openTriggerPx,
+                                        dismissTriggerPx = dismissTriggerPx,
+                                        openFlingVelPx = openFlingVelPx,
+                                        closeFlingVelPx = closeFlingVelPx
+                                    )
                                     currentOnDeckEnd(stayOpen, -vel.y / dismissDragSpanPx)
                                 }
                                 GestureMotionPhysics.LockedAxis.NONE -> Unit
@@ -1010,7 +1077,7 @@ fun QuickScenarioDeckOverlay(
                     indication = null,
                     onClick = {}
                 ),
-            shape = RoundedCornerShape(26.dp),
+            shape = RoundedCornerShape(28.dp),
             color = if (isDarkCanvas) {
                 colorScheme.surfaceContainerLow
             } else {
@@ -1020,64 +1087,36 @@ fun QuickScenarioDeckOverlay(
             shadowElevation = 10.dp,
             border = BorderStroke(
                 width = 0.85.dp,
-                color = colorScheme.outlineVariant.copy(alpha = 0.50f)
+                color = colorScheme.outlineVariant.copy(alpha = 0.48f)
             )
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 13.dp),
-                verticalArrangement = Arrangement.spacedBy(11.dp)
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // 顶部极简拖拽条 + 主题克制标题栏
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(34.dp)
-                            .height(3.5.dp)
-                            .clip(CircleShape)
-                            .background(colorScheme.onSurfaceVariant.copy(alpha = 0.28f))
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        val activeTitle = tabLabels.getOrElse(safeTab) { "" }
-                        Text(
-                            text = if (strings.isEnglish) "$activeTitle Shortcuts" else "${activeTitle}快捷操作",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = if (strings.isEnglish) "Swipe ◀▶ / ▼" else "左右切页 · 下滑收起",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
-                }
+                // 极简顶部抓手条
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .width(34.dp)
+                        .height(3.5.dp)
+                        .clip(CircleShape)
+                        .background(colorScheme.onSurfaceVariant.copy(alpha = 0.28f))
+                )
 
-                // 主题纯色四场景分段指示条（带 1:1 滑动胶囊，与主页面实时同步）
+                // 主题纯色四场景分段切换胶囊（1:1 实时同步主页面，兼任场景标题）
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = CircleShape,
                     color = colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(0.6.dp, colorScheme.outlineVariant.copy(alpha = 0.40f))
+                    border = BorderStroke(0.6.dp, colorScheme.outlineVariant.copy(alpha = 0.36f))
                 ) {
                     BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(32.dp)
+                            .height(34.dp)
                             .padding(3.dp)
                     ) {
                         val segWidthDp = maxWidth / 4f
@@ -1122,7 +1161,7 @@ fun QuickScenarioDeckOverlay(
                     }
                 }
 
-                // 1:1 实时横向过渡的 4 场景 2×3 卡片轨道（与主页面完全同步，零卡顿零跳变）
+                // 精炼两层编辑式命令面板（2 枚横向主操作卡 + 1 行高频精简胶囊，零冗余凑数）
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1130,7 +1169,7 @@ fun QuickScenarioDeckOverlay(
                 ) {
                     val viewportWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
                     Box(modifier = Modifier.fillMaxWidth()) {
-                        allTabRows.forEachIndexed { tabIdx, rows ->
+                        allTabDecks.forEachIndexed { tabIdx, deck ->
                             val isNearActive = abs(tabIdx - safeTab) <= 1
                             if (isNearActive) {
                                 Column(
@@ -1139,28 +1178,49 @@ fun QuickScenarioDeckOverlay(
                                         .graphicsLayer {
                                             val pageDelta = tabIdx.toFloat() - continuousPageProvider()
                                             translationX = pageDelta * viewportWidthPx
-                                            alpha = (1f - abs(pageDelta) * 0.75f).coerceIn(0f, 1f)
-                                            val s = 1f - abs(pageDelta).coerceIn(0f, 1f) * 0.04f
+                                            alpha = (1f - abs(pageDelta) * 0.78f).coerceIn(0f, 1f)
+                                            val s = 1f - abs(pageDelta).coerceIn(0f, 1f) * 0.035f
                                             scaleX = s
                                             scaleY = s
                                         },
                                     verticalArrangement = Arrangement.spacedBy(9.dp)
                                 ) {
-                                    rows.forEach { rowTiles ->
+                                    // Tier 1: 两枚横向主操作卡片
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(9.dp)
+                                    ) {
+                                        deck.heroes.forEach { hero ->
+                                            CompactHeroActionCard(
+                                                spec = hero,
+                                                isEnglish = strings.isEnglish,
+                                                isDarkCanvas = isDarkCanvas,
+                                                enabled = tabIdx == safeTab,
+                                                modifier = Modifier.weight(1f),
+                                                onClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    onSelectScenario(hero.action)
+                                                }
+                                            )
+                                        }
+                                    }
+
+                                    // Tier 2: 单行精炼工具胶囊条（2~3 枚真实高频功能）
+                                    if (deck.chips.isNotEmpty()) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(9.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            rowTiles.forEach { tile ->
-                                                ThemePureScenarioCard(
-                                                    spec = tile,
+                                            deck.chips.forEach { chip ->
+                                                CompactUtilityActionChip(
+                                                    spec = chip,
                                                     isEnglish = strings.isEnglish,
                                                     isDarkCanvas = isDarkCanvas,
                                                     enabled = tabIdx == safeTab,
                                                     modifier = Modifier.weight(1f),
                                                     onClick = {
                                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        onSelectScenario(tile.action)
+                                                        onSelectScenario(chip.action)
                                                     }
                                                 )
                                             }
@@ -1177,8 +1237,8 @@ fun QuickScenarioDeckOverlay(
 }
 
 @Composable
-private fun ThemePureScenarioCard(
-    spec: QuickScenarioTileSpec,
+private fun CompactHeroActionCard(
+    spec: QuickHeroSpec,
     isEnglish: Boolean,
     isDarkCanvas: Boolean,
     enabled: Boolean,
@@ -1186,17 +1246,23 @@ private fun ThemePureScenarioCard(
     onClick: () -> Unit
 ) {
     val colorScheme = MaterialTheme.colorScheme
-    val cardBg = if (isDarkCanvas) {
-        colorScheme.surfaceContainerHigh.copy(alpha = 0.68f)
+    val cardBg = if (spec.isAccent) {
+        colorScheme.primaryContainer.copy(alpha = if (isDarkCanvas) 0.32f else 0.44f)
     } else {
-        colorScheme.surfaceContainer.copy(alpha = 0.72f)
+        if (isDarkCanvas) colorScheme.surfaceContainerHigh.copy(alpha = 0.70f)
+        else colorScheme.surfaceContainer.copy(alpha = 0.80f)
     }
-    val iconContainerColor = if (spec.isPrimaryTone) {
+    val borderColor = if (spec.isAccent) {
+        colorScheme.primary.copy(alpha = if (isDarkCanvas) 0.34f else 0.24f)
+    } else {
+        colorScheme.outlineVariant.copy(alpha = if (isDarkCanvas) 0.38f else 0.45f)
+    }
+    val badgeBg = if (spec.isAccent) {
         colorScheme.primaryContainer
     } else {
         colorScheme.surfaceContainerHighest
     }
-    val iconTintColor = if (spec.isPrimaryTone) {
+    val badgeTint = if (spec.isAccent) {
         colorScheme.onPrimaryContainer
     } else {
         colorScheme.primary
@@ -1205,48 +1271,104 @@ private fun ThemePureScenarioCard(
     Surface(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier,
+        modifier = modifier.height(62.dp),
         shape = RoundedCornerShape(18.dp),
         color = cardBg,
-        border = BorderStroke(
-            width = 0.75.dp,
-            color = colorScheme.outlineVariant.copy(alpha = if (isDarkCanvas) 0.40f else 0.48f)
-        )
+        border = BorderStroke(0.75.dp, borderColor)
     ) {
-        Column(
+        Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 11.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(5.dp)
+                .fillMaxSize()
+                .padding(horizontal = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Box(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(iconContainerColor),
+                    .background(badgeBg),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = spec.icon,
                     contentDescription = if (isEnglish) spec.labelEn else spec.labelZh,
-                    tint = iconTintColor,
+                    tint = badgeTint,
                     modifier = Modifier.size(19.dp)
                 )
             }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(1.dp)
+            ) {
+                Text(
+                    text = if (isEnglish) spec.labelEn else spec.labelZh,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colorScheme.onSurface,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (isEnglish) spec.subEn else spec.subZh,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactUtilityActionChip(
+    spec: QuickChipSpec,
+    isEnglish: Boolean,
+    isDarkCanvas: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val chipBg = if (isDarkCanvas) {
+        colorScheme.surfaceContainerHigh.copy(alpha = 0.56f)
+    } else {
+        colorScheme.surfaceContainerLow.copy(alpha = 0.92f)
+    }
+
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.height(40.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = chipBg,
+        border = BorderStroke(
+            width = 0.75.dp,
+            color = colorScheme.outlineVariant.copy(alpha = if (isDarkCanvas) 0.36f else 0.44f)
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = spec.icon,
+                contentDescription = if (isEnglish) spec.labelEn else spec.labelZh,
+                tint = colorScheme.primary,
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(modifier = Modifier.width(5.dp))
             Text(
                 text = if (isEnglish) spec.labelEn else spec.labelZh,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = colorScheme.onSurface,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = if (isEnglish) spec.subEn else spec.subZh,
                 style = MaterialTheme.typography.labelSmall,
-                color = colorScheme.onSurfaceVariant,
+                fontWeight = FontWeight.Medium,
+                color = colorScheme.onSurface,
                 maxLines = 1,
                 softWrap = false,
                 overflow = TextOverflow.Ellipsis
