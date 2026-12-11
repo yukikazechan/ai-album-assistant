@@ -147,6 +147,7 @@ fun SettingsScreen(
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var sourceExpandSignal by remember { mutableIntStateOf(0) }
     var aiExpandSignal by remember { mutableIntStateOf(0) }
+    var appearanceExpandSignal by remember { mutableIntStateOf(0) }
     var storageExpandSignal by remember { mutableIntStateOf(0) }
 
     // 每次回到设置页同步一次本地 ONNX / MNN 模型目录，确保后台下载完成后即时可见并激活
@@ -251,6 +252,13 @@ fun SettingsScreen(
                 scope.launch {
                     kotlinx.coroutines.delay(80)
                     mainScrollState.animateScrollTo(380)
+                }
+            }
+            "appearance" -> {
+                appearanceExpandSignal++
+                scope.launch {
+                    kotlinx.coroutines.delay(100)
+                    mainScrollState.animateScrollTo((mainScrollState.maxValue * 0.65f).toInt())
                 }
             }
             "model_store" -> {
@@ -1667,7 +1675,8 @@ fun SettingsScreen(
             SettingsSection(
                 title = strings.sectionDisplay,
                 description = "${activeThemePalette.label} · $themeModeSummary · ${if (strings.isEnglish) "Language & Poster" else "多语言与画报"}",
-                icon = Icons.Default.Palette
+                icon = Icons.Default.Palette,
+                externalExpandSignal = appearanceExpandSignal
             ) {
                 // 主题明暗（含跟随系统/时间）+ 多语言 + 多样主题配色选择器
                 ThemeAppearanceSelector(

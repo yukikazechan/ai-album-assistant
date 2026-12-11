@@ -28,13 +28,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
@@ -103,14 +107,21 @@ enum class QuickScenarioAction {
     SEARCH_TOGGLE_ALIST,
     SEARCH_TOGGLE_NSFW,
 
+    // 任务页专属（全部为真实任务批处理操作，绝不拿设置项凑数）
+    TASKS_BATCH_TAG,
+    TASKS_BATCH_ORGANIZE,
+    TASKS_NORMALIZE_TAXONOMY,
+    TASKS_CLEAR_HISTORY,
+
     // 全局核心工具
     OPEN_AI_ASSISTANT,
     OPEN_PRIVACY_VAULT,
 
-    // 设置与任务直达分区
+    // 设置页专属直达分区
     SETTINGS_SOURCE,
     SETTINGS_AI_CLOUD,
     SETTINGS_AI_TWO_STAGE,
+    SETTINGS_APPEARANCE,
     SETTINGS_MODEL_STORE,
     SETTINGS_STORAGE
 }
@@ -256,44 +267,50 @@ private fun quickDeckForTab(tabIndex: Int): QuickTabDeckSpec = when (tabIndex) {
         )
     )
 
-    // 2: 任务 — 2 主操作 + 2 精选模型入口（不塞凑数回跳）
+    // 2: 任务 — 100% 真实任务页高频批处理动作（零设置跳转凑数）
     2 -> QuickTabDeckSpec(
         heroes = listOf(
             QuickHeroSpec(
-                action = QuickScenarioAction.OPEN_AI_ASSISTANT,
-                icon = Icons.Default.AutoAwesome,
-                labelZh = "AI 相册助手",
-                labelEn = "AI Assistant",
-                subZh = "对话批量整理",
-                subEn = "Smart organize",
+                action = QuickScenarioAction.TASKS_BATCH_TAG,
+                icon = Icons.AutoMirrored.Filled.Label,
+                labelZh = "跨目录打标",
+                labelEn = "Batch Tag",
+                subZh = "选目录批量识别",
+                subEn = "Tag folders",
                 isAccent = true
             ),
             QuickHeroSpec(
-                action = QuickScenarioAction.SETTINGS_STORAGE,
-                icon = Icons.Default.CloudSync,
-                labelZh = "云同步策略",
-                labelEn = "Cloud Sync",
-                subZh = "AList 自动备份",
-                subEn = "AList policy"
+                action = QuickScenarioAction.TASKS_BATCH_ORGANIZE,
+                icon = Icons.Default.DriveFileMove,
+                labelZh = "跨目录整理",
+                labelEn = "Organize",
+                subZh = "按分类树归档",
+                subEn = "Archive tree"
             )
         ),
         chips = listOf(
             QuickChipSpec(
-                action = QuickScenarioAction.SETTINGS_AI_CLOUD,
-                icon = Icons.Default.Hub,
-                labelZh = "云端模型",
-                labelEn = "Cloud AI"
+                action = QuickScenarioAction.OPEN_AI_ASSISTANT,
+                icon = Icons.Default.AutoAwesome,
+                labelZh = "AI 助手",
+                labelEn = "Assistant"
             ),
             QuickChipSpec(
-                action = QuickScenarioAction.SETTINGS_MODEL_STORE,
-                icon = Icons.Default.Download,
-                labelZh = "离线模型库",
-                labelEn = "Local Models"
+                action = QuickScenarioAction.TASKS_NORMALIZE_TAXONOMY,
+                icon = Icons.Default.AutoFixHigh,
+                labelZh = "规范分类",
+                labelEn = "Normalize"
+            ),
+            QuickChipSpec(
+                action = QuickScenarioAction.TASKS_CLEAR_HISTORY,
+                icon = Icons.Default.DeleteSweep,
+                labelZh = "清除历史",
+                labelEn = "Clear Log"
             )
         )
     )
 
-    // 3: 设置 — 2 主分区 + 3 精选高频入口
+    // 3: 设置 — 100% 真实设置页直达分区（外观/图源/AI/模型/存储）
     else -> QuickTabDeckSpec(
         heroes = listOf(
             QuickHeroSpec(
@@ -316,6 +333,12 @@ private fun quickDeckForTab(tabIndex: Int): QuickTabDeckSpec = when (tabIndex) {
         ),
         chips = listOf(
             QuickChipSpec(
+                action = QuickScenarioAction.SETTINGS_APPEARANCE,
+                icon = Icons.Default.Palette,
+                labelZh = "外观主题",
+                labelEn = "Theme"
+            ),
+            QuickChipSpec(
                 action = QuickScenarioAction.SETTINGS_MODEL_STORE,
                 icon = Icons.Default.Download,
                 labelZh = "模型商店",
@@ -326,12 +349,6 @@ private fun quickDeckForTab(tabIndex: Int): QuickTabDeckSpec = when (tabIndex) {
                 icon = Icons.Default.Storage,
                 labelZh = "存储备份",
                 labelEn = "Storage"
-            ),
-            QuickChipSpec(
-                action = QuickScenarioAction.OPEN_PRIVACY_VAULT,
-                icon = Icons.Default.Lock,
-                labelZh = "隐私空间",
-                labelEn = "Vault"
             )
         )
     )
@@ -409,36 +426,206 @@ fun FloatingGestureShortcutBar(
     var isDraggingFoldDown by remember { mutableStateOf(false) }
     var liveFoldDownY by remember { mutableFloatStateOf(0f) }
 
-    val slopPx = with(density) { 4.dp.toPx() }
+    val slopPx = with(density) { 3.5.dp.toPx() }
     val deckFullDragPx = with(density) { 145.dp.toPx() }
-    val deckOpenTriggerPx = with(density) { 24.dp.toPx() }
-    val deckDismissTriggerPx = with(density) { 20.dp.toPx() }
-    val downFoldTriggerPx = with(density) { 20.dp.toPx() }
-    val openFlingVelPx = with(density) { 200.dp.toPx() }
-    val closeFlingVelPx = with(density) { 140.dp.toPx() }
-    val foldFlingVelPx = with(density) { 180.dp.toPx() }
-    val logCPx = with(density) { 20.dp.toPx() }
-    val logDPx = with(density) { 72.dp.toPx() }
+    val deckOpenTriggerPx = with(density) { 22.dp.toPx() }
+    val deckDismissTriggerPx = with(density) { 18.dp.toPx() }
+    // 底栏本身体积紧凑且紧邻系统底部手势区，将下拉收拢阈值与甩速降到极轻触发并向上扩充 14dp 抓握热区
+    val downFoldTriggerPx = with(density) { 12.dp.toPx() }
+    val openFlingVelPx = with(density) { 190.dp.toPx() }
+    val closeFlingVelPx = with(density) { 130.dp.toPx() }
+    val foldFlingVelPx = with(density) { 95.dp.toPx() }
+    val logCPx = with(density) { 18.dp.toPx() }
+    val logDPx = with(density) { 64.dp.toPx() }
+    val topGrabZoneDp = 14.dp
+    val sideOuterPadDp = 16.dp
+    val innerSidePadDp = 5.dp
+    val topGrabZonePx = with(density) { topGrabZoneDp.toPx() }
+    val totalSideInsetPx = with(density) { (sideOuterPadDp + innerSidePadDp).toPx() }
 
     val tabLabels = remember(strings) {
         listOf(strings.navGallery, strings.navSearch, strings.navTasks, strings.navSettings)
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
             .padding(bottom = stableNavBottomDp)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(top = topGrabZoneDp, bottom = 8.dp)
+            .pointerInput(items.size) {
+                val tabCount = items.size.coerceAtLeast(1)
+                val barInnerWidthPx = (size.width.toFloat() - totalSideInsetPx * 2f).coerceAtLeast(1f)
+                val tabWidthPx = (barInnerWidthPx / tabCount).coerceAtLeast(1f)
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
+                    val velocityTracker = VelocityTracker()
+                    velocityTracker.addPosition(down.uptimeMillis, downPos)
+
+                    var totalDx = 0f
+                    var totalDy = 0f
+                    var lockedAxis = GestureMotionPhysics.LockedAxis.NONE
+                    var verticalMode = 0 // 0=none, -1=up(deck), 1=down(fold)
+                    var deckBaseProgress = deckRevealProvider()
+                    var lastFoldY = 0f
+                    var lastHapticSlot = currentSelectedIndex
+                    var verticalHapticFired = false
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                                ?: event.changes.firstOrNull()
+                                ?: break
+                            if (!change.pressed) break
+                            if (change.positionChanged()) {
+                                val delta = change.positionChange()
+                                totalDx += delta.x
+                                totalDy += delta.y
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+
+                                if (lockedAxis == GestureMotionPhysics.LockedAxis.NONE) {
+                                    lockedAxis = GestureMotionPhysics.resolveAxisLock(
+                                        totalDx = totalDx,
+                                        totalDy = totalDy,
+                                        slopPx = slopPx
+                                    )
+                                    if (lockedAxis == GestureMotionPhysics.LockedAxis.HORIZONTAL) {
+                                        change.consume()
+                                        currentOnHorizStart()
+                                        currentOnHorizDelta(totalDx / tabWidthPx)
+                                    } else if (lockedAxis == GestureMotionPhysics.LockedAxis.VERTICAL) {
+                                        change.consume()
+                                        deckBaseProgress = deckRevealProvider()
+                                        verticalMode = if (totalDy < 0f || deckBaseProgress > 0.05f) -1 else 1
+                                        if (verticalMode == -1) {
+                                            currentOnDeckStart()
+                                            val nextProgress = (deckBaseProgress + (-totalDy / deckFullDragPx)).coerceIn(0f, 1.04f)
+                                            currentOnDeckProgress(nextProgress)
+                                        } else {
+                                            val initialDown = totalDy.coerceAtLeast(0f)
+                                            lastFoldY = initialDown
+                                            liveFoldDownY = initialDown
+                                            isDraggingFoldDown = true
+                                        }
+                                    }
+                                } else {
+                                    when (lockedAxis) {
+                                        GestureMotionPhysics.LockedAxis.HORIZONTAL -> {
+                                            change.consume()
+                                            currentOnHorizDelta(delta.x / tabWidthPx)
+                                            val slot = continuousPageProvider().roundToInt().coerceIn(0, items.lastIndex)
+                                            if (slot != lastHapticSlot) {
+                                                lastHapticSlot = slot
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            }
+                                        }
+                                        GestureMotionPhysics.LockedAxis.VERTICAL -> {
+                                            change.consume()
+                                            if (verticalMode == -1) {
+                                                val nextProgress = (deckBaseProgress + (-totalDy / deckFullDragPx)).coerceIn(0f, 1.04f)
+                                                currentOnDeckProgress(nextProgress)
+                                                val crossed = nextProgress >= 0.24f
+                                                if (crossed && !verticalHapticFired) {
+                                                    verticalHapticFired = true
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                } else if (!crossed) {
+                                                    verticalHapticFired = false
+                                                }
+                                            } else {
+                                                val mappedDown = if (totalDy <= downFoldTriggerPx) {
+                                                    totalDy.coerceAtLeast(0f)
+                                                } else {
+                                                    downFoldTriggerPx + GestureMotionPhysics.applyLogResistance(
+                                                        deltaPx = totalDy - downFoldTriggerPx,
+                                                        cPx = logCPx,
+                                                        dPx = logDPx
+                                                    )
+                                                }
+                                                lastFoldY = mappedDown
+                                                liveFoldDownY = mappedDown
+                                                val armed = totalDy >= downFoldTriggerPx
+                                                if (armed && !verticalHapticFired) {
+                                                    verticalHapticFired = true
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                } else if (!armed) {
+                                                    verticalHapticFired = false
+                                                }
+                                            }
+                                        }
+                                        GestureMotionPhysics.LockedAxis.NONE -> Unit
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        val velocity = velocityTracker.calculateVelocity()
+                        when (lockedAxis) {
+                            GestureMotionPhysics.LockedAxis.NONE -> {
+                                // 仅在真正点中胶囊本体区域时触发 Tab 点击，上方 14dp 扩展抓握带不误触切换
+                                if (downPos.y >= topGrabZonePx * 0.55f) {
+                                    val localX = (downPos.x - totalSideInsetPx).coerceIn(0f, barInnerWidthPx - 1f)
+                                    val tappedIdx = (localX / tabWidthPx).toInt().coerceIn(0, items.lastIndex)
+                                    val targetDest = items[tappedIdx]
+                                    val alreadySelected = tappedIdx == currentSelectedIndex
+                                    currentOnSelect(targetDest, alreadySelected)
+                                }
+                            }
+                            GestureMotionPhysics.LockedAxis.HORIZONTAL -> {
+                                currentOnHorizEnd(
+                                    totalDx / tabWidthPx,
+                                    velocity.x / tabWidthPx
+                                )
+                            }
+                            GestureMotionPhysics.LockedAxis.VERTICAL -> {
+                                if (verticalMode == -1) {
+                                    val progressNow = (deckBaseProgress + (-totalDy / deckFullDragPx)).coerceIn(0f, 1f)
+                                    val shouldOpen = resolveDeckReleaseOpenState(
+                                        startedOpen = deckBaseProgress >= 0.5f,
+                                        totalDyPx = totalDy,
+                                        velocityYPxPerSec = velocity.y,
+                                        progressNow = progressNow,
+                                        openTriggerPx = deckOpenTriggerPx,
+                                        dismissTriggerPx = deckDismissTriggerPx,
+                                        openFlingVelPx = openFlingVelPx,
+                                        closeFlingVelPx = closeFlingVelPx
+                                    )
+                                    currentOnDeckEnd(shouldOpen, -velocity.y / deckFullDragPx)
+                                } else {
+                                    val shouldFold = totalDy >= downFoldTriggerPx || velocity.y >= foldFlingVelPx
+                                    val snapY = lastFoldY
+                                    isDraggingFoldDown = false
+                                    if (shouldFold) {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        currentOnCollapsedChange(true)
+                                        scope.launch { foldOffsetAnim.snapTo(0f) }
+                                    } else {
+                                        scope.launch {
+                                            foldOffsetAnim.snapTo(snapY)
+                                            foldOffsetAnim.animateTo(
+                                                targetValue = 0f,
+                                                animationSpec = spring(dampingRatio = 0.88f, stiffness = 540f),
+                                                initialVelocity = velocity.y * 0.25f
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
         contentAlignment = Alignment.BottomCenter
     ) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(horizontal = sideOuterPadDp)
                 .graphicsLayer {
                     val foldY = if (isDraggingFoldDown) liveFoldDownY else foldOffsetAnim.value
                     translationY = foldY
                     alpha = if (foldY > 0f) {
-                        (1f - (foldY / (downFoldTriggerPx * 2.2f)).coerceIn(0f, 0.45f))
+                        (1f - (foldY / (downFoldTriggerPx * 2.4f)).coerceIn(0f, 0.45f))
                     } else 1f
                 },
             shape = RoundedCornerShape(26.dp),
@@ -454,7 +641,7 @@ fun FloatingGestureShortcutBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(60.dp)
-                    .padding(horizontal = 5.dp, vertical = 5.dp)
+                    .padding(horizontal = innerSidePadDp, vertical = 5.dp)
             ) {
                 val tabCount = items.size.coerceAtLeast(1)
                 val tabWidthDp = maxWidth / tabCount
@@ -486,160 +673,7 @@ fun FloatingGestureShortcutBar(
                 )
 
                 Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(items.size, tabWidthPx) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                val downPos = down.position
-                                val velocityTracker = VelocityTracker()
-                                velocityTracker.addPosition(down.uptimeMillis, downPos)
-
-                                var totalDx = 0f
-                                var totalDy = 0f
-                                var lockedAxis = GestureMotionPhysics.LockedAxis.NONE
-                                var verticalMode = 0 // 0=none, -1=up(deck), 1=down(fold)
-                                var deckBaseProgress = deckRevealProvider()
-                                var lastFoldY = 0f
-                                var lastHapticSlot = currentSelectedIndex
-                                var verticalHapticFired = false
-
-                                try {
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id }
-                                            ?: event.changes.firstOrNull()
-                                            ?: break
-                                        if (!change.pressed) break
-                                        if (change.positionChanged()) {
-                                            val delta = change.positionChange()
-                                            totalDx += delta.x
-                                            totalDy += delta.y
-                                            velocityTracker.addPosition(change.uptimeMillis, change.position)
-
-                                            if (lockedAxis == GestureMotionPhysics.LockedAxis.NONE) {
-                                                lockedAxis = GestureMotionPhysics.resolveAxisLock(
-                                                    totalDx = totalDx,
-                                                    totalDy = totalDy,
-                                                    slopPx = slopPx
-                                                )
-                                                if (lockedAxis == GestureMotionPhysics.LockedAxis.HORIZONTAL) {
-                                                    currentOnHorizStart()
-                                                    // 补偿首帧跨越 slop 的位移，保证绝对跟手无跳动
-                                                    currentOnHorizDelta(totalDx / tabWidthPx)
-                                                } else if (lockedAxis == GestureMotionPhysics.LockedAxis.VERTICAL) {
-                                                    deckBaseProgress = deckRevealProvider()
-                                                    verticalMode = if (totalDy < 0f || deckBaseProgress > 0.05f) -1 else 1
-                                                    if (verticalMode == -1) {
-                                                        currentOnDeckStart()
-                                                    } else {
-                                                        liveFoldDownY = 0f
-                                                        isDraggingFoldDown = true
-                                                    }
-                                                }
-                                            } else {
-                                                when (lockedAxis) {
-                                                    GestureMotionPhysics.LockedAxis.HORIZONTAL -> {
-                                                        change.consume()
-                                                        // 手指在底栏向右滑 1 个 Tab 宽 -> 主页向前过渡 1 页，1:1 实时联动
-                                                        currentOnHorizDelta(delta.x / tabWidthPx)
-                                                        val slot = continuousPageProvider().roundToInt().coerceIn(0, items.lastIndex)
-                                                        if (slot != lastHapticSlot) {
-                                                            lastHapticSlot = slot
-                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        }
-                                                    }
-                                                    GestureMotionPhysics.LockedAxis.VERTICAL -> {
-                                                        change.consume()
-                                                        if (verticalMode == -1) {
-                                                            val nextProgress = (deckBaseProgress + (-totalDy / deckFullDragPx)).coerceIn(0f, 1.04f)
-                                                            currentOnDeckProgress(nextProgress)
-                                                            val crossed = nextProgress >= 0.28f
-                                                            if (crossed && !verticalHapticFired) {
-                                                                verticalHapticFired = true
-                                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                            } else if (!crossed) {
-                                                                verticalHapticFired = false
-                                                            }
-                                                        } else {
-                                                            val mappedDown = if (totalDy <= downFoldTriggerPx) {
-                                                                totalDy.coerceAtLeast(0f)
-                                                            } else {
-                                                                downFoldTriggerPx + GestureMotionPhysics.applyLogResistance(
-                                                                    deltaPx = totalDy - downFoldTriggerPx,
-                                                                    cPx = logCPx,
-                                                                    dPx = logDPx
-                                                                )
-                                                            }
-                                                            lastFoldY = mappedDown
-                                                            liveFoldDownY = mappedDown
-                                                            val armed = totalDy >= downFoldTriggerPx
-                                                            if (armed && !verticalHapticFired) {
-                                                                verticalHapticFired = true
-                                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                            } else if (!armed) {
-                                                                verticalHapticFired = false
-                                                            }
-                                                        }
-                                                    }
-                                                    GestureMotionPhysics.LockedAxis.NONE -> Unit
-                                                }
-                                            }
-                                        }
-                                    }
-                                } finally {
-                                    val velocity = velocityTracker.calculateVelocity()
-                                    when (lockedAxis) {
-                                        GestureMotionPhysics.LockedAxis.NONE -> {
-                                            val tappedIdx = (downPos.x / tabWidthPx).toInt().coerceIn(0, items.lastIndex)
-                                            val targetDest = items[tappedIdx]
-                                            val alreadySelected = tappedIdx == currentSelectedIndex
-                                            currentOnSelect(targetDest, alreadySelected)
-                                        }
-                                        GestureMotionPhysics.LockedAxis.HORIZONTAL -> {
-                                            currentOnHorizEnd(
-                                                totalDx / tabWidthPx,
-                                                velocity.x / tabWidthPx
-                                            )
-                                        }
-                                        GestureMotionPhysics.LockedAxis.VERTICAL -> {
-                                            if (verticalMode == -1) {
-                                                val progressNow = (deckBaseProgress + (-totalDy / deckFullDragPx)).coerceIn(0f, 1f)
-                                                val shouldOpen = resolveDeckReleaseOpenState(
-                                                    startedOpen = deckBaseProgress >= 0.5f,
-                                                    totalDyPx = totalDy,
-                                                    velocityYPxPerSec = velocity.y,
-                                                    progressNow = progressNow,
-                                                    openTriggerPx = deckOpenTriggerPx,
-                                                    dismissTriggerPx = deckDismissTriggerPx,
-                                                    openFlingVelPx = openFlingVelPx,
-                                                    closeFlingVelPx = closeFlingVelPx
-                                                )
-                                                currentOnDeckEnd(shouldOpen, -velocity.y / deckFullDragPx)
-                                            } else {
-                                                val shouldFold = totalDy >= downFoldTriggerPx || velocity.y >= foldFlingVelPx
-                                                val snapY = lastFoldY
-                                                isDraggingFoldDown = false
-                                                if (shouldFold) {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    currentOnCollapsedChange(true)
-                                                    scope.launch { foldOffsetAnim.snapTo(0f) }
-                                                } else {
-                                                    scope.launch {
-                                                        foldOffsetAnim.snapTo(snapY)
-                                                        foldOffsetAnim.animateTo(
-                                                            targetValue = 0f,
-                                                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 540f),
-                                                            initialVelocity = velocity.y * 0.25f
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        },
+                    modifier = Modifier.fillMaxSize(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {

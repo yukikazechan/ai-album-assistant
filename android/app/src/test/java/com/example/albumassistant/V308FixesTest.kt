@@ -115,6 +115,6 @@ class V308FixesTest {
         assertEquals("timeline", AppConfig().viewMode)
         assertEquals("timeline", SettingsUiState().viewMode)
         assertEquals(ViewMode.TIMELINE, GalleryUiState().viewMode)
-        assertEquals(60, SearchUiState().pageSize)
+        assertEquals(120, SearchUiState().pageSize)
     }
 }

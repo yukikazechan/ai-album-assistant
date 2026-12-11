@@ -95,6 +95,8 @@ import androidx.compose.foundation.layout.size
 @Composable
 fun TasksScreen(
     onOpenAssistant: () -> Unit = {},
+    pendingTaskAction: String? = null,
+    onPendingTaskActionConsumed: () -> Unit = {},
     onNavigateToPath: ((String) -> Unit)? = null,
     viewModel: TasksViewModel = hiltViewModel()
 ) {
@@ -105,6 +107,17 @@ fun TasksScreen(
     var showClearHistoryDialog by remember { mutableStateOf(false) }
     var showBatchToolsMenu by remember { mutableStateOf(false) }
     val historyTaskCount = remember(uiState.tasks) { uiState.tasks.count { !it.isActive } }
+
+    androidx.compose.runtime.LaunchedEffect(pendingTaskAction) {
+        val raw = pendingTaskAction ?: return@LaunchedEffect
+        when (raw.substringBefore('#')) {
+            "batch_tag" -> viewModel.openCrossFolderTagSheet()
+            "batch_organize" -> viewModel.openCrossFolderOrganizeSheet()
+            "normalize" -> viewModel.normalizeAllTaxonomy()
+            "clear_history" -> showClearHistoryDialog = true
+        }
+        onPendingTaskActionConsumed()
+    }
 
     val taskFeedback = remember(uiState.message, uiState.error) {
         listOfNotNull(uiState.message, uiState.error).joinToString("\n").takeIf { it.isNotEmpty() }

@@ -406,6 +406,7 @@ fun Modifier.pinchGridColumnResizer(
             val minBound = columnSteps?.firstOrNull() ?: minColumns
             val maxBound = columnSteps?.lastOrNull() ?: maxColumns
             var didPinch = false
+            var lastStepUptimeMs = 0L
             try {
                 do {
                     val event = awaitPointerEvent()
@@ -417,14 +418,20 @@ fun Modifier.pinchGridColumnResizer(
                             val centroid = event.calculateCentroid(useCurrent = true)
                             val pivotX = if (size.width > 0) (centroid.x / size.width.toFloat()).coerceIn(0.15f, 0.85f) else 0.5f
                             val pivotY = if (size.height > 0) (centroid.y / size.height.toFloat()).coerceIn(0.15f, 0.85f) else 0.5f
-                            cumulativeZoom = (cumulativeZoom * z).coerceIn(0.65f, 1.50f)
-                            val stepped = if (columnSteps != null) {
-                                stepTimelineZoomColumns(colsNow, cumulativeZoom)
+                            cumulativeZoom = (cumulativeZoom * z).coerceIn(0.72f, 1.40f)
+                            val nowMs = android.os.SystemClock.uptimeMillis()
+                            val stepped = if (nowMs - lastStepUptimeMs >= 260L) {
+                                if (columnSteps != null) {
+                                    stepTimelineZoomColumns(colsNow, cumulativeZoom)
+                                } else {
+                                    stepPinchGridColumns(colsNow, cumulativeZoom).coerceIn(minColumns, maxColumns)
+                                }
                             } else {
-                                stepPinchGridColumns(colsNow, cumulativeZoom).coerceIn(minColumns, maxColumns)
+                                colsNow
                             }
                             if (stepped != colsNow) {
                                 colsNow = stepped
+                                lastStepUptimeMs = nowMs
                                 cumulativeZoom = 1f
                                 latestOnLivePinch?.invoke(1f, pivotX, pivotY)
                                 latestOnColumnsChange(stepped)
@@ -432,9 +439,9 @@ fun Modifier.pinchGridColumnResizer(
                                 val atMinEdge = colsNow <= minBound && cumulativeZoom > 1f
                                 val atMaxEdge = colsNow >= maxBound && cumulativeZoom < 1f
                                 val visualScale = when {
-                                    atMinEdge -> 1f + ((cumulativeZoom - 1f) * 0.24f).coerceIn(0f, 0.08f)
-                                    atMaxEdge -> 1f - ((1f - cumulativeZoom) * 0.24f).coerceIn(0f, 0.08f)
-                                    else -> cumulativeZoom.coerceIn(0.76f, 1.32f)
+                                    atMinEdge -> 1f + ((cumulativeZoom - 1f) * 0.22f).coerceIn(0f, 0.06f)
+                                    atMaxEdge -> 1f - ((1f - cumulativeZoom) * 0.22f).coerceIn(0f, 0.06f)
+                                    else -> cumulativeZoom.coerceIn(0.88f, 1.14f)
                                 }
                                 latestOnLivePinch?.invoke(visualScale, pivotX, pivotY)
                             }
@@ -790,24 +797,47 @@ fun GalleryTimelineView(
                 }
             )
     ) {
-        // 方向感知缩放交叉融合（Outgoing + Incoming 同步在 GPU 变换，彻底告别生硬切列）
+        // 不闪烁实底覆层溶解过渡：旧层在下保持实底不提前变透，新层带纯色画布底在顶层轻幅缩放淡入，
+        // 即使从 3 列直接大跨度跳到 8/16 列也零频闪、零透底闪白！
         AnimatedContent(
             targetState = renderedSnapshot,
             contentKey = { it.cols },
             transitionSpec = {
                 val zoomingOut = targetState.cols > initialState.cols
-                val pivot = livePinchPivot
-                val enter = fadeIn(tween(240, easing = FastOutSlowInEasing)) + scaleIn(
-                    initialScale = if (zoomingOut) 1.18f else 0.84f,
+                val isBigJump = kotlin.math.abs(targetState.cols - initialState.cols) >= 3 ||
+                    targetState.isDenseOverview != initialState.isDenseOverview
+                val pivot = if (isBigJump) TransformOrigin.Center else livePinchPivot
+                val enter = fadeIn(
+                    animationSpec = tween(
+                        durationMillis = if (isBigJump) 150 else 175,
+                        easing = FastOutSlowInEasing
+                    )
+                ) + scaleIn(
+                    initialScale = if (isBigJump) {
+                        if (zoomingOut) 1.045f else 0.955f
+                    } else {
+                        if (zoomingOut) 1.07f else 0.93f
+                    },
                     transformOrigin = pivot,
-                    animationSpec = tween(280, easing = FastOutSlowInEasing)
+                    animationSpec = tween(
+                        durationMillis = if (isBigJump) 170 else 200,
+                        easing = FastOutSlowInEasing
+                    )
                 )
-                val exit = fadeOut(tween(190, easing = FastOutSlowInEasing)) + scaleOut(
-                    targetScale = if (zoomingOut) 0.84f else 1.18f,
-                    transformOrigin = pivot,
-                    animationSpec = tween(240, easing = FastOutSlowInEasing)
+                // 旧层保持 100% 不透明撑底直至新层覆盖完成后才淡出，数学上彻底杜绝过渡半透明闪烁
+                val exit = fadeOut(
+                    animationSpec = tween(
+                        durationMillis = 80,
+                        delayMillis = if (isBigJump) 130 else 150,
+                        easing = FastOutSlowInEasing
+                    )
                 )
-                (enter togetherWith exit).using(SizeTransform(clip = false))
+                androidx.compose.animation.ContentTransform(
+                    targetContentEnter = enter,
+                    initialContentExit = exit,
+                    targetContentZIndex = 1f,
+                    sizeTransform = SizeTransform(clip = false)
+                )
             },
             label = "timeline_column_zoom_morph",
             modifier = Modifier
@@ -824,6 +854,11 @@ fun GalleryTimelineView(
                 snap.isDenseOverview -> 1.5.dp
                 else -> 2.dp
             }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
             if (snap.isDenseOverview) {
                 val snapDenseState = denseStateFor(snap.cols)
                 val microTargetPx = if (snap.isYearOverview) 64 else 128
@@ -1159,6 +1194,7 @@ fun GalleryTimelineView(
                 }
             }
         }
+            }
             }
         }
 

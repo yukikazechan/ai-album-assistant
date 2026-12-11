@@ -509,9 +509,17 @@ fun SearchScreen(
                 // ITEMS: Results
                 if (uiState.results.isNotEmpty()) {
                     if (uiState.enableSearchPoster && preferPosterForResults && !hasSelection) {
-                        // Search Results Poster View (线性顺序浏览，彻底杜绝首尾回绕触发 1→30→31 异常分页)
+                        // Search Results Poster View：后台静默补全全部搜索结果元数据（≤500张）+ 真正首尾循环（1 ↔ 75），
+                        // 且仅在正向临近末尾时触发超大容量分页，彻底杜绝首张反向滑触发 1→30→31 的错乱！
                          item(span = { GridItemSpan(maxLineSpan) }) {
-                                PosterSlideshow(
+                            val resultResetKey = "${uiState.query}|${uiState.selectedTags.sorted().joinToString(",")}|${uiState.filterMode.name}"
+                            androidx.compose.runtime.LaunchedEffect(resultResetKey, uiState.total, uiState.results.size) {
+                                if (uiState.results.isNotEmpty() && uiState.results.size < uiState.total && uiState.results.size < 500) {
+                                    viewModel.ensurePosterFullResults(maxItems = 500)
+                                }
+                            }
+                            var lastSeenResultPage by remember(resultResetKey) { androidx.compose.runtime.mutableIntStateOf(0) }
+                            PosterSlideshow(
                                 images = posterResults,
                                 currentSlideIndex = 0,
                                 cardHeight = resultPosterCardHeight,
@@ -520,10 +528,10 @@ fun SearchScreen(
                                 viewerBackground = uiState.viewerBackground,
                                 slideshowInterval = uiState.slideshowInterval,
                                 autoPlay = uiState.enableSlideshow,
-                                isInfinite = false,
+                                isInfinite = true,
                                 totalCountHint = if (!shouldFilterPosterNsfw) uiState.total.coerceAtLeast(posterResults.size) else null,
                                 hasMoreHint = uiState.results.size < uiState.total,
-                                resetKey = "${uiState.query}|${uiState.selectedTags.sorted().joinToString(",")}|${uiState.filterMode.name}",
+                                resetKey = resultResetKey,
                                 alistUrl = uiState.alistUrl,
                                 alistToken = uiState.alistToken,
                                 resolvedAlistMedia = uiState.resolvedAlistMedia,
@@ -534,8 +542,10 @@ fun SearchScreen(
                                     onNavigateToViewer(image)
                                 },
                                 onPageChanged = { page ->
-                                    // 提前 15 张静默预加载下一页，高速连续滑览不断档
-                                    if (uiState.results.size < uiState.total && page >= posterResults.size - 15) {
+                                    // 仅正向向前浏览临近末尾时加载更多；从第 1 张反向回绕到末尾（0 → lastIndex）绝不误触分页
+                                    val movedForward = page > lastSeenResultPage && (page - lastSeenResultPage) <= 12
+                                    lastSeenResultPage = page
+                                    if (movedForward && uiState.results.size < uiState.total && page >= posterResults.size - 15) {
                                         viewModel.loadMore()
                                     }
                                 }
@@ -616,7 +626,7 @@ fun SearchScreen(
                                 viewerBackground = uiState.viewerBackground,
                                 slideshowInterval = uiState.slideshowInterval,
                                 autoPlay = uiState.enableSlideshow, // Use auto-play setting
-                                isInfinite = false, // 有限边界：滑到首尾自然让渡给全局主 HorizontalPager，零手势困死
+                                isInfinite = true, // 首张向左可自由循环到末尾，底栏与顶栏随时支持全局横滑切页
                                 isRandomDeck = true,
                                 posterIncludeAlist = uiState.posterIncludeAlist,
                                 alistUrl = uiState.alistUrl,
@@ -1189,11 +1199,14 @@ private fun PosterSlideshow(
     val totalCountSuffix = if (totalCountHint == null && hasMoreHint) "+" else ""
     val posterFlingBehavior = PagerDefaults.flingBehavior(
         state = pagerState,
-        pagerSnapDistance = PagerSnapDistance.atMost(4),
-        snapPositionalThreshold = 0.22f,
+        pagerSnapDistance = PagerSnapDistance.atMost(10),
+        highVelocityAnimationSpec = androidx.compose.animation.core.exponentialDecay(
+            frictionMultiplier = 0.48f
+        ),
+        snapPositionalThreshold = 0.16f,
         snapAnimationSpec = androidx.compose.animation.core.spring(
-            dampingRatio = 0.88f,
-            stiffness = 480f
+            dampingRatio = 0.90f,
+            stiffness = 580f
         )
     )
 

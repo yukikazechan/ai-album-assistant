@@ -180,6 +180,7 @@ fun AlbumAssistantNavHost(
     var isBottomBarCollapsed by rememberSaveable { mutableStateOf(false) }
     var pendingGalleryScenario by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingSearchAction by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingTaskAction by rememberSaveable { mutableStateOf<String?>(null) }
     var scenarioNonce by remember { mutableIntStateOf(0) }
     var navigateToTarget by rememberSaveable { mutableStateOf<NavigateToTarget?>(null) }
 
@@ -383,6 +384,8 @@ fun AlbumAssistantNavHost(
 
                             2 -> TasksScreen(
                                 onOpenAssistant = openAssistant,
+                                pendingTaskAction = pendingTaskAction,
+                                onPendingTaskActionConsumed = { pendingTaskAction = null },
                                 onNavigateToPath = { path ->
                                     val isFile = path.substringAfterLast('/').contains('.')
                                     navigateToTarget = if (isFile) {
@@ -530,6 +533,22 @@ fun AlbumAssistantNavHost(
                         searchViewModel.toggleShowNsfw()
                         scrollToMainTab(1, animate = true)
                     }
+                    QuickScenarioAction.TASKS_BATCH_TAG -> {
+                        pendingTaskAction = "batch_tag#$scenarioNonce"
+                        scrollToMainTab(2, animate = true)
+                    }
+                    QuickScenarioAction.TASKS_BATCH_ORGANIZE -> {
+                        pendingTaskAction = "batch_organize#$scenarioNonce"
+                        scrollToMainTab(2, animate = true)
+                    }
+                    QuickScenarioAction.TASKS_NORMALIZE_TAXONOMY -> {
+                        pendingTaskAction = "normalize#$scenarioNonce"
+                        scrollToMainTab(2, animate = true)
+                    }
+                    QuickScenarioAction.TASKS_CLEAR_HISTORY -> {
+                        pendingTaskAction = "clear_history#$scenarioNonce"
+                        scrollToMainTab(2, animate = true)
+                    }
                     QuickScenarioAction.OPEN_AI_ASSISTANT -> openAssistant()
                     QuickScenarioAction.OPEN_PRIVACY_VAULT -> openPrivacyVault()
                     QuickScenarioAction.SETTINGS_SOURCE -> {
@@ -542,6 +561,10 @@ fun AlbumAssistantNavHost(
                     }
                     QuickScenarioAction.SETTINGS_AI_TWO_STAGE -> {
                         pendingSettingsSectionKey = "ai_two_stage"
+                        scrollToMainTab(3, animate = true)
+                    }
+                    QuickScenarioAction.SETTINGS_APPEARANCE -> {
+                        pendingSettingsSectionKey = "appearance"
                         scrollToMainTab(3, animate = true)
                     }
                     QuickScenarioAction.SETTINGS_MODEL_STORE -> {

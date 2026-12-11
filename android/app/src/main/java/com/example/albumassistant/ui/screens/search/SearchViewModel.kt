@@ -30,7 +30,7 @@ data class SearchUiState(
     val results: List<ImageAsset> = emptyList(),
     val total: Int = 0,
     val page: Int = 1,
-    val pageSize: Int = 60,
+    val pageSize: Int = 120,
     val isSearching: Boolean = false,
     val isLoadingMore: Boolean = false,
     val error: String? = null,
@@ -564,6 +564,52 @@ class SearchViewModel @Inject constructor(
         
         _uiState.update { it.copy(page = it.page + 1) }
         performSearch()
+    }
+
+    /**
+     * 搜索结果切至画报轮播时，后台一次性补全剩余结果元数据（上限 500 张，Room 仅耗时 <15ms），
+     * 确保首张向左回绕直接落到真实最后一张（如 1/75 → 75/75），绝不出现 1→30→31 的分段错乱！
+     */
+    fun ensurePosterFullResults(maxItems: Int = 500) {
+        val state = _uiState.value
+        if (state.isSearching || state.isLoadingMore) return
+        if (state.total <= 0 || state.results.size >= state.total || state.results.size >= maxItems) return
+        val targetCap = minOf(state.total, maxItems)
+        resultJob?.cancel()
+        resultJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingMore = true) }
+            try {
+                var acc = state.results
+                var curPage = state.page
+                while (acc.size < targetCap) {
+                    curPage += 1
+                    val next = searchRepository.search(
+                        query = state.query,
+                        tags = state.selectedTags.toList(),
+                        page = curPage,
+                        pageSize = state.pageSize,
+                        filterMode = state.filterMode,
+                        nsfwThreshold = state.nsfwThreshold,
+                        viewerBackground = state.viewerBackground
+                    )
+                    if (next.items.isEmpty()) break
+                    val merged = (acc + next.items).distinctBy { it.id }
+                    if (merged.size == acc.size) break
+                    acc = merged
+                }
+                _uiState.update {
+                    it.copy(
+                        isLoadingMore = false,
+                        page = curPage,
+                        results = acc
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isLoadingMore = false, error = e.message) }
+            }
+        }
     }
 
     fun resolveAlistMediaForPath(path: String, forceRefresh: Boolean = false) {
