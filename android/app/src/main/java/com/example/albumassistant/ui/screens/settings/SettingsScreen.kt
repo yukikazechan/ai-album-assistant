@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Translate
@@ -142,6 +143,13 @@ fun SettingsScreen(
     val alistSyncRemoteMounts by viewModel.alistSyncRemoteMounts.collectAsState()
     val isLoadingAlistSyncMeta by viewModel.isLoadingAlistSyncMeta.collectAsState()
     var showAlistSyncSheet by remember { mutableStateOf(false) }
+    val cloudGuardConfig by viewModel.cloudGuardConfig.collectAsState()
+    val cloudGuardScanProgress by viewModel.cloudGuardScanProgress.collectAsState()
+    val cloudGuardLastSummary by viewModel.cloudGuardLastSummary.collectAsState()
+    var showCloudGuardSheet by remember { mutableStateOf(false) }
+    val decisionStudioRunState by viewModel.decisionStudioRunState.collectAsState()
+    val decisionStudioLastResult by viewModel.decisionStudioLastResult.collectAsState()
+    var showDecisionStudioSheet by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val mainScrollState = rememberScrollState()
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -834,7 +842,15 @@ fun SettingsScreen(
                                 onApiKeyChanged = { viewModel.updateDecisionApiKey(it) },
                                 onModelNameChanged = { viewModel.updateDecisionModelName(it) },
                                 onFetchModels = { viewModel.fetchDecisionModels() },
-                                onTestConnection = { viewModel.testDecisionConnection() }
+                                onTestConnection = { viewModel.testDecisionConnection() },
+                                extraContent = {
+                                    Decision2PowerStrip(
+                                        provider = uiState.decisionProvider,
+                                        currentModel = uiState.decisionModelName,
+                                        onSelectModel = { viewModel.updateDecisionModelName(it) },
+                                        onOpenDecisionStudio = { showDecisionStudioSheet = true }
+                                    )
+                                }
                             )
                         }
 
@@ -880,10 +896,18 @@ fun SettingsScreen(
                                         onFetchModels = { viewModel.fetchDecisionModels() },
                                         onTestConnection = { viewModel.testDecisionConnection() },
                                         extraContent = {
-                                            TwoStageDetailCategoryPicker(
-                                                selectedCategories = uiState.detailCategories,
-                                                onToggleCategory = { viewModel.toggleDetailCategory(it) }
-                                            )
+                                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                Decision2PowerStrip(
+                                                    provider = uiState.decisionProvider,
+                                                    currentModel = uiState.decisionModelName,
+                                                    onSelectModel = { viewModel.updateDecisionModelName(it) },
+                                                    onOpenDecisionStudio = { showDecisionStudioSheet = true }
+                                                )
+                                                TwoStageDetailCategoryPicker(
+                                                    selectedCategories = uiState.detailCategories,
+                                                    onToggleCategory = { viewModel.toggleDetailCategory(it) }
+                                                )
+                                            }
                                         }
                                     )
                                 } else {
@@ -1039,6 +1063,95 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+
+                // 2.6 本地 ONNX 防上云防火墙入口（重要文件与隐私图片先分出，绝不上传至在线云端模型）
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    onClick = { showCloudGuardSheet = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (cloudGuardConfig.enabled) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+                    else MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (cloudGuardConfig.enabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.50f)
+                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (cloudGuardConfig.enabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                    else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.8f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Shield,
+                                contentDescription = null,
+                                tint = if (cloudGuardConfig.enabled) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isEn) "Local Cloud-Upload Guard" else "本地防上云防火墙",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (cloudGuardConfig.enabled) {
+                                    val docTxt = when (cloudGuardConfig.safeDocAction) {
+                                        com.example.albumassistant.data.service.CloudGuardAction.PRIVACY_VAULT -> "重要文件→隐私相册"
+                                        com.example.albumassistant.data.service.CloudGuardAction.MOVE_TO_ALBUM -> "重要文件→独立相册"
+                                        com.example.albumassistant.data.service.CloudGuardAction.SKIP_ONLY -> "重要文件→仅拦截"
+                                    }
+                                    val nsfwTxt = when (cloudGuardConfig.safeNsfwAction) {
+                                        com.example.albumassistant.data.service.CloudGuardAction.PRIVACY_VAULT -> "隐私图→隐私相册"
+                                        com.example.albumassistant.data.service.CloudGuardAction.MOVE_TO_ALBUM -> "隐私图→独立相册"
+                                        com.example.albumassistant.data.service.CloudGuardAction.SKIP_ONLY -> "隐私图→仅拦截"
+                                    }
+                                    "已开启：$docTxt / $nsfwTxt"
+                                } else {
+                                    "未开启：本地 ONNX 先分流重要文件与隐私图，不上云识别"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = if (cloudGuardConfig.enabled) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceContainerHigh
+                        ) {
+                            Text(
+                                text = if (cloudGuardConfig.enabled) "已开启" else "配置",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (cloudGuardConfig.enabled) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 softWrap = false,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -1948,6 +2061,55 @@ fun SettingsScreen(
         TaxonomyNormalizationReportDialog(
             summary = uiState.lastNormalizationSummary!!,
             onDismiss = { viewModel.dismissNormalizationReport() }
+        )
+    }
+
+    if (showCloudGuardSheet) {
+        LocalCloudGuardBottomSheet(
+            config = cloudGuardConfig,
+            effectiveProtectedPath = viewModel.effectiveCloudGuardProtectedPath(),
+            installedOnnxPackages = uiState.onnxPackages,
+            downloadProgress = uiState.onnxDownloadProgress,
+            scanProgress = cloudGuardScanProgress,
+            lastScanSummary = cloudGuardLastSummary,
+            onDismiss = { showCloudGuardSheet = false },
+            onUpdateConfig = { transform -> viewModel.updateCloudGuardConfig(transform) },
+            onDownloadSiglip2 = {
+                viewModel.downloadCloudGuardPreset(
+                    com.example.albumassistant.data.service.LocalOnnxClassifierService.PRESET_ID_SIGLIP2_BASE_224
+                )
+            },
+            onDownloadFastNsfw = {
+                viewModel.downloadCloudGuardPreset(
+                    com.example.albumassistant.data.service.LocalOnnxClassifierService.PRESET_ID_NSFW_FAST
+                )
+            },
+            onPauseDownload = { viewModel.cancelOnnxDownload() },
+            onRunLocalSortNow = { viewModel.runLocalCloudGuardSortNow() },
+            onCancelLocalSort = { viewModel.cancelLocalCloudGuardSort() }
+        )
+    }
+
+    if (showDecisionStudioSheet) {
+        val activeDecisionLabel = if (uiState.decisionApiKey.isNotBlank()) {
+            "${ApiProfile.shortBadgeFor(uiState.decisionProvider)} / ${uiState.decisionModelName.ifBlank { ApiProfile.defaultModelFor(uiState.decisionProvider) }}"
+        } else if (ApiProfile.isDecisionProvider(ApiProfile.resolveEffectiveProvider(uiState.provider, uiState.modelName, uiState.modelBaseUrl)) && uiState.apiKey.isNotBlank()) {
+            "${ApiProfile.shortBadgeFor(uiState.provider)} / ${uiState.modelName}"
+        } else null
+        com.example.albumassistant.ui.components.DecisionStudioBottomSheet(
+            runState = decisionStudioRunState,
+            lastResult = decisionStudioLastResult,
+            localCloudGuardEnabled = cloudGuardConfig.enabled,
+            activeDecisionModelLabel = activeDecisionLabel,
+            onDismiss = { showDecisionStudioSheet = false },
+            onRunScan = { mode, maxPhotos, rules, buckets ->
+                viewModel.runDecisionStudioScan(mode, maxPhotos, rules, buckets)
+            },
+            onCancelScan = { viewModel.cancelDecisionStudioScan() },
+            onBatchFavorite = { viewModel.decisionStudioBatchFavorite(it) },
+            onBatchTag = { paths, tag -> viewModel.decisionStudioBatchTag(paths, tag) },
+            onBatchMoveToAlbum = { paths, album -> viewModel.decisionStudioBatchMoveToAlbum(paths, album) },
+            onBatchDelete = { viewModel.decisionStudioBatchDelete(it) }
         )
     }
 
@@ -3091,5 +3253,99 @@ private fun SaveStateDot(isSaving: Boolean) {
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+    }
+}
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun Decision2PowerStrip(
+    provider: String,
+    currentModel: String,
+    onSelectModel: (String) -> Unit,
+    onOpenDecisionStudio: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val effectiveProvider = ApiProfile.resolveEffectiveProvider(provider, currentModel, "")
+        if (effectiveProvider == ApiProfile.PROVIDER_GEMINI_DECISIONS) {
+            Text(
+                text = "Google 决策模型快选",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            androidx.compose.foundation.layout.FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ApiProfile.GEMINI_DECISIONS_PRESET_MODELS.forEach { preset ->
+                    val selected = currentModel.equals(preset, ignoreCase = true)
+                    Surface(
+                        onClick = { onSelectModel(preset) },
+                        shape = androidx.compose.foundation.shape.CircleShape,
+                        color = if (selected) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            0.8.dp,
+                            if (selected) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                        )
+                    ) {
+                        Text(
+                            text = if (preset == "gemini-decision-2") "gemini-decision-2（推荐）" else preset,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+        }
+        Surface(
+            onClick = onOpenDecisionStudio,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f),
+            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(17.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "决策模型工坊（选大片 / 找废片 / 自定义筛图）",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "0 输出 Token 单次并行打分，极速挑壁纸、清废片、按自然语言分桶",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = "打开",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
     }
 }

@@ -173,6 +173,7 @@ class LocalOnnxClassifierService @Inject constructor(
         const val KIND_SIGLIP2 = "siglip2"
         const val KIND_NSFW_FAST = "nsfw_fast"
         const val PRESET_ID_NSFW_FAST = "nsfw_vit_224_fast"
+        const val PRESET_ID_SIGLIP2_BASE_224 = "siglip2_base_224"
 
         val BUILTIN_PRESETS: List<OnnxModelPreset> = listOf(
             OnnxModelPreset(
@@ -310,6 +311,28 @@ class LocalOnnxClassifierService @Inject constructor(
                 packages.firstOrNull { it.id == activeAppOnnxId }?.let { return it }
             }
             return packages.firstOrNull()
+        }
+
+        /**
+         * 重要文件 / 证件防上云识别模型优选顺序（纯函数，便于单测）：
+         * 1. 用户显式选定模型包；
+         * 2. 已安装的 SigLIP 2 零样本多语言模型（唯一原生支持中文/英文任意重要文件关键词零样本检测）；
+         * 3. 通用标签模型（非纯 NSFW 二分类模型）。
+         */
+        fun resolveBestDocGuardPackage(
+            packages: List<OnnxModelPackage>,
+            preferredId: String?,
+            activeAppOnnxId: String?
+        ): OnnxModelPackage? {
+            if (packages.isEmpty()) return null
+            if (!preferredId.isNullOrBlank()) {
+                packages.firstOrNull { it.id == preferredId && !it.isNsfwFast }?.let { return it }
+            }
+            packages.firstOrNull { it.isSiglip2 }?.let { return it }
+            if (!activeAppOnnxId.isNullOrBlank()) {
+                packages.firstOrNull { it.id == activeAppOnnxId && !it.isNsfwFast }?.let { return it }
+            }
+            return packages.firstOrNull { !it.isNsfwFast }
         }
     }
 
@@ -1022,9 +1045,14 @@ class LocalOnnxClassifierService @Inject constructor(
 
     private fun ensureSiglip2TextCacheLocked(
         pkg: OnnxModelPackage,
-        rules: OnnxTagRulesConfig
+        rules: OnnxTagRulesConfig,
+        extraImportantDocKeywords: List<String> = emptyList()
     ): Siglip2ZeroShotEngine.CachedTextEmbeddings {
-        val concepts = Siglip2ZeroShotEngine.buildActiveConcepts(rules)
+        val concepts = if (extraImportantDocKeywords.isEmpty()) {
+            Siglip2ZeroShotEngine.buildActiveConcepts(rules)
+        } else {
+            Siglip2ZeroShotEngine.buildGuardConcepts(rules, extraImportantDocKeywords)
+        }
         val txtFile = getTextModelFile(pkg) ?: error("SigLIP 2 模型包缺少 text_model_int8.onnx")
         val tokFile = getTokenizerFile(pkg) ?: error("SigLIP 2 模型包缺少 tokenizer.model")
         val expectedFp = Siglip2ZeroShotEngine.computeFingerprint(concepts, txtFile.length())
@@ -1040,6 +1068,91 @@ class LocalOnnxClassifierService @Inject constructor(
         )
         loadedSiglip2TextCache = pkg.id to built
         return built
+    }
+
+    /**
+     * 使用本地 SigLIP 2 零样本模型批量检测重要文件（证件/银行卡/合同/病历/票据/密码 + 自定义关键词）与 NSFW 风险分。
+     * 返回 `imageId -> ImportantDocProbeResult`。
+     */
+    suspend fun screenImportantDocsWithSiglip2(
+        packageId: String?,
+        images: List<Pair<String, ByteArray>>,
+        docThreshold: Float,
+        customDocKeywords: List<String> = emptyList(),
+        aiBackground: String = "white",
+        tagRules: OnnxTagRulesConfig = OnnxTagRulesConfig()
+    ): Map<String, Siglip2ZeroShotEngine.ImportantDocProbeResult> = withContext(Dispatchers.IO) {
+        if (images.isEmpty()) return@withContext emptyMap()
+        val pkg = resolvePackage(packageId)?.takeIf { it.isSiglip2 }
+            ?: listPackages().firstOrNull { it.isSiglip2 }
+            ?: return@withContext emptyMap()
+
+        val (supportsDynamicBatch, textCache) = runCatching {
+            sessionMutex.withLock {
+                ensureSessionLoadedLocked(pkg)
+                val cache = ensureSiglip2TextCacheLocked(pkg, tagRules, customDocKeywords)
+                loadedSupportsDynamicBatch to cache
+            }
+        }.getOrElse { e ->
+            Log.w(TAG, "SigLIP 2 防火墙重要文件会话初始化失败: ${e.message}")
+            return@withContext emptyMap()
+        }
+
+        val microBatchSize = if (supportsDynamicBatch) ONNX_MICRO_BATCH_MAX else 1
+        val out = LinkedHashMap<String, Siglip2ZeroShotEngine.ImportantDocProbeResult>(images.size)
+        for (chunk in images.chunked(microBatchSize)) {
+            val prepared = coroutineScope {
+                chunk.map { (id, rawBytes) ->
+                    async(Dispatchers.Default) {
+                        val floatData = runCatching {
+                            val bmp = decodeBitmapForOnnx(rawBytes, maxOf(pkg.inputWidth, pkg.inputHeight), aiBackground)
+                                ?: return@runCatching null
+                            try {
+                                bitmapToFloatArray(
+                                    bitmap = bmp,
+                                    targetW = pkg.inputWidth,
+                                    targetH = pkg.inputHeight,
+                                    isNchw = pkg.isNchw,
+                                    isBgr = pkg.isBgr,
+                                    normalizeUnit = pkg.normalizeUnit,
+                                    normalizeMeanHalf = true
+                                )
+                            } finally {
+                                bmp.recycle()
+                            }
+                        }.getOrNull()
+                        id to floatData
+                    }
+                }.awaitAll()
+            }
+            val valid = prepared.mapNotNull { (id, arr) -> if (arr != null) id to arr else null }
+            if (valid.isEmpty()) continue
+            val embById = HashMap<String, FloatArray>(valid.size)
+            val batchAttempt = if (valid.size > 1 && loadedSupportsDynamicBatch) {
+                runCatching { runFloatBatchInference(pkg, valid.map { it.second }) }
+            } else null
+            if (batchAttempt != null && batchAttempt.isSuccess && batchAttempt.getOrThrow().size == valid.size) {
+                batchAttempt.getOrThrow().forEachIndexed { idx, vec ->
+                    embById[valid[idx].first] = vec
+                }
+            } else {
+                for ((id, arr) in valid) {
+                    runCatching { runFloatBatchInference(pkg, listOf(arr)).first() }.getOrNull()?.let {
+                        embById[id] = it
+                    }
+                }
+            }
+            for ((id, vec) in embById) {
+                out[id] = Siglip2ZeroShotEngine.scoreImportantDocFromEmbedding(
+                    rawImageEmbedding = vec,
+                    textCache = textCache,
+                    docThreshold = docThreshold,
+                    logitScaleExp = pkg.logitScaleExp,
+                    logitBias = pkg.logitBias
+                )
+            }
+        }
+        out
     }
 
     /**

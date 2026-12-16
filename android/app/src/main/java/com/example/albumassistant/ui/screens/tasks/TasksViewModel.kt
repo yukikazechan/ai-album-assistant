@@ -47,11 +47,161 @@ data class TasksUiState(
 @HiltViewModel
 class TasksViewModel @Inject constructor(
     private val taskRepository: TaskRepository,
-    private val configRepository: ConfigRepository
+    private val configRepository: ConfigRepository,
+    private val localCloudGuardService: com.example.albumassistant.data.service.LocalCloudGuardService,
+    private val localOnnxClassifierService: com.example.albumassistant.data.service.LocalOnnxClassifierService,
+    private val decisionStudioService: com.example.albumassistant.data.service.DecisionStudioService
 ) : ViewModel() {
     
     private val _uiState = MutableStateFlow(TasksUiState())
     val uiState: StateFlow<TasksUiState> = _uiState.asStateFlow()
+
+    val cloudGuardConfig: StateFlow<com.example.albumassistant.data.service.LocalCloudGuardConfig> =
+        localCloudGuardService.configFlow
+    val cloudGuardScanProgress: StateFlow<com.example.albumassistant.data.service.CloudGuardScanProgress> =
+        localCloudGuardService.scanProgressFlow
+    val onnxDownloadProgress: StateFlow<com.example.albumassistant.data.service.OnnxDownloadProgress?> =
+        localOnnxClassifierService.downloadProgressFlow
+    private val _installedOnnxPackages = MutableStateFlow<List<com.example.albumassistant.data.service.OnnxModelPackage>>(emptyList())
+    val installedOnnxPackages: StateFlow<List<com.example.albumassistant.data.service.OnnxModelPackage>> =
+        _installedOnnxPackages.asStateFlow()
+    private val _cloudGuardLastSummary = MutableStateFlow<com.example.albumassistant.data.service.CloudGuardScanSummary?>(null)
+    val cloudGuardLastSummary: StateFlow<com.example.albumassistant.data.service.CloudGuardScanSummary?> =
+        _cloudGuardLastSummary.asStateFlow()
+    private var cloudGuardScanJob: kotlinx.coroutines.Job? = null
+
+    val decisionStudioRunState: StateFlow<com.example.albumassistant.data.service.DecisionStudioRunState> =
+        decisionStudioService.runState
+    private val _decisionStudioLastResult = MutableStateFlow<com.example.albumassistant.data.service.DecisionStudioRunResult?>(null)
+    val decisionStudioLastResult: StateFlow<com.example.albumassistant.data.service.DecisionStudioRunResult?> =
+        _decisionStudioLastResult.asStateFlow()
+    private val _activeDecisionModelLabel = MutableStateFlow<String?>(null)
+    val activeDecisionModelLabel: StateFlow<String?> = _activeDecisionModelLabel.asStateFlow()
+    private var decisionStudioJob: kotlinx.coroutines.Job? = null
+
+    fun refreshGuardAndStudioMeta() {
+        viewModelScope.launch {
+            _installedOnnxPackages.value = runCatching { localOnnxClassifierService.listPackages() }.getOrDefault(emptyList())
+            val ep = runCatching { decisionStudioService.resolveActiveDecisionEndpoint() }.getOrNull()
+            _activeDecisionModelLabel.value = ep?.let {
+                "${com.example.albumassistant.data.model.ApiProfile.shortBadgeFor(it.provider)} / ${it.modelName}"
+            }
+        }
+    }
+
+    fun effectiveCloudGuardProtectedPath(): String = localCloudGuardService.effectiveProtectedAlbumPath()
+
+    fun updateCloudGuardConfig(
+        transform: (com.example.albumassistant.data.service.LocalCloudGuardConfig) -> com.example.albumassistant.data.service.LocalCloudGuardConfig
+    ) {
+        localCloudGuardService.updateConfig(transform)
+    }
+
+    fun downloadCloudGuardPreset(presetId: String) {
+        val preset = com.example.albumassistant.data.service.LocalOnnxClassifierService.BUILTIN_PRESETS
+            .firstOrNull { it.id == presetId } ?: return
+        localOnnxClassifierService.startPresetDownloadInBackground(preset = preset, useMirror = true)
+    }
+
+    fun pauseOnnxDownload() {
+        localOnnxClassifierService.pauseActiveDownload()
+    }
+
+    fun runLocalCloudGuardSortNow() {
+        if (cloudGuardScanJob?.isActive == true) return
+        cloudGuardScanJob = viewModelScope.launch {
+            runCatching {
+                val cfg = configRepository.loadConfig()
+                localCloudGuardService.scanAndSortLocalPhotosNow(
+                    activeAppOnnxId = cfg.activeOnnxPackageId,
+                    tagRules = cfg.onnxTagRules
+                )
+            }.onSuccess { summary ->
+                _cloudGuardLastSummary.value = summary
+                _uiState.update {
+                    it.copy(message = "本地分拣完成：重要文件 ${summary.importantDocCount} 张，隐私图 ${summary.privacyNsfwCount} 张")
+                }
+            }.onFailure { err ->
+                if (err !is kotlinx.coroutines.CancellationException) {
+                    _uiState.update { it.copy(error = "本地分拣异常：${err.message}") }
+                }
+            }
+        }
+    }
+
+    fun cancelLocalCloudGuardSort() {
+        cloudGuardScanJob?.cancel()
+        cloudGuardScanJob = null
+    }
+
+    fun runDecisionStudioScan(
+        mode: com.example.albumassistant.data.service.DecisionModelCodec.StudioMode,
+        maxPhotos: Int,
+        customRules: List<String>,
+        customBuckets: List<String>
+    ) {
+        if (decisionStudioJob?.isActive == true) return
+        decisionStudioJob = viewModelScope.launch {
+            runCatching {
+                decisionStudioService.runStudioScan(
+                    mode = mode,
+                    maxPhotos = maxPhotos,
+                    customRules = customRules,
+                    customBuckets = customBuckets
+                )
+            }.onSuccess { result ->
+                _decisionStudioLastResult.value = result
+                if (!result.error.isNullOrBlank()) {
+                    _uiState.update { it.copy(error = result.error) }
+                }
+            }.onFailure { err ->
+                if (err !is kotlinx.coroutines.CancellationException) {
+                    _uiState.update { it.copy(error = "决策评估失败：${err.message}") }
+                }
+            }
+        }
+    }
+
+    fun cancelDecisionStudioScan() {
+        decisionStudioJob?.cancel()
+        decisionStudioJob = null
+    }
+
+    fun decisionStudioBatchFavorite(paths: List<String>) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            val cfg = configRepository.loadConfig()
+            configRepository.saveConfig(cfg.copy(favoriteImages = cfg.favoriteImages + paths))
+            _uiState.update { it.copy(message = "已收藏 ${paths.size} 张精选图片") }
+        }
+    }
+
+    fun decisionStudioBatchTag(paths: List<String>, tag: String) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            val n = decisionStudioService.applyTagToImages(paths, tag)
+            _uiState.update { it.copy(message = "已为 $n 张图片写入标签「$tag」") }
+        }
+    }
+
+    fun decisionStudioBatchMoveToAlbum(paths: List<String>, albumName: String) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            val n = decisionStudioService.moveImagesToAlbum(paths, albumName)
+            _uiState.update { it.copy(message = "已移动 $n 张图片到相册「$albumName」") }
+        }
+    }
+
+    fun decisionStudioBatchDelete(paths: List<String>) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            val n = decisionStudioService.deleteClutterImages(paths)
+            _decisionStudioLastResult.update { prev ->
+                prev?.copy(items = prev.items.filterNot { it.path in paths.toSet() })
+            }
+            _uiState.update { it.copy(message = "已清理 $n 张废片") }
+        }
+    }
     
     init {
         loadTasks()

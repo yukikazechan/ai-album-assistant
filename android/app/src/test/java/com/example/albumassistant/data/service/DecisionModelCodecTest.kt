@@ -26,7 +26,7 @@ class DecisionModelCodecTest {
             categories = listOf("动漫", "截图"),
             isGif = true
         )
-        assertEquals("gemini-decision-1", req.get("model").asString)
+        assertEquals("gemini-decision-2", req.get("model").asString)
         val input = req.getAsJsonArray("input")
         assertEquals(2, input.size())
         assertEquals("text", input[0].asJsonObject.get("type").asString)
@@ -189,7 +189,8 @@ class DecisionModelCodecTest {
         assertTrue(ApiProfile.isDecisionProvider(ApiProfile.PROVIDER_TYPESAFE_JEV))
         assertTrue(ApiProfile.isDecisionProvider(ApiProfile.PROVIDER_OPENAI_DECISIONS))
         assertFalse(ApiProfile.isDecisionProvider(ApiProfile.PROVIDER_ANTHROPIC))
-        assertEquals("gemini-decision-1", ApiProfile.defaultModelFor(ApiProfile.PROVIDER_GEMINI_DECISIONS))
+        assertEquals("gemini-decision-2", ApiProfile.defaultModelFor(ApiProfile.PROVIDER_GEMINI_DECISIONS))
+        assertTrue(ApiProfile.GEMINI_DECISIONS_PRESET_MODELS.containsAll(listOf("gemini-decision-2", "gemini-decision-1")))
         assertEquals("jev-latest", ApiProfile.defaultModelFor(ApiProfile.PROVIDER_TYPESAFE_JEV))
         assertEquals("gpt-6-luna", ApiProfile.defaultModelFor(ApiProfile.PROVIDER_OPENAI_DECISIONS))
         assertEquals("claude-sonnet-4-5", ApiProfile.defaultModelFor(ApiProfile.PROVIDER_ANTHROPIC))
@@ -206,6 +207,10 @@ class DecisionModelCodecTest {
         assertEquals(
             ApiProfile.PROVIDER_OPENAI_DECISIONS,
             ApiProfile.resolveEffectiveProvider(ApiProfile.PROVIDER_OPENAI, "openai/gpt-6-luna-decisions", "https://openrouter.ai/api/v1")
+        )
+        assertEquals(
+            ApiProfile.PROVIDER_GEMINI_DECISIONS,
+            ApiProfile.resolveEffectiveProvider(ApiProfile.PROVIDER_GEMINI, "gemini-decision-2", "https://generativelanguage.googleapis.com")
         )
         assertEquals(
             ApiProfile.PROVIDER_GEMINI_DECISIONS,

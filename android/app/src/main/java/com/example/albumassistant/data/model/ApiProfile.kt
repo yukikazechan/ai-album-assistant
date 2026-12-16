@@ -83,7 +83,8 @@ data class ApiProfile(
         val DEFAULT_OPENAI_DECISIONS_MODEL = "gpt-6-luna"
         val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
         val DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-5"
-        val DEFAULT_GEMINI_DECISIONS_MODEL = "gemini-decision-1"
+        val DEFAULT_GEMINI_DECISIONS_MODEL = "gemini-decision-2"
+        val GEMINI_DECISIONS_PRESET_MODELS = listOf("gemini-decision-2", "gemini-decision-1")
         val DEFAULT_JEV_MODEL = "jev-latest"
 
         fun isDecisionProvider(provider: String?): Boolean {
@@ -214,7 +215,7 @@ data class ApiProfile(
             PROVIDER_OPENAI_DECISIONS -> "/v1/decisions · 零输出决策协议（gpt-6-luna 及支持 Decisions 的网关）"
             PROVIDER_GEMINI -> "/v1beta/generateContent · 原生 response_schema 强约束多模态协议"
             PROVIDER_ANTHROPIC -> "/v1/messages · 原生 Tool Schema 结构化协议（Claude 系列）"
-            PROVIDER_GEMINI_DECISIONS -> "/v1beta/decisions · 零输出 Token 校准概率决策（gemini-decision-1）"
+            PROVIDER_GEMINI_DECISIONS -> "/v1beta/decisions · 0 输出 Token 校准决策（gemini-decision-2 / decision-1，支持智能选片与自定义筛图）"
             PROVIDER_TYPESAFE_JEV -> "/v1/systemone · System One 决策协议（jev-latest，支持官服与中转网关）"
             PROVIDER_LOCAL_ONNX -> "使用本地 ONNX Runtime 模型离线推理（支持 WD14 / Camie v2 / PixAI 模型包）"
             PROVIDER_LOCAL_MNN -> "使用阿里 MNN 引擎运行本地视觉大模型（Qwen3.5-0.8B/2B/4B · Qwen3-VL · LFM2-VL）"

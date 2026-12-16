@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Image
@@ -106,6 +107,16 @@ fun TasksScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     var showClearHistoryDialog by remember { mutableStateOf(false) }
     var showBatchToolsMenu by remember { mutableStateOf(false) }
+    var showCloudGuardSheet by remember { mutableStateOf(false) }
+    var showDecisionStudioSheet by remember { mutableStateOf(false) }
+    val cloudGuardConfig by viewModel.cloudGuardConfig.collectAsState()
+    val cloudGuardScanProgress by viewModel.cloudGuardScanProgress.collectAsState()
+    val cloudGuardLastSummary by viewModel.cloudGuardLastSummary.collectAsState()
+    val installedOnnxPackages by viewModel.installedOnnxPackages.collectAsState()
+    val onnxDownloadProgress by viewModel.onnxDownloadProgress.collectAsState()
+    val decisionStudioRunState by viewModel.decisionStudioRunState.collectAsState()
+    val decisionStudioLastResult by viewModel.decisionStudioLastResult.collectAsState()
+    val activeDecisionModelLabel by viewModel.activeDecisionModelLabel.collectAsState()
     val historyTaskCount = remember(uiState.tasks) { uiState.tasks.count { !it.isActive } }
 
     androidx.compose.runtime.LaunchedEffect(pendingTaskAction) {
@@ -281,6 +292,72 @@ fun TasksScreen(
                                         onClick = {
                                             showBatchToolsMenu = false
                                             viewModel.normalizeAllTaxonomy()
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    if (isEnTask) "Local Privacy & Doc Guard" else "本地分拣重要文件与隐私图",
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    if (isEnTask) "Sort docs/privacy locally via ONNX before cloud"
+                                                    else "本地 ONNX 拦截证件与隐私图不上云",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Default.Shield,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        onClick = {
+                                            showBatchToolsMenu = false
+                                            viewModel.refreshGuardAndStudioMeta()
+                                            showCloudGuardSheet = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    if (isEnTask) "Decision Studio" else "决策模型工坊（选片/清废）",
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    if (isEnTask) "Zero-output scoring, clutter & custom rules"
+                                                    else "0 输出极速选大片、找废片与规则分桶",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Default.AutoAwesome,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.tertiary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        onClick = {
+                                            showBatchToolsMenu = false
+                                            viewModel.refreshGuardAndStudioMeta()
+                                            showDecisionStudioSheet = true
                                         }
                                     )
                                     if (historyTaskCount > 0) {
@@ -577,6 +654,50 @@ fun TasksScreen(
                     normalizeBeforeOrganize = normFirst
                 )
             }
+        )
+    }
+
+    if (showCloudGuardSheet) {
+        com.example.albumassistant.ui.screens.settings.LocalCloudGuardBottomSheet(
+            config = cloudGuardConfig,
+            effectiveProtectedPath = viewModel.effectiveCloudGuardProtectedPath(),
+            installedOnnxPackages = installedOnnxPackages,
+            downloadProgress = onnxDownloadProgress,
+            scanProgress = cloudGuardScanProgress,
+            lastScanSummary = cloudGuardLastSummary,
+            onDismiss = { showCloudGuardSheet = false },
+            onUpdateConfig = { transform -> viewModel.updateCloudGuardConfig(transform) },
+            onDownloadSiglip2 = {
+                viewModel.downloadCloudGuardPreset(
+                    com.example.albumassistant.data.service.LocalOnnxClassifierService.PRESET_ID_SIGLIP2_BASE_224
+                )
+            },
+            onDownloadFastNsfw = {
+                viewModel.downloadCloudGuardPreset(
+                    com.example.albumassistant.data.service.LocalOnnxClassifierService.PRESET_ID_NSFW_FAST
+                )
+            },
+            onPauseDownload = { viewModel.pauseOnnxDownload() },
+            onRunLocalSortNow = { viewModel.runLocalCloudGuardSortNow() },
+            onCancelLocalSort = { viewModel.cancelLocalCloudGuardSort() }
+        )
+    }
+
+    if (showDecisionStudioSheet) {
+        com.example.albumassistant.ui.components.DecisionStudioBottomSheet(
+            runState = decisionStudioRunState,
+            lastResult = decisionStudioLastResult,
+            localCloudGuardEnabled = cloudGuardConfig.enabled,
+            activeDecisionModelLabel = activeDecisionModelLabel,
+            onDismiss = { showDecisionStudioSheet = false },
+            onRunScan = { mode, maxPhotos, rules, buckets ->
+                viewModel.runDecisionStudioScan(mode, maxPhotos, rules, buckets)
+            },
+            onCancelScan = { viewModel.cancelDecisionStudioScan() },
+            onBatchFavorite = { viewModel.decisionStudioBatchFavorite(it) },
+            onBatchTag = { paths, tag -> viewModel.decisionStudioBatchTag(paths, tag) },
+            onBatchMoveToAlbum = { paths, album -> viewModel.decisionStudioBatchMoveToAlbum(paths, album) },
+            onBatchDelete = { viewModel.decisionStudioBatchDelete(it) }
         )
     }
 

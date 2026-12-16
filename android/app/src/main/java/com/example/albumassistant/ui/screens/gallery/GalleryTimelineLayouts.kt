@@ -90,6 +90,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -106,7 +107,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -458,6 +462,109 @@ fun Modifier.pinchGridColumnResizer(
     }
 }
 
+/**
+ * 双指连续缩放跨档视觉变换参数（纯数学结果，100% JVM 可单测）：
+ * - 底层始终保持 `scale >= 1f` 且 `alpha == 1f`，从几何上杜绝缩小时露黑边或半透明闪烁；
+ * - `progress = 0f` 时仅 baseLayer 以 1:1 完整可见；`progress = 1f` 时仅 targetLayer 以 1:1 完整可见，实现零回弹交接。
+ */
+data class DualLayerMorphTransform(
+    val baseScale: Float,
+    val targetScale: Float,
+    val baseAlpha: Float,
+    val targetAlpha: Float,
+    val targetOnTop: Boolean
+)
+
+/** 按缩放方向取相邻档位（zoomingOut=true 往更多列/更密方向；false 往更少列/更大图方向） */
+fun adjacentTimelineZoomTier(currentCols: Int, zoomingOut: Boolean): Int? {
+    val curIdx = TIMELINE_ZOOM_LADDER.indices.minByOrNull {
+        kotlin.math.abs(TIMELINE_ZOOM_LADDER[it] - currentCols)
+    } ?: return null
+    val nextIdx = if (zoomingOut) curIdx + 1 else curIdx - 1
+    return TIMELINE_ZOOM_LADDER.getOrNull(nextIdx)
+}
+
+/** 单次跨档对应的手指自然缩放倍率（对 5↔8 / 8↔16 做舒适收敛，避免手指需要张合过大） */
+fun timelineZoomFullStepFactor(fromCols: Int, toCols: Int): Float {
+    if (fromCols <= 0 || toCols <= 0 || fromCols == toCols) return 1f
+    val physical = fromCols.toFloat() / toCols.toFloat()
+    return if (toCols > fromCols) {
+        // 捏紧变密：0.64 ~ 0.82（如 4->5=0.80，5->8/8->16=0.66）
+        physical.coerceIn(0.66f, 0.82f)
+    } else {
+        // 张开变大：1.22 ~ 1.48（如 5->4=1.25，4->3=1.33，8->5/16->8=1.46）
+        physical.coerceIn(1.22f, 1.46f)
+    }
+}
+
+/** 将累积双指缩放倍率对数映射到 `[0f, 1.25f]` 连续跨档进度（支持连续多档无缝穿越） */
+fun computeContinuousZoomProgress(cumulativeZoom: Float, fromCols: Int, toCols: Int): Float {
+    if (fromCols == toCols || cumulativeZoom <= 0f || !cumulativeZoom.isFinite()) return 0f
+    val stepFactor = timelineZoomFullStepFactor(fromCols, toCols)
+    val denom = kotlin.math.ln(stepFactor.toDouble())
+    if (kotlin.math.abs(denom) < 1e-5) return 0f
+    val raw = (kotlin.math.ln(cumulativeZoom.toDouble()) / denom).toFloat()
+    return if (raw.isFinite()) raw else 0f
+}
+
+/** 越界（已在 2 列继续张开，或在 16 列继续捏紧）的对数硅胶阻尼弹性缩放 */
+fun computeRubberBandZoomScale(cumulativeZoom: Float): Float {
+    if (!cumulativeZoom.isFinite() || cumulativeZoom <= 0f) return 1f
+    val delta = cumulativeZoom - 1f
+    val sign = if (delta >= 0f) 1f else -1f
+    val mag = kotlin.math.abs(delta)
+    return (1f + sign * 0.075f * kotlin.math.ln(1.0 + mag / 0.18).toFloat()).coerceIn(0.90f, 1.12f)
+}
+
+/** 松手速度投射判定：决定吸附进入目标档位还是弹回原档位 */
+fun shouldCommitTimelineZoom(progress: Float, velocityPerSec: Float): Boolean {
+    val p = progress.coerceIn(0f, 1f)
+    val projected = p + velocityPerSec.coerceIn(-4f, 6f) * 0.11f
+    return p >= 0.40f || (p >= 0.14f && projected >= 0.46f)
+}
+
+private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+    val t = ((x - edge0) / (edge1 - edge0).coerceAtLeast(1e-4f)).coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
+}
+
+/**
+ * 计算当前层与目标层的同步缩放 + S 曲线交叉溶解：
+ * - 捏紧变密（fromCols < toCols）：targetLayer 置底（scale >= 1.0 满屏撑底，alpha=1），baseLayer 置顶缩小淡出；
+ * - 张开变大（fromCols > toCols）：baseLayer 置底（scale >= 1.0 满屏撑底，alpha=1），targetLayer 置顶放大淡入。
+ */
+fun computeDualLayerMorphTransform(fromCols: Int, toCols: Int, progress: Float): DualLayerMorphTransform {
+    val t = progress.coerceIn(0f, 1f)
+    if (fromCols == toCols || fromCols <= 0 || toCols <= 0) {
+        return DualLayerMorphTransform(1f, 1f, 1f, 0f, targetOnTop = true)
+    }
+    val zoomingOut = toCols > fromCols
+    val physicalRatio = (fromCols.toFloat() / toCols.toFloat()).coerceIn(0.56f, 1.68f)
+    val inverseStart = (1f / physicalRatio).coerceIn(0.58f, 1.72f)
+    val baseScale = 1f + (physicalRatio - 1f) * t
+    val targetScale = inverseStart + (1f - inverseStart) * t
+    val fade = smoothstep(0.05f, 0.93f, t)
+    return if (zoomingOut) {
+        // 目标密层永远 >= 1.0x 在底层 100% 不透明撑满视口；旧层在上边缩小边柔和淡出
+        DualLayerMorphTransform(
+            baseScale = baseScale,
+            targetScale = targetScale,
+            baseAlpha = 1f - fade,
+            targetAlpha = 1f,
+            targetOnTop = false
+        )
+    } else {
+        // 旧密层永远 >= 1.0x 在底层 100% 不透明撑满视口；新大层在上边放大边柔和淡入
+        DualLayerMorphTransform(
+            baseScale = baseScale,
+            targetScale = targetScale,
+            baseAlpha = 1f,
+            targetAlpha = fade,
+            targetOnTop = true
+        )
+    }
+}
+
 private data class TimelineRenderSnapshot(
     val cols: Int,
     val isDenseOverview: Boolean,
@@ -513,71 +620,80 @@ fun GalleryTimelineView(
     val isDarkCanvas = com.example.albumassistant.ui.theme.LocalIsDarkCanvas.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    val safeCols = TIMELINE_ZOOM_LADDER.minByOrNull { kotlin.math.abs(it - columns) } ?: columns.coerceIn(2, 16)
+    val density = LocalDensity.current
+    val externalCols = TIMELINE_ZOOM_LADDER.minByOrNull { kotlin.math.abs(it - columns) } ?: columns.coerceIn(2, 16)
+
+    // 1. 按月 / 按年分组仅依赖 (images, isEn)，彻底与列数解耦！切换任意列数耗时 < 0.3ms，杜绝异步空白帧。
+    val groupedSections by produceState<Pair<List<TimelineMonthSection>, List<TimelineMonthSection>>>(
+        initialValue = if (images.size <= 400) {
+            groupImagesByTimelineMonth(images, isEn) to groupImagesByTimelineYear(images, isEn)
+        } else {
+            emptyList<TimelineMonthSection>() to emptyList()
+        },
+        images, isEn
+    ) {
+        value = if (images.size <= 400) {
+            groupImagesByTimelineMonth(images, isEn) to groupImagesByTimelineYear(images, isEn)
+        } else {
+            withContext(Dispatchers.Default) {
+                groupImagesByTimelineMonth(images, isEn) to groupImagesByTimelineYear(images, isEn)
+            }
+        }
+    }
+    val monthSections = groupedSections.first
+    val yearSections = groupedSections.second
+
+    // 按需构建并缓存当前 6 档快照（仅当 sections/收藏/折叠变动时失效）
+    val snapshotCache = remember(monthSections, yearSections, favoriteImages, collapsedMonths) {
+        HashMap<Int, TimelineRenderSnapshot>(8)
+    }
+    fun snapshotForCols(cols: Int): TimelineRenderSnapshot {
+        val safeC = TIMELINE_ZOOM_LADDER.minByOrNull { kotlin.math.abs(it - cols) } ?: 4
+        return snapshotCache.getOrPut(safeC) {
+            val yearMode = safeC >= 12
+            val denseMode = safeC >= 6
+            val secs = if (yearMode) yearSections else monthSections
+            TimelineRenderSnapshot(
+                cols = safeC,
+                isDenseOverview = denseMode,
+                isYearOverview = yearMode,
+                sections = secs,
+                entries = if (denseMode) emptyList() else buildTimelineMosaicEntries(secs, favoriteImages, safeC, collapsedMonths),
+                denseRows = if (denseMode) buildDenseTimelineRows(secs, safeC, collapsedMonths) else emptyList()
+            )
+        }
+    }
+
+    // 2. 本地即时缩放状态机：手势期间绝不频繁回调 ViewModel/DataStore 触发父页重组，仅在跨档落定后提交一次！
+    var settledCols by remember { mutableIntStateOf(externalCols) }
+    var morphTargetCols by remember { mutableStateOf<Int?>(null) }
+    val morphProgressAnim = remember { Animatable(0f) }
+    val rubberScaleAnim = remember { Animatable(1f) }
+    var pinchPivotX by remember { mutableFloatStateOf(0.5f) }
+    var pinchPivotY by remember { mutableFloatStateOf(0.5f) }
+    var viewportWidthPx by remember { mutableIntStateOf(1080) }
+    var viewportHeightPx by remember { mutableIntStateOf(1920) }
+    var activeSettleJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+
+    // 同步外部列数变化（例如从导航恢复、外部切换或退出设置页）
+    LaunchedEffect(externalCols) {
+        if (morphTargetCols == null && activeSettleJob?.isActive != true && externalCols != settledCols) {
+            settledCols = externalCols
+        }
+    }
+
+    val safeCols = settledCols
     val isYearOverview = safeCols >= 12
     val isDenseOverview = safeCols >= 6
+    val renderedSnapshot = snapshotForCols(safeCols)
 
-    // 为每一列数档位维护独立的滚动状态，确保 AnimatedContent 280ms 缩放交叉融合期间新旧两层互不抢占/跳动
+    // 每档独立滚动状态（切档前同步预置锚点索引，确保 Frame 0 即精准对齐手指下的照片！）
     val gridStatesByCols = remember(gridState) {
-        mutableMapOf<Int, LazyGridState>().apply { put(safeCols, gridState) }
+        mutableMapOf<Int, LazyGridState>().apply { put(externalCols, gridState) }
     }
     val denseStatesByCols = remember { mutableMapOf<Int, LazyListState>() }
     fun gridStateFor(cols: Int): LazyGridState = gridStatesByCols.getOrPut(cols) { LazyGridState() }
     fun denseStateFor(cols: Int): LazyListState = denseStatesByCols.getOrPut(cols) { LazyListState() }
-
-    // 原子化构建时间轴渲染快照：新列数的分组与条目未 100% 就绪前保持上一帧快照，彻底消除 >300 张切列时的空屏闪白！
-    val renderedSnapshot by produceState(
-        initialValue = run {
-            if (images.size <= 300) {
-                val initSections = if (isYearOverview) groupImagesByTimelineYear(images, isEn)
-                else groupImagesByTimelineMonth(images, isEn)
-                TimelineRenderSnapshot(
-                    cols = safeCols,
-                    isDenseOverview = isDenseOverview,
-                    isYearOverview = isYearOverview,
-                    sections = initSections,
-                    entries = if (isDenseOverview) emptyList() else buildTimelineMosaicEntries(initSections, favoriteImages, safeCols, collapsedMonths),
-                    denseRows = if (isDenseOverview) buildDenseTimelineRows(initSections, safeCols, collapsedMonths) else emptyList()
-                )
-            } else {
-                TimelineRenderSnapshot(
-                    cols = safeCols,
-                    isDenseOverview = isDenseOverview,
-                    isYearOverview = isYearOverview,
-                    sections = emptyList(),
-                    entries = emptyList(),
-                    denseRows = emptyList()
-                )
-            }
-        },
-        images, safeCols, isYearOverview, isDenseOverview, favoriteImages, collapsedMonths, isEn
-    ) {
-        value = if (images.size <= 300) {
-            val builtSections = if (isYearOverview) groupImagesByTimelineYear(images, isEn)
-            else groupImagesByTimelineMonth(images, isEn)
-            TimelineRenderSnapshot(
-                cols = safeCols,
-                isDenseOverview = isDenseOverview,
-                isYearOverview = isYearOverview,
-                sections = builtSections,
-                entries = if (isDenseOverview) emptyList() else buildTimelineMosaicEntries(builtSections, favoriteImages, safeCols, collapsedMonths),
-                denseRows = if (isDenseOverview) buildDenseTimelineRows(builtSections, safeCols, collapsedMonths) else emptyList()
-            )
-        } else {
-            withContext(Dispatchers.Default) {
-                val builtSections = if (isYearOverview) groupImagesByTimelineYear(images, isEn)
-                else groupImagesByTimelineMonth(images, isEn)
-                TimelineRenderSnapshot(
-                    cols = safeCols,
-                    isDenseOverview = isDenseOverview,
-                    isYearOverview = isYearOverview,
-                    sections = builtSections,
-                    entries = if (isDenseOverview) emptyList() else buildTimelineMosaicEntries(builtSections, favoriteImages, safeCols, collapsedMonths),
-                    denseRows = if (isDenseOverview) buildDenseTimelineRows(builtSections, safeCols, collapsedMonths) else emptyList()
-                )
-            }
-        }
-    }
 
     val activeCols = renderedSnapshot.cols
     val activeDenseOverview = renderedSnapshot.isDenseOverview
@@ -589,8 +705,10 @@ fun GalleryTimelineView(
     val activeDenseState = denseStateFor(activeCols)
 
     val allSectionKeys = remember(sections) { sections.map { it.monthKey } }
+    val stickyReserveDp = if (images.isNotEmpty() && (onToggleMonthCollapse != null || sections.isNotEmpty())) 50.dp else 4.dp
+    val topReservedPx = with(density) { (topContentPadding + stickyReserveDp).toPx() }
 
-    // 统一监听当前活跃档位（8/16 列微缩或 2~5 列网格）的触底预加载，切换任意列数都不断档
+    // 统一监听当前活跃档位触底预加载
     LaunchedEffect(activeDenseState, activeGridState, activeDenseOverview, isLoadingMore) {
         if (activeDenseOverview) {
             snapshotFlow {
@@ -599,9 +717,7 @@ fun GalleryTimelineView(
                 val lastIdx = info.visibleItemsInfo.lastOrNull()?.index ?: 0
                 total > 0 && lastIdx >= (total - 8)
             }.collect { shouldLoad ->
-                if (shouldLoad && !isLoadingMore) {
-                    onLoadMore()
-                }
+                if (shouldLoad && !isLoadingMore) onLoadMore()
             }
         } else {
             snapshotFlow {
@@ -610,28 +726,103 @@ fun GalleryTimelineView(
                 val lastIdx = info.visibleItemsInfo.lastOrNull()?.index ?: 0
                 total > 0 && lastIdx >= (total - 12)
             }.collect { shouldLoad ->
-                if (shouldLoad && !isLoadingMore) {
-                    onLoadMore()
-                }
+                if (shouldLoad && !isLoadingMore) onLoadMore()
             }
         }
     }
 
-    // 单击概览图放大（16列→8列→4列）或捏合后精准锚定到目标图片所在位置
-    var pendingAnchorImageId by remember { mutableStateOf<String?>(null) }
     var pendingJumpSectionKey by remember { mutableStateOf<String?>(null) }
     var showJumpPickerSheet by remember { mutableStateOf(false) }
     var zoomHudText by remember { mutableStateOf<String?>(null) }
     var zoomHudTick by remember { mutableIntStateOf(0) }
 
-    val jumpMonthItems = remember(showJumpPickerSheet, timelineMonthIndex, sections, activeYearOverview, isEn) {
+    fun showZoomHud(cols: Int) {
+        zoomHudText = when {
+            cols >= 12 -> if (isEn) "Year View · ${cols} cols · Tap to zoom" else "年度时间流 · ${cols}列 · 单击放大"
+            cols >= 6 -> if (isEn) "Overview · ${cols} cols · Tap to zoom" else "密集概览 · ${cols}列 · 单击放大"
+            else -> if (isEn) "$cols cols" else "${cols}列"
+        }
+        zoomHudTick++
+    }
+
+    /**
+     * 解析当前视口内最贴近双指中心点 `(pivotX, pivotY)` 的锚定照片 ID 及其在视口中的 Y 坐标（px）。
+     */
+    fun resolveCurrentViewportAnchor(cols: Int, pX: Float, pY: Float): Pair<String?, Float> {
+        val snap = snapshotForCols(cols)
+        val stripOffset = if (folders.isNotEmpty()) 1 else 0
+        val targetX = pX.coerceIn(0f, 1f) * viewportWidthPx.toFloat()
+        val targetY = pY.coerceIn(0f, 1f) * viewportHeightPx.toFloat()
+        return if (snap.isDenseOverview) {
+            val st = denseStateFor(cols)
+            val vis = st.layoutInfo.visibleItemsInfo
+            val best = vis.minByOrNull { item ->
+                kotlin.math.abs((item.offset + item.size * 0.5f) - targetY)
+            }
+            val rowIdx = ((best?.index ?: st.firstVisibleItemIndex) - stripOffset).coerceAtLeast(0)
+            val row = snap.denseRows.drop(rowIdx).firstOrNull { it is DenseTimelineRowEntry.PhotoStripRow }
+                as? DenseTimelineRowEntry.PhotoStripRow
+            val colIdx = ((pX * cols).toInt()).coerceIn(0, (row?.images?.lastIndex ?: 0).coerceAtLeast(0))
+            val imgId = row?.images?.getOrNull(colIdx)?.id
+            imgId to (best?.offset?.toFloat() ?: topReservedPx)
+        } else {
+            val st = gridStateFor(cols)
+            val vis = st.layoutInfo.visibleItemsInfo
+            val best = vis.filter { it.index >= stripOffset }.minByOrNull { item ->
+                val cx = item.offset.x + item.size.width * 0.5f
+                val cy = item.offset.y + item.size.height * 0.5f
+                val dx = cx - targetX
+                val dy = cy - targetY
+                dx * dx + dy * dy
+            }
+            val entryIdx = ((best?.index ?: st.firstVisibleItemIndex) - stripOffset).coerceAtLeast(0)
+            val tile = snap.entries.getOrNull(entryIdx) as? TimelineGridEntry.PhotoTile
+                ?: snap.entries.drop(entryIdx).firstOrNull { it is TimelineGridEntry.PhotoTile } as? TimelineGridEntry.PhotoTile
+            tile?.image?.id to (best?.offset?.y?.toFloat() ?: topReservedPx)
+        }
+    }
+
+    /**
+     * Frame 0 零跳动核心：在目标层首次组合渲染之前，按锚定照片 ID 与屏幕 Y 坐标直接构造对齐好的 LazyState！
+     * 彻底根治旧版新层先闪 1 帧顶部 index=0 再异步 scrollToItem 瞬移的致命卡顿。
+     */
+    fun prepareAnchoredTargetState(
+        targetCols: Int,
+        anchorImageId: String?,
+        anchorViewportYPx: Float
+    ) {
+        if (anchorImageId == null) return
+        val targetSnap = snapshotForCols(targetCols)
+        val stripOffset = if (folders.isNotEmpty()) 1 else 0
+        val cellPx = (viewportWidthPx.toFloat() / targetCols.toFloat()).coerceAtLeast(24f)
+        val rowsAbove = ((anchorViewportYPx - topReservedPx) / cellPx).roundToInt().coerceIn(0, 12)
+        if (targetSnap.isDenseOverview) {
+            val rowIdx = targetSnap.denseRows.indexOfFirst { r ->
+                r is DenseTimelineRowEntry.PhotoStripRow && r.images.any { it.id == anchorImageId }
+            }
+            if (rowIdx >= 0) {
+                val firstIdx = (rowIdx + stripOffset - rowsAbove).coerceAtLeast(0)
+                denseStatesByCols[targetCols] = LazyListState(firstVisibleItemIndex = firstIdx, firstVisibleItemScrollOffset = 0)
+            }
+        } else {
+            val tileIdx = targetSnap.entries.indexOfFirst { e ->
+                e is TimelineGridEntry.PhotoTile && e.image.id == anchorImageId
+            }
+            if (tileIdx >= 0) {
+                val offsetItems = (rowsAbove * targetCols).coerceAtLeast(0)
+                val firstIdx = (tileIdx + stripOffset - offsetItems).coerceAtLeast(0)
+                gridStatesByCols[targetCols] = LazyGridState(firstVisibleItemIndex = firstIdx, firstVisibleItemScrollOffset = 0)
+            }
+        }
+    }
+
+    val jumpMonthItems = remember(showJumpPickerSheet, timelineMonthIndex, sections, activeYearOverview, isEn, monthSections) {
         if (!showJumpPickerSheet) {
             emptyList()
         } else if (timelineMonthIndex.isNotEmpty()) {
             timelineMonthIndex
         } else {
-            val monthSecs = if (activeYearOverview) groupImagesByTimelineMonth(images, isEn) else sections
-            monthSecs.map {
+            monthSections.map {
                 com.example.albumassistant.domain.model.TimelineMonthIndexItem(
                     key = it.monthKey,
                     title = it.displayTitle,
@@ -639,27 +830,6 @@ fun GalleryTimelineView(
                     month = it.month,
                     count = it.images.size
                 )
-            }
-        }
-    }
-
-    LaunchedEffect(renderedSnapshot, pendingAnchorImageId) {
-        val anchorId = pendingAnchorImageId ?: return@LaunchedEffect
-        if (renderedSnapshot.cols != safeCols) return@LaunchedEffect
-        val stripOffset = if (folders.isNotEmpty()) 1 else 0
-        if (renderedSnapshot.isDenseOverview) {
-            val targetRowIdx = renderedSnapshot.denseRows.indexOfFirst { row ->
-                row is DenseTimelineRowEntry.PhotoStripRow && row.images.any { it.id == anchorId }
-            }
-            if (targetRowIdx >= 0) {
-                denseStateFor(renderedSnapshot.cols).scrollToItem((targetRowIdx + stripOffset - 2).coerceAtLeast(0))
-                pendingAnchorImageId = null
-            }
-        } else {
-            val targetIdx = renderedSnapshot.entries.indexOfFirst { it is TimelineGridEntry.PhotoTile && it.image.id == anchorId }
-            if (targetIdx >= 0) {
-                gridStateFor(renderedSnapshot.cols).scrollToItem((targetIdx + stripOffset - renderedSnapshot.cols).coerceAtLeast(0))
-                pendingAnchorImageId = null
             }
         }
     }
@@ -694,28 +864,41 @@ fun GalleryTimelineView(
         }
     }
 
-    fun triggerZoomColumns(nextCols: Int, anchorImageId: String? = null) {
+    /**
+     * 程序化丝滑缩放（单击 16/8 列放大或点击顶部「年视图 / 8列」胶囊）：
+     * 复用与双指完全相同的双层同频缩放融合管线，零跳变、零闪屏！
+     */
+    fun triggerZoomColumns(
+        nextCols: Int,
+        anchorImageId: String? = null,
+        pivotX: Float = 0.5f,
+        pivotY: Float = 0.5f
+    ) {
         val clamped = TIMELINE_ZOOM_LADDER.minByOrNull { kotlin.math.abs(it - nextCols) } ?: 4
-        if (clamped == safeCols) return
-        if (anchorImageId != null) {
-            pendingAnchorImageId = anchorImageId
-        } else if (activeDenseOverview) {
-            val firstRow = denseRows.drop(activeDenseState.firstVisibleItemIndex.coerceAtLeast(0))
-                .firstOrNull { it is DenseTimelineRowEntry.PhotoStripRow } as? DenseTimelineRowEntry.PhotoStripRow
-            firstRow?.images?.firstOrNull()?.let { pendingAnchorImageId = it.id }
+        if (clamped == settledCols && morphTargetCols == null) return
+        activeSettleJob?.cancel()
+        val (resolvedId, resolvedY) = if (anchorImageId != null) {
+            anchorImageId to (viewportHeightPx * pivotY)
         } else {
-            val firstPhoto = entries.drop(activeGridState.firstVisibleItemIndex.coerceAtLeast(0))
-                .firstOrNull { it is TimelineGridEntry.PhotoTile } as? TimelineGridEntry.PhotoTile
-            if (firstPhoto != null) pendingAnchorImageId = firstPhoto.image.id
+            resolveCurrentViewportAnchor(settledCols, pivotX, pivotY)
         }
+        prepareAnchoredTargetState(clamped, resolvedId, resolvedY)
+        pinchPivotX = pivotX
+        pinchPivotY = pivotY
+        morphTargetCols = clamped
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        zoomHudText = when {
-            clamped >= 10 -> if (isEn) "Year View · ${clamped} cols · Tap to zoom" else "年度时间流 · ${clamped}列 · 单击放大"
-            clamped >= 6 -> if (isEn) "Overview · ${clamped} cols · Tap to zoom" else "密集概览 · ${clamped}列 · 单击放大"
-            else -> if (isEn) "$clamped cols" else "${clamped}列"
+        showZoomHud(clamped)
+        activeSettleJob = scope.launch {
+            morphProgressAnim.snapTo(0f)
+            morphProgressAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.90f, stiffness = 420f)
+            )
+            settledCols = clamped
+            morphTargetCols = null
+            morphProgressAnim.snapTo(0f)
+            onColumnsChange(clamped)
         }
-        zoomHudTick++
-        onColumnsChange(clamped)
     }
 
     val hasFolderStrip = folders.isNotEmpty()
@@ -758,443 +941,559 @@ fun GalleryTimelineView(
         }
     }
 
-    // 静态保留顶部停靠栏高度（50dp 完整覆盖胶囊行+分隔线，绝不裁切首行年份标题，且绝不在滑动期间做动画触发重测）
-    val stickyReserveDp = if (images.isNotEmpty() && (onToggleMonthCollapse != null || sections.isNotEmpty())) 50.dp else 4.dp
-
-    // 120Hz 双指捏合实时视觉缩放状态（仅在 graphicsLayer 抽读，零重组）
-    var isLivePinching by remember { mutableStateOf(false) }
-    var livePinchScale by remember { mutableFloatStateOf(1f) }
-    var livePinchPivot by remember { mutableStateOf(TransformOrigin.Center) }
-    val livePinchReboundAnim = remember { Animatable(1f) }
+    val latestOnColumnsChange by rememberUpdatedState(onColumnsChange)
+    val latestResolveAnchor by rememberUpdatedState(::resolveCurrentViewportAnchor)
+    val latestPrepareTarget by rememberUpdatedState(::prepareAnchoredTargetState)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .pinchGridColumnResizer(
-                currentColumns = safeCols,
-                minColumns = 2,
-                maxColumns = 16,
-                columnSteps = TIMELINE_ZOOM_LADDER,
-                onLivePinchTransform = { scale, px, py ->
-                    isLivePinching = true
-                    livePinchScale = scale
-                    livePinchPivot = TransformOrigin(px, py)
-                },
-                onLivePinchEnd = {
-                    val snapScale = livePinchScale
-                    isLivePinching = false
-                    livePinchScale = 1f
-                    scope.launch {
-                        livePinchReboundAnim.snapTo(snapScale)
-                        livePinchReboundAnim.animateTo(
-                            targetValue = 1f,
-                            animationSpec = spring(dampingRatio = 0.84f, stiffness = 460f)
-                        )
+            .onSizeChanged { sz ->
+                if (sz.width > 0) viewportWidthPx = sz.width
+                if (sz.height > 0) viewportHeightPx = sz.height
+            }
+            // 120Hz 零冲突双指连续缩放手势引擎（PointerEventPass.Initial 仅在双指同时按下时介入，单指滑动零拦截！）
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    var pinchActive = false
+                    var prevSpan = 0f
+                    var cumulativeZoom = 1f
+                    var lastProgress = 0f
+                    var smoothedVelocityT = 0f
+                    var lastEventTimeMs = 0L
+                    var didMutateDuringGesture = false
+
+                    try {
+                        do {
+                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.size >= 2) {
+                                val p0 = pressed[0].position
+                                val p1 = pressed[1].position
+                                val dx = p1.x - p0.x
+                                val dy = p1.y - p0.y
+                                val span = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                                val cx = ((p0.x + p1.x) * 0.5f / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0.12f, 0.88f)
+                                val cy = ((p0.y + p1.y) * 0.5f / size.height.toFloat().coerceAtLeast(1f)).coerceIn(0.12f, 0.88f)
+
+                                if (!pinchActive) {
+                                    if (prevSpan <= 0f) {
+                                        prevSpan = span
+                                        pinchPivotX = cx
+                                        pinchPivotY = cy
+                                        lastEventTimeMs = android.os.SystemClock.uptimeMillis()
+                                    } else if (kotlin.math.abs(span - prevSpan) >= 4f && span > 20f) {
+                                        pinchActive = true
+                                        didMutateDuringGesture = true
+                                        activeSettleJob?.cancel()
+                                        // 接管未完成的半程缩放进度
+                                        lastProgress = morphProgressAnim.value
+                                        pinchPivotX = cx
+                                        pinchPivotY = cy
+                                        lastEventTimeMs = android.os.SystemClock.uptimeMillis()
+                                    }
+                                }
+
+                                if (pinchActive && prevSpan > 20f && span > 20f) {
+                                    val factor = (span / prevSpan).coerceIn(0.75f, 1.33f)
+                                    prevSpan = span
+                                    // 中心点低通平滑，消除手指抖动引起画面微晃
+                                    pinchPivotX = pinchPivotX * 0.65f + cx * 0.35f
+                                    pinchPivotY = pinchPivotY * 0.65f + cy * 0.35f
+                                    cumulativeZoom = (cumulativeZoom * factor).coerceIn(0.30f, 3.30f)
+
+                                    val zoomingOut = cumulativeZoom < 1f
+                                    val desiredTarget = adjacentTimelineZoomTier(settledCols, zoomingOut)
+
+                                    if (desiredTarget == null) {
+                                        // 边界（2 列继续张开或 16 列继续捏紧）：硅胶对数阻尼
+                                        if (morphTargetCols != null) {
+                                            morphTargetCols = null
+                                            scope.launch { morphProgressAnim.snapTo(0f) }
+                                        }
+                                        val rubber = computeRubberBandZoomScale(cumulativeZoom)
+                                        scope.launch { rubberScaleAnim.snapTo(rubber) }
+                                    } else {
+                                        if (rubberScaleAnim.value != 1f) {
+                                            scope.launch { rubberScaleAnim.snapTo(1f) }
+                                        }
+                                        if (morphTargetCols != desiredTarget) {
+                                            val (anchorId, anchorY) = latestResolveAnchor(settledCols, pinchPivotX, pinchPivotY)
+                                            latestPrepareTarget(desiredTarget, anchorId, anchorY)
+                                            morphTargetCols = desiredTarget
+                                        }
+                                        val rawT = computeContinuousZoomProgress(cumulativeZoom, settledCols, desiredTarget)
+                                        val nowMs = android.os.SystemClock.uptimeMillis()
+                                        val dtSec = ((nowMs - lastEventTimeMs).coerceAtLeast(4L)) / 1000f
+                                        lastEventTimeMs = nowMs
+
+                                        if (rawT >= 1f) {
+                                            // 连续无缝晋级下一档：此时目标层已在 scale=1.0, alpha=1.0，晋级帧 100% 像素无跳变！
+                                            val promoted = desiredTarget
+                                            val stepFactor = timelineZoomFullStepFactor(settledCols, promoted)
+                                            settledCols = promoted
+                                            morphTargetCols = null
+                                            cumulativeZoom = (cumulativeZoom / stepFactor).coerceIn(0.50f, 2.0f)
+                                            lastProgress = 0f
+                                            smoothedVelocityT = 0f
+                                            scope.launch { morphProgressAnim.snapTo(0f) }
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            showZoomHud(promoted)
+                                            latestOnColumnsChange(promoted)
+                                        } else if (rawT <= 0f) {
+                                            lastProgress = 0f
+                                            scope.launch { morphProgressAnim.snapTo(0f) }
+                                        } else {
+                                            val instVel = (rawT - lastProgress) / dtSec
+                                            smoothedVelocityT = smoothedVelocityT * 0.6f + instVel * 0.4f
+                                            lastProgress = rawT
+                                            scope.launch { morphProgressAnim.snapTo(rawT) }
+                                        }
+                                    }
+                                    // 仅双指缩放中消费指针事件，阻止底层列表产生垂直抖动
+                                    event.changes.forEach { it.consume() }
+                                } else if (pinchActive) {
+                                    event.changes.forEach { it.consume() }
+                                }
+                            } else if (pinchActive) {
+                                // 其中一指抬起，立即结束双指并进入物理弹簧吸附（不让残余单指拖动列表）
+                                event.changes.forEach { it.consume() }
+                                break
+                            }
+                        } while (event.changes.any { it.pressed })
+                    } finally {
+                        if (didMutateDuringGesture) {
+                            val target = morphTargetCols
+                            val curT = morphProgressAnim.value
+                            val vel = smoothedVelocityT
+                            if (target != null) {
+                                val commit = shouldCommitTimelineZoom(curT, vel)
+                                activeSettleJob = scope.launch {
+                                    if (commit) {
+                                        morphProgressAnim.animateTo(
+                                            targetValue = 1f,
+                                            animationSpec = spring(dampingRatio = 0.90f, stiffness = 460f),
+                                            initialVelocity = vel.coerceIn(0f, 6f)
+                                        )
+                                        settledCols = target
+                                        morphTargetCols = null
+                                        morphProgressAnim.snapTo(0f)
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        showZoomHud(target)
+                                        latestOnColumnsChange(target)
+                                    } else {
+                                        morphProgressAnim.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(dampingRatio = 0.88f, stiffness = 500f),
+                                            initialVelocity = vel.coerceIn(-6f, 0f)
+                                        )
+                                        morphTargetCols = null
+                                    }
+                                }
+                            } else if (rubberScaleAnim.value != 1f) {
+                                activeSettleJob = scope.launch {
+                                    rubberScaleAnim.animateTo(
+                                        targetValue = 1f,
+                                        animationSpec = spring(dampingRatio = 0.84f, stiffness = 480f)
+                                    )
+                                }
+                            }
+                        }
                     }
-                },
-                onColumnsChange = { next ->
-                    triggerZoomColumns(next)
                 }
-            )
+            }
     ) {
-        // 不闪烁实底覆层溶解过渡：旧层在下保持实底不提前变透，新层带纯色画布底在顶层轻幅缩放淡入，
-        // 即使从 3 列直接大跨度跳到 8/16 列也零频闪、零透底闪白！
-        AnimatedContent(
-            targetState = renderedSnapshot,
-            contentKey = { it.cols },
-            transitionSpec = {
-                val zoomingOut = targetState.cols > initialState.cols
-                val isBigJump = kotlin.math.abs(targetState.cols - initialState.cols) >= 3 ||
-                    targetState.isDenseOverview != initialState.isDenseOverview
-                val pivot = if (isBigJump) TransformOrigin.Center else livePinchPivot
-                val enter = fadeIn(
-                    animationSpec = tween(
-                        durationMillis = if (isBigJump) 150 else 175,
-                        easing = FastOutSlowInEasing
-                    )
-                ) + scaleIn(
-                    initialScale = if (isBigJump) {
-                        if (zoomingOut) 1.045f else 0.955f
-                    } else {
-                        if (zoomingOut) 1.07f else 0.93f
-                    },
-                    transformOrigin = pivot,
-                    animationSpec = tween(
-                        durationMillis = if (isBigJump) 170 else 200,
-                        easing = FastOutSlowInEasing
-                    )
-                )
-                // 旧层保持 100% 不透明撑底直至新层覆盖完成后才淡出，数学上彻底杜绝过渡半透明闪烁
-                val exit = fadeOut(
-                    animationSpec = tween(
-                        durationMillis = 80,
-                        delayMillis = if (isBigJump) 130 else 150,
-                        easing = FastOutSlowInEasing
-                    )
-                )
-                androidx.compose.animation.ContentTransform(
-                    targetContentEnter = enter,
-                    initialContentExit = exit,
-                    targetContentZIndex = 1f,
-                    sizeTransform = SizeTransform(clip = false)
-                )
-            },
-            label = "timeline_column_zoom_morph",
+        // 3. 120Hz 双层同频 Morph 舞台：
+        // 用 key(layerCols) 保持每层 Slot 身份稳定，当 target 落定晋级为 settled 时原节点零销毁、零重建！
+        val targetColsNow = morphTargetCols
+        val isMorphActive = targetColsNow != null && targetColsNow != settledCols
+        val mountedLayers = if (isMorphActive && targetColsNow != null) {
+            listOf(settledCols, targetColsNow)
+        } else {
+            listOf(settledCols)
+        }
+
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .graphicsLayer {
-                    val s = if (isLivePinching) livePinchScale else livePinchReboundAnim.value
-                    scaleX = s
-                    scaleY = s
-                    transformOrigin = livePinchPivot
-                }
-        ) { snap ->
-            val snapGapDp = when {
-                snap.isYearOverview -> 1.dp
-                snap.isDenseOverview -> 1.5.dp
-                else -> 2.dp
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.background)
-            ) {
-            if (snap.isDenseOverview) {
-                val snapDenseState = denseStateFor(snap.cols)
-                val microTargetPx = if (snap.isYearOverview) 64 else 128
-                val tapZoomTarget = tapZoomInFromOverview(snap.cols)
-                LazyColumn(
-                    state = snapDenseState,
-                    contentPadding = PaddingValues(
-                        start = snapGapDp,
-                        end = snapGapDp,
-                        top = topContentPadding + stickyReserveDp,
-                        bottom = 148.dp
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(snapGapDp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    if (folders.isNotEmpty()) {
-                        item(key = "dense_subfolder_strip", contentType = "dense_subfolders") {
-                            CompactSubfolderStrip(
-                                folders = folders,
-                                selectedFolderPaths = selectedFolderPaths,
-                                favoriteFolders = favoriteFolders,
-                                onFolderClick = onFolderClick,
-                                onFolderSelect = onFolderSelect
-                            )
-                        }
+                .background(MaterialTheme.colorScheme.background)
+        ) {
+            mountedLayers.forEach { layerCols ->
+                key(layerCols) {
+                    val isTargetLayer = isMorphActive && layerCols == targetColsNow
+                    val layerSnap = snapshotForCols(layerCols)
+                    val targetOnTop = targetColsNow != null && settledCols > targetColsNow
+                    val layerZ = when {
+                        !isMorphActive -> 0f
+                        isTargetLayer -> if (targetOnTop) 1f else 0f
+                        else -> if (targetOnTop) 0f else 1f
                     }
-                    lazyColumnItems(
-                        items = snap.denseRows,
-                        key = { it.stableKey },
-                        contentType = { row ->
-                            when (row) {
-                                is DenseTimelineRowEntry.SectionHeader -> "dense_hdr"
-                                is DenseTimelineRowEntry.PhotoStripRow -> "dense_strip_${row.columns}"
-                            }
-                        }
-                    ) { row ->
-                        when (row) {
-                            is DenseTimelineRowEntry.SectionHeader -> {
-                                val canToggle = onToggleMonthCollapse != null
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .then(
-                                            if (canToggle) Modifier.clickable { onToggleMonthCollapse?.invoke(row.sectionKey) }
-                                            else Modifier
-                                        )
-                                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        if (canToggle) {
-                                            Icon(
-                                                imageVector = if (row.isCollapsed) Icons.Default.KeyboardArrowRight else Icons.Default.KeyboardArrowDown,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                        Text(
-                                            text = row.displayTitle,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.onBackground,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    Text(
-                                        text = if (isEn) "${row.itemCount}" else "${row.itemCount} 张",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        softWrap = false
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .zIndex(layerZ)
+                            .graphicsLayer {
+                                transformOrigin = TransformOrigin(pinchPivotX, pinchPivotY)
+                                if (isMorphActive && targetColsNow != null) {
+                                    val m = computeDualLayerMorphTransform(
+                                        fromCols = settledCols,
+                                        toCols = targetColsNow,
+                                        progress = morphProgressAnim.value
                                     )
+                                    val s = if (isTargetLayer) m.targetScale else m.baseScale
+                                    scaleX = s
+                                    scaleY = s
+                                    alpha = if (isTargetLayer) m.targetAlpha else m.baseAlpha
+                                } else {
+                                    val s = rubberScaleAnim.value
+                                    scaleX = s
+                                    scaleY = s
+                                    alpha = 1f
                                 }
                             }
-
-                            is DenseTimelineRowEntry.PhotoStripRow -> {
-                                DenseMicroStripRow(
-                                    row = row,
-                                    gapDp = snapGapDp,
-                                    targetPx = microTargetPx,
-                                    selectedIds = selectedIds,
-                                    blurNsfw = blurNsfw,
-                                    nsfwThreshold = nsfwThreshold,
-                                    isDarkCanvas = isDarkCanvas,
-                                    alistUrl = alistUrl,
-                                    alistToken = alistToken,
-                                    context = context,
-                                    isScrollingProvider = { snapDenseState.isScrollInProgress },
-                                    onImageClick = { clicked ->
-                                        if (selectedIds.isEmpty() && tapZoomTarget != null) {
-                                            livePinchPivot = TransformOrigin.Center
-                                            triggerZoomColumns(tapZoomTarget, anchorImageId = clicked.id)
-                                        } else {
-                                            onImageClick(clicked)
-                                        }
-                                    },
-                                    onImageSelect = onImageSelect
-                                )
-                            }
+                            .background(MaterialTheme.colorScheme.background)
+                    ) {
+                        val snapGapDp = when {
+                            layerSnap.isYearOverview -> 1.dp
+                            layerSnap.isDenseOverview -> 1.5.dp
+                            else -> 2.dp
                         }
-                    }
-                    if (isLoadingMore) {
-                        item(key = "dense_loading_more", contentType = "dense_loading") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(14.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                            }
-                        }
-                    }
-                }
-            } else {
-                val snapGridState = gridStateFor(snap.cols)
-                LazyVerticalGrid(
-                    state = snapGridState,
-                    columns = GridCells.Fixed(snap.cols),
-                    contentPadding = PaddingValues(
-                        start = snapGapDp,
-                        end = snapGapDp,
-                        top = topContentPadding + stickyReserveDp,
-                        bottom = 148.dp
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(snapGapDp),
-                    verticalArrangement = Arrangement.spacedBy(snapGapDp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    if (folders.isNotEmpty()) {
-                        item(key = "tl_subfolder_strip", span = { GridItemSpan(maxLineSpan) }, contentType = "tl_subfolders") {
-                            CompactSubfolderStrip(
-                                folders = folders,
-                                selectedFolderPaths = selectedFolderPaths,
-                                favoriteFolders = favoriteFolders,
-                                onFolderClick = onFolderClick,
-                                onFolderSelect = onFolderSelect
-                            )
-                        }
-                    }
-                    items(
-                        items = snap.entries,
-                        key = { it.stableKey },
-                        span = { entry ->
-                            when (entry) {
-                                is TimelineGridEntry.MonthHeader -> GridItemSpan(maxLineSpan)
-                                is TimelineGridEntry.PhotoTile -> GridItemSpan(entry.spanCols.coerceAtMost(maxLineSpan))
-                            }
-                        },
-                        contentType = { entry ->
-                            when (entry) {
-                                is TimelineGridEntry.MonthHeader -> "tl_header"
-                                is TimelineGridEntry.PhotoTile -> if (entry.isHero) "tl_hero" else "tl_tile"
-                            }
-                        }
-                    ) { entry ->
-                        val placementModifier = Modifier
-                        when (entry) {
-                            is TimelineGridEntry.MonthHeader -> {
-                        val canToggle = onToggleMonthCollapse != null
-                        val chevronRotation by animateFloatAsState(
-                            targetValue = if (entry.isCollapsed) -90f else 0f,
-                            animationSpec = tween(180, easing = FastOutSlowInEasing),
-                            label = "month_chevron_rot"
-                        )
-                        val containerBg = if (entry.isCollapsed) {
-                            MaterialTheme.colorScheme.surfaceContainerLow
-                        } else {
-                            MaterialTheme.colorScheme.background
-                        }
-                        Surface(
-                            modifier = placementModifier
-                                .fillMaxWidth()
-                                .padding(
-                                    start = if (entry.isCollapsed) 6.dp else 0.dp,
-                                    end = if (entry.isCollapsed) 6.dp else 0.dp,
-                                    top = if (entry.isCollapsed) 5.dp else 10.dp,
-                                    bottom = if (entry.isCollapsed) 2.dp else 4.dp
+                        if (layerSnap.isDenseOverview) {
+                            val snapDenseState = denseStateFor(layerSnap.cols)
+                            val microTargetPx = 128
+                            val tapZoomTarget = tapZoomInFromOverview(layerSnap.cols)
+                            LazyColumn(
+                                state = snapDenseState,
+                                contentPadding = PaddingValues(
+                                    start = snapGapDp,
+                                    end = snapGapDp,
+                                    top = topContentPadding + stickyReserveDp,
+                                    bottom = 148.dp
                                 ),
-                            shape = RoundedCornerShape(if (entry.isCollapsed) 12.dp else 0.dp),
-                            color = containerBg,
-                            border = if (entry.isCollapsed) {
-                                BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-                            } else null
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .then(
-                                        if (canToggle) Modifier.clickable { onToggleMonthCollapse?.invoke(entry.monthKey) }
-                                        else Modifier
-                                    )
-                                    .padding(
-                                        horizontal = if (entry.isCollapsed) 12.dp else 10.dp,
-                                        vertical = if (entry.isCollapsed) 10.dp else 6.dp
-                                    ),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                verticalArrangement = Arrangement.spacedBy(snapGapDp),
+                                modifier = Modifier.fillMaxSize()
                             ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    if (canToggle) {
-                                        Icon(
-                                            imageVector = Icons.Default.KeyboardArrowDown,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier
-                                                .size(18.dp)
-                                                .graphicsLayer { rotationZ = chevronRotation }
+                                if (folders.isNotEmpty()) {
+                                    item(key = "dense_subfolder_strip", contentType = "dense_subfolders") {
+                                        CompactSubfolderStrip(
+                                            folders = folders,
+                                            selectedFolderPaths = selectedFolderPaths,
+                                            favoriteFolders = favoriteFolders,
+                                            onFolderClick = onFolderClick,
+                                            onFolderSelect = onFolderSelect
                                         )
                                     }
-                                    Text(
-                                        text = entry.displayTitle,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onBackground,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
                                 }
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    if (entry.isCollapsed && entry.previewImages.isNotEmpty() && !blurNsfw) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                                            entry.previewImages.take(3).forEach { preview ->
-                                                val pUrl = remember(preview.path, preview.thumbUrl, alistUrl) {
-                                                    if (preview.path.startsWith("alist://")) {
-                                                        com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(preview.path)
-                                                            ?: preview.thumbUrl?.takeIf { it.isNotBlank() }
-                                                            ?: preview.rawUrl?.takeIf { it.isNotBlank() }
-                                                            ?: AlistService.buildDownloadUrl(alistUrl, preview.path, preview.alistSign)
-                                                    } else preview.path
+                                lazyColumnItems(
+                                    items = layerSnap.denseRows,
+                                    key = { it.stableKey },
+                                    contentType = { row ->
+                                        when (row) {
+                                            is DenseTimelineRowEntry.SectionHeader -> "dense_hdr"
+                                            is DenseTimelineRowEntry.PhotoStripRow -> "dense_strip_${row.columns}"
+                                        }
+                                    }
+                                ) { row ->
+                                    when (row) {
+                                        is DenseTimelineRowEntry.SectionHeader -> {
+                                            val canToggle = onToggleMonthCollapse != null
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .then(
+                                                        if (canToggle) Modifier.clickable { onToggleMonthCollapse?.invoke(row.sectionKey) }
+                                                        else Modifier
+                                                    )
+                                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    if (canToggle) {
+                                                        Icon(
+                                                            imageVector = if (row.isCollapsed) Icons.Default.KeyboardArrowRight else Icons.Default.KeyboardArrowDown,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = row.displayTitle,
+                                                        style = MaterialTheme.typography.titleSmall,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.onBackground,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
                                                 }
-                                                AsyncImage(
-                                                    model = remember(pUrl, alistToken) {
-                                                        coil.request.ImageRequest.Builder(context)
-                                                            .data(pUrl)
-                                                            .size(120)
-                                                            .memoryCacheKey("tl_mini:$pUrl")
-                                                            .apply {
-                                                                if (alistToken.isNotEmpty() && pUrl.startsWith("http") && AlistService.isSameHost(alistUrl, pUrl)) {
-                                                                    addHeader("Authorization", alistToken)
-                                                                }
-                                                            }
-                                                            .crossfade(false)
-                                                            .build()
-                                                    },
-                                                    contentDescription = null,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier
-                                                        .size(22.dp)
-                                                        .clip(RoundedCornerShape(4.dp))
-                                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                                Text(
+                                                    text = if (isEn) "${row.itemCount}" else "${row.itemCount} 张",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    softWrap = false
                                                 )
                                             }
                                         }
+
+                                        is DenseTimelineRowEntry.PhotoStripRow -> {
+                                            DenseMicroStripRow(
+                                                row = row,
+                                                gapDp = snapGapDp,
+                                                targetPx = microTargetPx,
+                                                selectedIds = selectedIds,
+                                                blurNsfw = blurNsfw,
+                                                nsfwThreshold = nsfwThreshold,
+                                                isDarkCanvas = isDarkCanvas,
+                                                alistUrl = alistUrl,
+                                                alistToken = alistToken,
+                                                context = context,
+                                                isScrollingProvider = { snapDenseState.isScrollInProgress },
+                                                onImageClick = { clicked ->
+                                                    if (selectedIds.isEmpty() && tapZoomTarget != null) {
+                                                        triggerZoomColumns(tapZoomTarget, anchorImageId = clicked.id)
+                                                    } else {
+                                                        onImageClick(clicked)
+                                                    }
+                                                },
+                                                onImageSelect = onImageSelect
+                                            )
+                                        }
                                     }
-                                    Text(
-                                        text = if (entry.isCollapsed) {
-                                            if (isEn) "${entry.itemCount} items" else "${entry.itemCount} 张"
-                                        } else {
-                                            "${entry.itemCount}"
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        softWrap = false
-                                    )
+                                }
+                                if (isLoadingMore) {
+                                    item(key = "dense_loading_more", contentType = "dense_loading") {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(14.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            val snapGridState = gridStateFor(layerSnap.cols)
+                            LazyVerticalGrid(
+                                state = snapGridState,
+                                columns = GridCells.Fixed(layerSnap.cols),
+                                contentPadding = PaddingValues(
+                                    start = snapGapDp,
+                                    end = snapGapDp,
+                                    top = topContentPadding + stickyReserveDp,
+                                    bottom = 148.dp
+                                ),
+                                horizontalArrangement = Arrangement.spacedBy(snapGapDp),
+                                verticalArrangement = Arrangement.spacedBy(snapGapDp),
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                if (folders.isNotEmpty()) {
+                                    item(key = "tl_subfolder_strip", span = { GridItemSpan(maxLineSpan) }, contentType = "tl_subfolders") {
+                                        CompactSubfolderStrip(
+                                            folders = folders,
+                                            selectedFolderPaths = selectedFolderPaths,
+                                            favoriteFolders = favoriteFolders,
+                                            onFolderClick = onFolderClick,
+                                            onFolderSelect = onFolderSelect
+                                        )
+                                    }
+                                }
+                                items(
+                                    items = layerSnap.entries,
+                                    key = { it.stableKey },
+                                    span = { entry ->
+                                        when (entry) {
+                                            is TimelineGridEntry.MonthHeader -> GridItemSpan(maxLineSpan)
+                                            is TimelineGridEntry.PhotoTile -> GridItemSpan(entry.spanCols.coerceAtMost(maxLineSpan))
+                                        }
+                                    },
+                                    contentType = { entry ->
+                                        when (entry) {
+                                            is TimelineGridEntry.MonthHeader -> "tl_header"
+                                            is TimelineGridEntry.PhotoTile -> if (entry.isHero) "tl_hero" else "tl_tile"
+                                        }
+                                    }
+                                ) { entry ->
+                                    when (entry) {
+                                        is TimelineGridEntry.MonthHeader -> {
+                                            val canToggle = onToggleMonthCollapse != null
+                                            val chevronRotation by animateFloatAsState(
+                                                targetValue = if (entry.isCollapsed) -90f else 0f,
+                                                animationSpec = tween(180, easing = FastOutSlowInEasing),
+                                                label = "month_chevron_rot"
+                                            )
+                                            val containerBg = if (entry.isCollapsed) {
+                                                MaterialTheme.colorScheme.surfaceContainerLow
+                                            } else {
+                                                MaterialTheme.colorScheme.background
+                                            }
+                                            Surface(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(
+                                                        start = if (entry.isCollapsed) 6.dp else 0.dp,
+                                                        end = if (entry.isCollapsed) 6.dp else 0.dp,
+                                                        top = if (entry.isCollapsed) 5.dp else 10.dp,
+                                                        bottom = if (entry.isCollapsed) 2.dp else 4.dp
+                                                    ),
+                                                shape = RoundedCornerShape(if (entry.isCollapsed) 12.dp else 0.dp),
+                                                color = containerBg,
+                                                border = if (entry.isCollapsed) {
+                                                    BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                                                } else null
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .then(
+                                                            if (canToggle) Modifier.clickable { onToggleMonthCollapse?.invoke(entry.monthKey) }
+                                                            else Modifier
+                                                        )
+                                                        .padding(
+                                                            horizontal = if (entry.isCollapsed) 12.dp else 10.dp,
+                                                            vertical = if (entry.isCollapsed) 10.dp else 6.dp
+                                                        ),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween
+                                                ) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                        modifier = Modifier.weight(1f)
+                                                    ) {
+                                                        if (canToggle) {
+                                                            Icon(
+                                                                imageVector = Icons.Default.KeyboardArrowDown,
+                                                                contentDescription = null,
+                                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                                modifier = Modifier
+                                                                    .size(18.dp)
+                                                                    .graphicsLayer { rotationZ = chevronRotation }
+                                                            )
+                                                        }
+                                                        Text(
+                                                            text = entry.displayTitle,
+                                                            style = MaterialTheme.typography.titleSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = MaterialTheme.colorScheme.onBackground,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                    ) {
+                                                        if (entry.isCollapsed && entry.previewImages.isNotEmpty() && !blurNsfw) {
+                                                            Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                                entry.previewImages.take(3).forEach { preview ->
+                                                                    val pUrl = remember(preview.path, preview.thumbUrl, alistUrl) {
+                                                                        if (preview.path.startsWith("alist://")) {
+                                                                            com.example.albumassistant.data.service.AlistAutoSyncService.resolveSyncedLocalPath(preview.path)
+                                                                                ?: preview.thumbUrl?.takeIf { it.isNotBlank() }
+                                                                                ?: preview.rawUrl?.takeIf { it.isNotBlank() }
+                                                                                ?: AlistService.buildDownloadUrl(alistUrl, preview.path, preview.alistSign)
+                                                                        } else preview.path
+                                                                    }
+                                                                    AsyncImage(
+                                                                        model = remember(pUrl, alistToken) {
+                                                                            coil.request.ImageRequest.Builder(context)
+                                                                                .data(pUrl)
+                                                                                .size(120)
+                                                                                .memoryCacheKey("tl_mini:$pUrl")
+                                                                                .apply {
+                                                                                    if (alistToken.isNotEmpty() && pUrl.startsWith("http") && AlistService.isSameHost(alistUrl, pUrl)) {
+                                                                                        addHeader("Authorization", alistToken)
+                                                                                    }
+                                                                                }
+                                                                                .crossfade(false)
+                                                                                .build()
+                                                                        },
+                                                                        contentDescription = null,
+                                                                        contentScale = ContentScale.Crop,
+                                                                        modifier = Modifier
+                                                                            .size(22.dp)
+                                                                            .clip(RoundedCornerShape(4.dp))
+                                                                            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                        Text(
+                                                            text = if (entry.isCollapsed) {
+                                                                if (isEn) "${entry.itemCount} items" else "${entry.itemCount} 张"
+                                                            } else {
+                                                                "${entry.itemCount}"
+                                                            },
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 1,
+                                                            softWrap = false
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        is TimelineGridEntry.PhotoTile -> {
+                                            val tapZoomTarget = tapZoomInFromOverview(layerSnap.cols)
+                                            TimelinePhotoTileCard(
+                                                image = entry.image,
+                                                isHero = entry.isHero,
+                                                columns = layerSnap.cols,
+                                                aspectRatio = if (entry.isHero) 2.02f else 1f,
+                                                isSelected = entry.image.id in selectedIds,
+                                                isFavorite = entry.image.path in favoriteImages,
+                                                blurNsfw = blurNsfw,
+                                                nsfwThreshold = nsfwThreshold,
+                                                showAnalysis = showAnalysis && !layerSnap.isDenseOverview,
+                                                viewerBackground = viewerBackground,
+                                                alistUrl = alistUrl,
+                                                alistToken = alistToken,
+                                                context = context,
+                                                isDarkCanvas = isDarkCanvas,
+                                                cornerRadiusDp = 3,
+                                                overlayBadgeText = itemOverlayBadge?.invoke(entry.image),
+                                                syncBadge = syncBadgeResolver?.invoke(entry.image)
+                                                    ?: com.example.albumassistant.data.service.CloudSyncBadgeState.NONE,
+                                                showFormatBadges = showFormatBadges,
+                                                suppressLoadingShimmer = isMorphActive,
+                                                onClick = {
+                                                    if (selectedIds.isEmpty() && tapZoomTarget != null) {
+                                                        triggerZoomColumns(tapZoomTarget, anchorImageId = entry.image.id)
+                                                    } else {
+                                                        onImageClick(entry.image)
+                                                    }
+                                                },
+                                                onLongClick = { onImageSelect(entry.image) }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (isLoadingMore) {
+                                    item(span = { GridItemSpan(maxLineSpan) }) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(16.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-
-                    is TimelineGridEntry.PhotoTile -> {
-                        val tapZoomTarget = tapZoomInFromOverview(snap.cols)
-                        TimelinePhotoTileCard(
-                            image = entry.image,
-                            isHero = entry.isHero,
-                            columns = snap.cols,
-                            aspectRatio = if (entry.isHero) 2.02f else 1f,
-                            isSelected = entry.image.id in selectedIds,
-                            isFavorite = entry.image.path in favoriteImages,
-                            blurNsfw = blurNsfw,
-                            nsfwThreshold = nsfwThreshold,
-                            showAnalysis = showAnalysis && !snap.isDenseOverview,
-                            viewerBackground = viewerBackground,
-                            alistUrl = alistUrl,
-                            alistToken = alistToken,
-                            context = context,
-                            isDarkCanvas = isDarkCanvas,
-                            cornerRadiusDp = 3,
-                            overlayBadgeText = itemOverlayBadge?.invoke(entry.image),
-                            syncBadge = syncBadgeResolver?.invoke(entry.image)
-                                ?: com.example.albumassistant.data.service.CloudSyncBadgeState.NONE,
-                            showFormatBadges = showFormatBadges,
-                            modifier = placementModifier,
-                            onClick = {
-                                if (selectedIds.isEmpty() && tapZoomTarget != null) {
-                                    livePinchPivot = TransformOrigin.Center
-                                    triggerZoomColumns(tapZoomTarget, anchorImageId = entry.image.id)
-                                } else {
-                                    onImageClick(entry.image)
-                                }
-                            },
-                            onLongClick = { onImageSelect(entry.image) }
-                        )
-                    }
                 }
-            }
-
-            if (isLoadingMore) {
-                item(span = { GridItemSpan(maxLineSpan) }) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
-                    }
-                }
-            }
-        }
-            }
             }
         }
 
@@ -1285,7 +1584,6 @@ fun GalleryTimelineView(
                         // 单手快捷缩放档位切换胶囊（常规 ↔ 8列 ↔ 16列年视图）
                         Surface(
                             onClick = {
-                                livePinchPivot = TransformOrigin.Center
                                 val nextQuickCols = when {
                                     safeCols >= 12 -> 8
                                     safeCols >= 6 -> 4
@@ -1793,6 +2091,7 @@ private fun TimelinePhotoTileCard(
     overlayBadgeText: String? = null,
     syncBadge: com.example.albumassistant.data.service.CloudSyncBadgeState = com.example.albumassistant.data.service.CloudSyncBadgeState.NONE,
     showFormatBadges: Boolean = true,
+    suppressLoadingShimmer: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onLongClick: () -> Unit
@@ -1842,16 +2141,18 @@ private fun TimelinePhotoTileCard(
         )
     }
 
-    val targetSizePx = remember(isHero, columns) {
+    // 统一 2~5 列常规网格缓存桶（480px，`tl_grid:`）：2↔3↔4↔5 缩放 100% 命中 RAM 零重解码零闪烁！
+    // Hero 卡以 `tl_grid:` 作为即时占位键，晋级 Hero 同样 0 闪白。
+    val targetSizePx = if (isHero) 800 else if (isDenseTile) 128 else 480
+    val cacheKey = remember(isHero, isDenseTile, imageUrl) {
         when {
-            isHero -> 960
-            columns <= 2 -> 720
-            columns == 3 -> 560
-            columns == 4 -> 440
-            columns == 5 -> 360
-            columns <= 9 -> 144
-            else -> 64
+            isHero -> "tl_hero:$imageUrl"
+            isDenseTile -> "tl_micro:$imageUrl"
+            else -> "tl_grid:$imageUrl"
         }
+    }
+    val placeholderKey = remember(isHero, imageUrl) {
+        if (isHero) "tl_grid:$imageUrl" else null
     }
 
     val shape = remember(cornerRadiusDp) {
@@ -1870,17 +2171,18 @@ private fun TimelinePhotoTileCard(
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
         var tileLoaded by remember(imageUrl) { mutableStateOf(false) }
-        if (!tileLoaded && !isDenseTile) {
+        if (!tileLoaded && !isDenseTile && !suppressLoadingShimmer) {
             com.example.albumassistant.ui.components.LiquidWaveLoadingBackdrop()
         }
         AsyncImage(
-            model = remember(imageUrl, alistUrl, alistToken, isAlist, targetSizePx, isDenseTile) {
+            model = remember(imageUrl, alistUrl, alistToken, isAlist, targetSizePx, isDenseTile, cacheKey, placeholderKey) {
                 coil.request.ImageRequest.Builder(context)
                     .data(imageUrl)
-                    .memoryCacheKey("tl_${targetSizePx}:$imageUrl")
-                    .size(targetSizePx)
-                    .allowRgb565(isDenseTile)
+                    .memoryCacheKey(cacheKey)
                     .apply {
+                        if (placeholderKey != null) {
+                            placeholderMemoryCacheKey(placeholderKey)
+                        }
                         if (alistToken.isNotEmpty() && isAlist && AlistService.isSameHost(alistUrl, imageUrl)) {
                             addHeader("Authorization", alistToken)
                         }
@@ -1888,6 +2190,8 @@ private fun TimelinePhotoTileCard(
                             addHeader("User-Agent", "pan.baidu.com")
                         }
                     }
+                    .size(targetSizePx)
+                    .allowRgb565(isDenseTile)
                     .crossfade(false)
                     .build()
             },

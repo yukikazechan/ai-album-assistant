@@ -158,9 +158,44 @@ internal object MicroThumbMemoryPool {
 
     private val failedKeys = ConcurrentHashMap.newKeySet<String>()
 
-    fun cacheKey(image: ImageAsset, targetPx: Int): String = "${targetPx}:${image.path}:${image.modified}"
+    /** 统一 8 列 / 16 列微缩缓存键（128px RGB_565 仅 32KB/张，8↔16 列切换 100% 命中内存零重解码） */
+    fun cacheKey(image: ImageAsset, @Suppress("UNUSED_PARAMETER") targetPx: Int = 128): String =
+        "micro128:${image.path}:${image.modified}"
 
     fun peek(key: String): ImageBitmap? = cache.get(key)
+
+    /**
+     * 4/5 列 → 8/16 列缩放零灰块快路径：
+     * 若微缩池尚未解码该图，立即尝试从 Coil RAM 缓存同步秒取 `"tl_grid:$url"` 的 Bitmap 直接绘制，
+     * 杜绝进入 8/16 列首帧出现一片灰色占位块！
+     */
+    fun peekWithCoilFallback(
+        context: Context,
+        image: ImageAsset,
+        targetPx: Int,
+        alistUrl: String
+    ): ImageBitmap? {
+        val key = cacheKey(image, targetPx)
+        cache.get(key)?.let { return it }
+        val memCache = context.imageLoader.memoryCache ?: return null
+        val syncedLocal = if (image.path.startsWith("alist://")) {
+            AlistAutoSyncService.resolveSyncedLocalPath(image.path)
+        } else null
+        val effectivePath = syncedLocal ?: image.path
+        val candidateUrl = if (effectivePath.startsWith("alist://")) {
+            image.thumbUrl?.takeIf { it.isNotBlank() }
+                ?: image.rawUrl?.takeIf { it.isNotBlank() }
+                ?: (if (alistUrl.isNotEmpty()) AlistService.buildDownloadUrl(alistUrl, image.path, image.alistSign) else null)
+                ?: image.path
+        } else {
+            effectivePath
+        }
+        val coilBmp = memCache[coil.memory.MemoryCache.Key("tl_grid:$candidateUrl")]?.bitmap
+            ?: memCache[coil.memory.MemoryCache.Key("tl_hero:$candidateUrl")]?.bitmap
+            ?: return null
+        if (coilBmp.isRecycled || coilBmp.width <= 0 || coilBmp.height <= 0) return null
+        return runCatching { coilBmp.asImageBitmap() }.getOrNull()
+    }
 
     fun isKnownFailed(key: String): Boolean = key in failedKeys
 
@@ -507,8 +542,12 @@ internal fun DenseMicroStripRow(
                             center = Offset(leftF + cellWidthF * 0.5f, size.height * 0.5f)
                         )
                     } else {
-                        val key = MicroThumbMemoryPool.cacheKey(img, targetPx)
-                        val bmp = MicroThumbMemoryPool.peek(key)
+                        val bmp = MicroThumbMemoryPool.peekWithCoilFallback(
+                            context = context,
+                            image = img,
+                            targetPx = targetPx,
+                            alistUrl = alistUrl
+                        )
                         if (bmp != null) {
                             drawImage(
                                 image = bmp,

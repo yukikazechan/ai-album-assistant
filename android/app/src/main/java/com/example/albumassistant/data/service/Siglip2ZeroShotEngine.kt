@@ -52,7 +52,15 @@ object Siglip2ZeroShotEngine {
         val subcategory: String? = null,
         val nsfwWeight: Float = 0f,
         val isNsfwProbeOnly: Boolean = false,
-        val isCustom: Boolean = false
+        val isCustom: Boolean = false,
+        val isImportantDocProbe: Boolean = false
+    )
+
+    data class ImportantDocProbeResult(
+        val maxDocScore: Float,
+        val matchedLabels: List<String>,
+        val nsfwScore: Float,
+        val bestNonDocScore: Float
     )
 
     data class CachedTextEmbeddings(
@@ -156,9 +164,15 @@ object Siglip2ZeroShotEngine {
         Siglip2Concept("dc_document", "文档资料", "this is a photo of a printed paper document article page with text, 文档资料", "文档", "文字文档"),
         Siglip2Concept("dc_book", "书籍笔记", "this is a photo of an open book pages or handwritten study notes, 书籍笔记", "文档", "笔记书籍"),
         Siglip2Concept("dc_slide", "PPT课件", "this is a photo of a presentation slide projector screen classroom blackboard, 课件PPT", "文档", "课件资料"),
-        Siglip2Concept("dc_receipt", "票据账单", "this is a photo of a shopping receipt invoice ticket payment bill, 票据账单", "文档", "票据账单"),
-        Siglip2Concept("dc_idcard", "证件卡片", "this is a photo of an id card bank card passport official certificate, 证件卡片", "文档", "证件卡片"),
+        Siglip2Concept("dc_receipt", "票据账单", "this is a photo of a shopping receipt invoice ticket payment bill, 票据账单", "文档", "票据账单", isImportantDocProbe = true),
+        Siglip2Concept("dc_idcard", "证件卡片", "this is a photo of an id card bank card passport official certificate, 证件卡片", "文档", "证件卡片", isImportantDocProbe = true),
         Siglip2Concept("dc_chart", "表格图表", "this is a photo of a data chart graph spreadsheet table diagram, 表格图表", "文档", "数据图表"),
+        Siglip2Concept("doc_id_card", "身份证件", "this is a photo of a government national id card, passport, driver license, or household register, 身份证 护照 驾驶证 户口本", "文档", "重要证件", isImportantDocProbe = true),
+        Siglip2Concept("doc_bank_card", "银行卡", "this is a photo of a bank card, debit card, credit card, payment card with card number, 银行卡 信用卡 金融卡", "文档", "金融卡片", isImportantDocProbe = true),
+        Siglip2Concept("doc_contract_cert", "合同证书", "this is a photo of a signed legal contract, official certificate, business license, property deed with red official stamp seal, 合同 协议 营业执照 房产证 公章", "文档", "重要文件", isImportantDocProbe = true),
+        Siglip2Concept("doc_medical_record", "医疗单据", "this is a photo of a hospital medical report, lab test result, clinical diagnosis sheet, prescription, 病历 体检报告 化验单 处方", "文档", "医疗单据", isImportantDocProbe = true),
+        Siglip2Concept("doc_finance_bill", "财务流水", "this is a photo of a bank statement, tax invoice, payment transfer receipt screenshot, financial bill, 发票 银行流水 转账账单 付款记录", "文档", "财务账单", isImportantDocProbe = true),
+        Siglip2Concept("doc_secret_code", "密码密钥", "this is a photo of handwritten passwords, recovery seed phrase, secret key, private login credentials form, 密码 密钥 助记词 账号密码", "文档", "私密信息", isImportantDocProbe = true),
 
         // 10. 生活日常 & 物品 & 交通建筑
         Siglip2Concept("lf_interior", "室内家居", "this is a photo of cozy home interior bedroom living room furniture, 室内家居", "生活", "家居"),
@@ -253,6 +267,124 @@ object Siglip2ZeroShotEngine {
         }
 
         return result
+    }
+
+    /**
+     * 构建本地「重要文件与隐私防火墙」专用 SigLIP 2 概念集合：
+     * 包含全部内置概念（供日常安全场景对照竞争）+ 用户自定义的重要文件关键词（如 营业执照 / 体检报告 / 车牌 / 保密资料）。
+     */
+    fun buildGuardConcepts(
+        rules: OnnxTagRulesConfig = OnnxTagRulesConfig(),
+        customDocKeywords: List<String> = emptyList()
+    ): List<Siglip2Concept> {
+        val base = buildActiveConcepts(rules).toMutableList()
+        val seen = base.map { it.displayTag.lowercase() }.toMutableSet()
+        customDocKeywords
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(32)
+            .forEachIndexed { idx, kw ->
+                val lower = kw.lowercase()
+                if (lower in seen) {
+                    val existingIdx = base.indexOfFirst { it.displayTag.equals(kw, ignoreCase = true) }
+                    if (existingIdx >= 0) {
+                        base[existingIdx] = base[existingIdx].copy(isImportantDocProbe = true)
+                    }
+                } else {
+                    seen.add(lower)
+                    base.add(
+                        Siglip2Concept(
+                            id = "guard_doc_kw_$idx",
+                            displayTag = kw,
+                            promptText = "this is a photo of important private document or sensitive item: $kw, 重要文件 $kw",
+                            primaryCategory = "文档",
+                            subcategory = "重要文件",
+                            isCustom = true,
+                            isImportantDocProbe = true
+                        )
+                    )
+                }
+            }
+        return base
+    }
+
+    /**
+     * 纯 Kotlin 零样本「重要文件 + 隐私敏感」双维度评估（100% JVM 可单测）：
+     * - 对比重要文件探针最高分与常规非文档场景最高分，避免普通风景/动漫/美食误触；
+     * - 同步输出 SigLIP 2 校准 NSFW 分值。
+     */
+    fun scoreImportantDocFromEmbedding(
+        rawImageEmbedding: FloatArray,
+        textCache: CachedTextEmbeddings,
+        docThreshold: Float = 0.22f,
+        logitScaleExp: Float = DEFAULT_LOGIT_SCALE_EXP,
+        logitBias: Float = DEFAULT_LOGIT_BIAS
+    ): ImportantDocProbeResult {
+        val dim = textCache.embedDim
+        if (dim <= 0 || rawImageEmbedding.size < dim || textCache.conceptCount == 0) {
+            return ImportantDocProbeResult(0f, emptyList(), 0f, 0f)
+        }
+        val img = rawImageEmbedding.copyOf(dim)
+        l2NormalizeInPlace(img)
+
+        val n = textCache.conceptCount
+        val vectors = textCache.vectors
+        val docHits = mutableListOf<Pair<String, Float>>()
+        var maxDocScore = 0f
+        var bestNonDocScore = 0f
+        var maxExplicitProb = 0f
+        var maxSuggestiveProb = 0f
+        var safeAnchorProb = 0f
+
+        for (i in 0 until n) {
+            var dot = 0f
+            val base = i * dim
+            for (k in 0 until dim) {
+                dot += img[k] * vectors[base + k]
+            }
+            val prob = sigmoid(logitScaleExp * dot + logitBias)
+            val concept = textCache.concepts[i]
+            when {
+                concept.id == "nsfw_safe_anchor" -> safeAnchorProb = prob
+                concept.nsfwWeight >= 0.8f -> if (prob > maxExplicitProb) maxExplicitProb = prob
+                concept.nsfwWeight >= 0.35f -> if (prob > maxSuggestiveProb) maxSuggestiveProb = prob
+            }
+            if (concept.isImportantDocProbe) {
+                if (prob > maxDocScore) maxDocScore = prob
+                if (prob >= docThreshold) {
+                    docHits.add(concept.displayTag to prob)
+                }
+            } else if (!concept.isNsfwProbeOnly && concept.primaryCategory != "文档") {
+                if (prob > bestNonDocScore) bestNonDocScore = prob
+            }
+        }
+
+        val nsfwScore = when {
+            maxExplicitProb >= 0.25f -> (0.72f + (maxExplicitProb - 0.25f) * 0.35f).coerceIn(0.72f, 0.98f)
+            maxSuggestiveProb >= 0.28f && maxSuggestiveProb > safeAnchorProb * 1.15f ->
+                (0.36f + (maxSuggestiveProb - 0.28f) * 0.45f).coerceIn(0.36f, 0.68f)
+            else -> (maxExplicitProb * 0.4f + maxSuggestiveProb * 0.2f).coerceIn(0.01f, 0.25f)
+        }
+
+        // 若常规非文档场景显著压倒文档探针（例如动漫角色拿着一张卡片，非文档 0.75 vs 文档 0.23），抑制误报
+        val effectiveDocScore = if (bestNonDocScore > maxDocScore * 1.45f && maxDocScore < (docThreshold + 0.14f)) {
+            maxDocScore * 0.65f
+        } else {
+            maxDocScore
+        }
+        val filteredLabels = if (effectiveDocScore >= docThreshold) {
+            docHits.sortedByDescending { it.second }.map { it.first }.distinct().take(4)
+        } else {
+            emptyList()
+        }
+
+        return ImportantDocProbeResult(
+            maxDocScore = effectiveDocScore.coerceIn(0f, 1f),
+            matchedLabels = filteredLabels,
+            nsfwScore = nsfwScore,
+            bestNonDocScore = bestNonDocScore
+        )
     }
 
     private fun inferPrimaryCategoryForCustomTag(tag: String, effectiveCategories: List<String>): String {

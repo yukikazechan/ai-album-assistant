@@ -177,7 +177,8 @@ class TaskManagerService @Inject constructor(
     @ApplicationContext private val context: Context,
     private val dataStoreManager: DataStoreManager,
     private val fileRepository: com.example.albumassistant.data.repository.FileRepository,
-    private val privacyVaultService: PrivacyVaultService
+    private val privacyVaultService: PrivacyVaultService,
+    private val localCloudGuardService: LocalCloudGuardService
 ) {
     companion object {
         private const val TAG = "TaskManagerService"
@@ -731,6 +732,25 @@ class TaskManagerService @Inject constructor(
         // 增量处理：仅在“跳过已处理”开启时生效
         // 修复：关闭该开关后仍被跳过的问题
         val needCheck = config.skipProcessed
+
+        // 本地防上云防火墙开启且使用在线模型时，自动跳过「隔离相册」目录内已有文件，严防重要文件二次上传云端
+        val effScanProvider = com.example.albumassistant.data.model.ApiProfile.resolveEffectiveProvider(
+            config.provider, config.modelName, config.modelBaseUrl
+        )
+        val guardCfgForScan = localCloudGuardService.currentConfig()
+        if (guardCfgForScan.enabled &&
+            !com.example.albumassistant.data.model.ApiProfile.isLocalOfflineProvider(effScanProvider) &&
+            config.taskMode != "organize"
+        ) {
+            val protectedRoot = localCloudGuardService.effectiveProtectedAlbumPath(guardCfgForScan)
+            val beforeGuard = allFiles.size
+            allFiles.removeAll { f ->
+                f.isLocal && LocalCloudGuardService.isPathInsideProtectedAlbum(f.path, protectedRoot)
+            }
+            if (allFiles.size != beforeGuard) {
+                Log.i(TAG, "本地防上云防火墙：已从在线扫描列表自动跳过 ${beforeGuard - allFiles.size} 个隔离相册内文件")
+            }
+        }
 
         if (needCheck && allFiles.isNotEmpty()) {
             // 混合源统一取历史记录，后续按 file.isLocal + md5/path 规则逐条判断
@@ -1608,10 +1628,43 @@ class TaskManagerService @Inject constructor(
             // Stage 0: 本地 ONNX 离线推理（主配置为本地 ONNX，或开启了本地 ONNX 初筛/协同）
             val twoStageStrategy = TwoStageFusionHelper.normalizeStrategy(config.twoStageStrategy)
             val isMnnPrimary = com.example.albumassistant.data.model.ApiProfile.isLocalMnnProvider(effectivePrimaryProvider)
+            val isCloudPrimary = !com.example.albumassistant.data.model.ApiProfile.isLocalOfflineProvider(effectivePrimaryProvider)
             val hasOnnxStage = config.enableLocalOnnxPreScreen && !config.activeOnnxPackageId.isNullOrBlank()
             var remainingImages: List<Pair<String, ByteArray>> = images
             val preSettledResults = mutableListOf<ClassificationResult>()
             val onnxStageMap = mutableMapOf<String, ClassificationResult>()
+            val cloudGuardInterceptedIds = HashSet<String>()
+
+            // Stage -1: 本地 ONNX 防上云防火墙（仅在即将发往在线云端模型时生效，先分出重要文件与隐私图片，绝不上传云端）
+            if (isCloudPrimary && localCloudGuardService.currentConfig().enabled && remainingImages.isNotEmpty()) {
+                val guardFileMap = fileMap.mapValues { (_, f) ->
+                    FileInfo(
+                        path = f.path,
+                        name = f.name,
+                        size = f.size,
+                        modified = 0L,
+                        isDirectory = false,
+                        md5 = f.md5
+                    )
+                }
+                val guardOutcome = localCloudGuardService.screenAndIsolateBeforeCloud(
+                    images = remainingImages,
+                    fileMap = guardFileMap,
+                    aiBackground = config.aiBackground,
+                    activeAppOnnxId = config.activeOnnxPackageId,
+                    tagRules = config.onnxTagRules
+                )
+                if (guardOutcome.interceptedResults.isNotEmpty()) {
+                    preSettledResults.addAll(guardOutcome.interceptedResults)
+                    guardOutcome.interceptedResults.forEach { cloudGuardInterceptedIds.add(it.id) }
+                    remainingImages = guardOutcome.passedImages
+                    stage1SettledCounter?.addAndGet(guardOutcome.interceptedResults.size)
+                    Log.i(
+                        TAG,
+                        "本地防上云防火墙拦截 ${guardOutcome.interceptedResults.size} 张（重要文件 ${guardOutcome.interceptedDocCount} · 隐私图 ${guardOutcome.interceptedNsfwCount}），放行上云 ${remainingImages.size} 张"
+                    )
+                }
+            }
 
             fun buildPriorPromptOverlay(
                 basePrompt: String?,
@@ -1939,6 +1992,14 @@ class TaskManagerService @Inject constructor(
                 if (result.error != null) {
                     failed.incrementAndGet()
                     saveErrorResult(taskId, file, result.error)
+                } else if (result.id in cloudGuardInterceptedIds) {
+                    // 已被本地防上云防火墙拦截并处理（移入隐私相册 / 转入隔离相册 / 本地标记跳过）：
+                    // 不再执行在线任务目录整理或规则重命名，确保已移动的私密/重要文件不会被覆盖或二次搬运
+                    successful.incrementAndGet()
+                    liveRegistry.record(resultToSave.category, resultToSave.subcategory)
+                    if (java.io.File(file.path).isFile || !file.isLocal) {
+                        saveSuccessResult(taskId, file, resultToSave, depth = config.subcategoryDepth, organized = false)
+                    }
                 } else {
                     successful.incrementAndGet()
                     liveRegistry.record(resultToSave.category, resultToSave.subcategory)
