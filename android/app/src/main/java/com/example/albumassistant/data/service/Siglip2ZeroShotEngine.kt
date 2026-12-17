@@ -44,6 +44,33 @@ object Siglip2ZeroShotEngine {
     const val BASE_384_LOGIT_SCALE_EXP = 112.8460f
     const val BASE_384_LOGIT_BIAS = -16.772243f
 
+    const val DOC_CAT_ID_CARD = "id_card"
+    const val DOC_CAT_BANK_CARD = "bank_card"
+    const val DOC_CAT_CONTRACT = "contract"
+    const val DOC_CAT_MEDICAL = "medical"
+    const val DOC_CAT_FINANCE_BILL = "finance_bill"
+    const val DOC_CAT_SECRET_CODE = "secret_code"
+    const val DOC_CAT_CUSTOM = "custom"
+
+    /** 默认开启 5 项高精度核心证件/机密子类（票据/转账截图最易误伤日常消费截图，改为按需开启） */
+    val DEFAULT_ENABLED_DOC_CATEGORIES: Set<String> = setOf(
+        DOC_CAT_ID_CARD,
+        DOC_CAT_BANK_CARD,
+        DOC_CAT_CONTRACT,
+        DOC_CAT_MEDICAL,
+        DOC_CAT_SECRET_CODE,
+        DOC_CAT_CUSTOM
+    )
+
+    val ALL_DOC_CATEGORIES: List<Pair<String, String>> = listOf(
+        DOC_CAT_ID_CARD to "身份证 / 护照 / 驾照",
+        DOC_CAT_BANK_CARD to "银行卡 / 信用卡",
+        DOC_CAT_CONTRACT to "合同 / 公章 / 证书",
+        DOC_CAT_MEDICAL to "医疗病历 / 化验单",
+        DOC_CAT_SECRET_CODE to "密码 / 助记词 / 密钥",
+        DOC_CAT_FINANCE_BILL to "发票 / 账单 / 转账（易含截图）"
+    )
+
     data class Siglip2Concept(
         val id: String,
         val displayTag: String,
@@ -53,14 +80,19 @@ object Siglip2ZeroShotEngine {
         val nsfwWeight: Float = 0f,
         val isNsfwProbeOnly: Boolean = false,
         val isCustom: Boolean = false,
-        val isImportantDocProbe: Boolean = false
+        val isImportantDocProbe: Boolean = false,
+        val docCategoryKey: String? = null
     )
 
     data class ImportantDocProbeResult(
         val maxDocScore: Float,
         val matchedLabels: List<String>,
         val nsfwScore: Float,
-        val bestNonDocScore: Float
+        val bestNonDocScore: Float,
+        val bestNonDocLabel: String = "",
+        val docLabelScores: Map<String, Float> = emptyMap(),
+        val rawMaxDocScore: Float = maxDocScore,
+        val marginSuppressed: Boolean = false
     )
 
     data class CachedTextEmbeddings(
@@ -164,15 +196,15 @@ object Siglip2ZeroShotEngine {
         Siglip2Concept("dc_document", "文档资料", "this is a photo of a printed paper document article page with text, 文档资料", "文档", "文字文档"),
         Siglip2Concept("dc_book", "书籍笔记", "this is a photo of an open book pages or handwritten study notes, 书籍笔记", "文档", "笔记书籍"),
         Siglip2Concept("dc_slide", "PPT课件", "this is a photo of a presentation slide projector screen classroom blackboard, 课件PPT", "文档", "课件资料"),
-        Siglip2Concept("dc_receipt", "票据账单", "this is a photo of a shopping receipt invoice ticket payment bill, 票据账单", "文档", "票据账单", isImportantDocProbe = true),
-        Siglip2Concept("dc_idcard", "证件卡片", "this is a photo of an id card bank card passport official certificate, 证件卡片", "文档", "证件卡片", isImportantDocProbe = true),
+        Siglip2Concept("dc_receipt", "票据账单", "this is a photo of a shopping receipt invoice ticket payment bill, 票据账单", "文档", "票据账单", isImportantDocProbe = true, docCategoryKey = DOC_CAT_FINANCE_BILL),
+        Siglip2Concept("dc_idcard", "证件卡片", "this is a photo of an id card bank card passport official certificate, 证件卡片", "文档", "证件卡片", isImportantDocProbe = true, docCategoryKey = DOC_CAT_ID_CARD),
         Siglip2Concept("dc_chart", "表格图表", "this is a photo of a data chart graph spreadsheet table diagram, 表格图表", "文档", "数据图表"),
-        Siglip2Concept("doc_id_card", "身份证件", "this is a photo of a government national id card, passport, driver license, or household register, 身份证 护照 驾驶证 户口本", "文档", "重要证件", isImportantDocProbe = true),
-        Siglip2Concept("doc_bank_card", "银行卡", "this is a photo of a bank card, debit card, credit card, payment card with card number, 银行卡 信用卡 金融卡", "文档", "金融卡片", isImportantDocProbe = true),
-        Siglip2Concept("doc_contract_cert", "合同证书", "this is a photo of a signed legal contract, official certificate, business license, property deed with red official stamp seal, 合同 协议 营业执照 房产证 公章", "文档", "重要文件", isImportantDocProbe = true),
-        Siglip2Concept("doc_medical_record", "医疗单据", "this is a photo of a hospital medical report, lab test result, clinical diagnosis sheet, prescription, 病历 体检报告 化验单 处方", "文档", "医疗单据", isImportantDocProbe = true),
-        Siglip2Concept("doc_finance_bill", "财务流水", "this is a photo of a bank statement, tax invoice, payment transfer receipt screenshot, financial bill, 发票 银行流水 转账账单 付款记录", "文档", "财务账单", isImportantDocProbe = true),
-        Siglip2Concept("doc_secret_code", "密码密钥", "this is a photo of handwritten passwords, recovery seed phrase, secret key, private login credentials form, 密码 密钥 助记词 账号密码", "文档", "私密信息", isImportantDocProbe = true),
+        Siglip2Concept("doc_id_card", "身份证件", "this is a photo of a government national id card, passport, driver license, or household register, 身份证 护照 驾驶证 户口本", "文档", "重要证件", isImportantDocProbe = true, docCategoryKey = DOC_CAT_ID_CARD),
+        Siglip2Concept("doc_bank_card", "银行卡", "this is a photo of a bank card, debit card, credit card, payment card with card number, 银行卡 信用卡 金融卡", "文档", "金融卡片", isImportantDocProbe = true, docCategoryKey = DOC_CAT_BANK_CARD),
+        Siglip2Concept("doc_contract_cert", "合同证书", "this is a photo of a signed legal contract, official certificate, business license, property deed with red official stamp seal, 合同 协议 营业执照 房产证 公章", "文档", "重要文件", isImportantDocProbe = true, docCategoryKey = DOC_CAT_CONTRACT),
+        Siglip2Concept("doc_medical_record", "医疗单据", "this is a photo of a hospital medical report, lab test result, clinical diagnosis sheet, prescription, 病历 体检报告 化验单 处方", "文档", "医疗单据", isImportantDocProbe = true, docCategoryKey = DOC_CAT_MEDICAL),
+        Siglip2Concept("doc_finance_bill", "财务流水", "this is a photo of a bank statement, tax invoice, payment transfer receipt screenshot, financial bill, 发票 银行流水 转账账单 付款记录", "文档", "财务账单", isImportantDocProbe = true, docCategoryKey = DOC_CAT_FINANCE_BILL),
+        Siglip2Concept("doc_secret_code", "密码密钥", "this is a photo of handwritten passwords, recovery seed phrase, secret key, private login credentials form, 密码 密钥 助记词 账号密码", "文档", "私密信息", isImportantDocProbe = true, docCategoryKey = DOC_CAT_SECRET_CODE),
 
         // 10. 生活日常 & 物品 & 交通建筑
         Siglip2Concept("lf_interior", "室内家居", "this is a photo of cozy home interior bedroom living room furniture, 室内家居", "生活", "家居"),
@@ -289,7 +321,10 @@ object Siglip2ZeroShotEngine {
                 if (lower in seen) {
                     val existingIdx = base.indexOfFirst { it.displayTag.equals(kw, ignoreCase = true) }
                     if (existingIdx >= 0) {
-                        base[existingIdx] = base[existingIdx].copy(isImportantDocProbe = true)
+                        base[existingIdx] = base[existingIdx].copy(
+                            isImportantDocProbe = true,
+                            docCategoryKey = base[existingIdx].docCategoryKey ?: DOC_CAT_CUSTOM
+                        )
                     }
                 } else {
                     seen.add(lower)
@@ -301,7 +336,8 @@ object Siglip2ZeroShotEngine {
                             primaryCategory = "文档",
                             subcategory = "重要文件",
                             isCustom = true,
-                            isImportantDocProbe = true
+                            isImportantDocProbe = true,
+                            docCategoryKey = DOC_CAT_CUSTOM
                         )
                     )
                 }
@@ -310,16 +346,20 @@ object Siglip2ZeroShotEngine {
     }
 
     /**
-     * 纯 Kotlin 零样本「重要文件 + 隐私敏感」双维度评估（100% JVM 可单测）：
-     * - 对比重要文件探针最高分与常规非文档场景最高分，避免普通风景/动漫/美食误触；
-     * - 同步输出 SigLIP 2 校准 NSFW 分值。
+     * 纯 Kotlin 零样本「重要文件 + 隐私敏感」双维度评估（v3.1.0 双重门控 + 全量可解释输出，100% JVM 可单测）：
+     * - 支持按 [enabledDocCategories] 精确启用/关闭 6 类重要文件子类（如单独关闭易误伤日常截图的票据账单）；
+     * - 采用「绝对阈值 docThreshold」+「非文档对照 Margin (docScore - bestNonDocScore >= minNonDocMargin)」双重门控，
+     *   并将普通截图/聊天界面/表情包/书籍课件等均纳入负样本对照，大幅压低日常图误伤；
+     * - 完整输出各探针分值与最高日常对照场景名，供透明审核与单图诊断器展示。
      */
     fun scoreImportantDocFromEmbedding(
         rawImageEmbedding: FloatArray,
         textCache: CachedTextEmbeddings,
-        docThreshold: Float = 0.22f,
+        docThreshold: Float = 0.28f,
         logitScaleExp: Float = DEFAULT_LOGIT_SCALE_EXP,
-        logitBias: Float = DEFAULT_LOGIT_BIAS
+        logitBias: Float = DEFAULT_LOGIT_BIAS,
+        enabledDocCategories: Set<String> = DEFAULT_ENABLED_DOC_CATEGORIES,
+        minNonDocMargin: Float = -0.06f
     ): ImportantDocProbeResult {
         val dim = textCache.embedDim
         if (dim <= 0 || rawImageEmbedding.size < dim || textCache.conceptCount == 0) {
@@ -331,8 +371,10 @@ object Siglip2ZeroShotEngine {
         val n = textCache.conceptCount
         val vectors = textCache.vectors
         val docHits = mutableListOf<Pair<String, Float>>()
+        val allDocScores = mutableListOf<Pair<String, Float>>()
         var maxDocScore = 0f
         var bestNonDocScore = 0f
+        var bestNonDocLabel = ""
         var maxExplicitProb = 0f
         var maxSuggestiveProb = 0f
         var safeAnchorProb = 0f
@@ -351,12 +393,21 @@ object Siglip2ZeroShotEngine {
                 concept.nsfwWeight >= 0.35f -> if (prob > maxSuggestiveProb) maxSuggestiveProb = prob
             }
             if (concept.isImportantDocProbe) {
-                if (prob > maxDocScore) maxDocScore = prob
-                if (prob >= docThreshold) {
-                    docHits.add(concept.displayTag to prob)
+                val catKey = concept.docCategoryKey ?: DOC_CAT_CUSTOM
+                val categoryEnabled = enabledDocCategories.isEmpty() || catKey in enabledDocCategories
+                if (categoryEnabled) {
+                    allDocScores.add(concept.displayTag to prob)
+                    if (prob > maxDocScore) maxDocScore = prob
+                    if (prob >= docThreshold) {
+                        docHits.add(concept.displayTag to prob)
+                    }
                 }
-            } else if (!concept.isNsfwProbeOnly && concept.primaryCategory != "文档") {
-                if (prob > bestNonDocScore) bestNonDocScore = prob
+            } else if (!concept.isNsfwProbeOnly) {
+                // 所有非重要文档探针（含日常风景、人物、普通手机/聊天截图、表情包、普通书籍课件）均作为竞争负锚点
+                if (prob > bestNonDocScore) {
+                    bestNonDocScore = prob
+                    bestNonDocLabel = concept.displayTag
+                }
             }
         }
 
@@ -367,23 +418,42 @@ object Siglip2ZeroShotEngine {
             else -> (maxExplicitProb * 0.4f + maxSuggestiveProb * 0.2f).coerceIn(0.01f, 0.25f)
         }
 
-        // 若常规非文档场景显著压倒文档探针（例如动漫角色拿着一张卡片，非文档 0.75 vs 文档 0.23），抑制误报
-        val effectiveDocScore = if (bestNonDocScore > maxDocScore * 1.45f && maxDocScore < (docThreshold + 0.14f)) {
-            maxDocScore * 0.65f
+        // 双重门控抑误判：若常规日常场景显著高于重要文件探针（且非极高置信证件），判定为日常图误触并抑制
+        val marginGap = maxDocScore - bestNonDocScore
+        val strongNonDocDominance = bestNonDocScore > 0f &&
+            marginGap < minNonDocMargin &&
+            maxDocScore < (docThreshold + 0.24f)
+        val ratioDominance = bestNonDocScore > maxDocScore * 1.35f && maxDocScore < (docThreshold + 0.20f)
+        val marginSuppressed = maxDocScore >= docThreshold && (strongNonDocDominance || ratioDominance)
+
+        val effectiveDocScore = if (marginSuppressed) {
+            (maxDocScore * 0.60f).coerceAtMost((docThreshold - 0.01f).coerceAtLeast(0f))
         } else {
             maxDocScore
         }
-        val filteredLabels = if (effectiveDocScore >= docThreshold) {
+        val filteredLabels = if (!marginSuppressed && effectiveDocScore >= docThreshold) {
             docHits.sortedByDescending { it.second }.map { it.first }.distinct().take(4)
         } else {
             emptyList()
         }
+        val topDocScoreMap = linkedMapOf<String, Float>()
+        allDocScores
+            .sortedByDescending { it.second }
+            .forEach { (label, score) ->
+                if (label !in topDocScoreMap && topDocScoreMap.size < 8) {
+                    topDocScoreMap[label] = score
+                }
+            }
 
         return ImportantDocProbeResult(
             maxDocScore = effectiveDocScore.coerceIn(0f, 1f),
             matchedLabels = filteredLabels,
             nsfwScore = nsfwScore,
-            bestNonDocScore = bestNonDocScore
+            bestNonDocScore = bestNonDocScore.coerceIn(0f, 1f),
+            bestNonDocLabel = bestNonDocLabel,
+            docLabelScores = topDocScoreMap,
+            rawMaxDocScore = maxDocScore.coerceIn(0f, 1f),
+            marginSuppressed = marginSuppressed
         )
     }
 

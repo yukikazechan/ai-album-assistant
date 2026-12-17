@@ -733,7 +733,8 @@ class TaskManagerService @Inject constructor(
         // 修复：关闭该开关后仍被跳过的问题
         val needCheck = config.skipProcessed
 
-        // 本地防上云防火墙开启且使用在线模型时，自动跳过「隔离相册」目录内已有文件，严防重要文件二次上传云端
+        // 本地防上云防火墙开启且使用在线模型时，已在隐私相册内的文件由 allVaultOriginalPaths 自动隔离跳过；
+        // 这里额外跳过此前选「仅阻断不上云」且带本地防上云拦截标记的文件，严防二次上传云端。
         val effScanProvider = com.example.albumassistant.data.model.ApiProfile.resolveEffectiveProvider(
             config.provider, config.modelName, config.modelBaseUrl
         )
@@ -742,13 +743,13 @@ class TaskManagerService @Inject constructor(
             !com.example.albumassistant.data.model.ApiProfile.isLocalOfflineProvider(effScanProvider) &&
             config.taskMode != "organize"
         ) {
-            val protectedRoot = localCloudGuardService.effectiveProtectedAlbumPath(guardCfgForScan)
+            val lockedPaths = privacyVaultService.allVaultOriginalPaths()
             val beforeGuard = allFiles.size
             allFiles.removeAll { f ->
-                f.isLocal && LocalCloudGuardService.isPathInsideProtectedAlbum(f.path, protectedRoot)
+                f.isLocal && PrivacyVaultService.normalizeMatchPath(f.path) in lockedPaths
             }
             if (allFiles.size != beforeGuard) {
-                Log.i(TAG, "本地防上云防火墙：已从在线扫描列表自动跳过 ${beforeGuard - allFiles.size} 个隔离相册内文件")
+                Log.i(TAG, "本地防上云预筛：已从在线扫描列表自动跳过 ${beforeGuard - allFiles.size} 个隐私相册内文件")
             }
         }
 
@@ -1638,11 +1639,12 @@ class TaskManagerService @Inject constructor(
             // Stage -1: 本地 ONNX 防上云防火墙（仅在即将发往在线云端模型时生效，先分出重要文件与隐私图片，绝不上传云端）
             if (isCloudPrimary && localCloudGuardService.currentConfig().enabled && remainingImages.isNotEmpty()) {
                 val guardFileMap = fileMap.mapValues { (_, f) ->
+                    val realMtime = if (f.isLocal) runCatching { java.io.File(f.path).lastModified() }.getOrDefault(0L) else 0L
                     FileInfo(
                         path = f.path,
                         name = f.name,
                         size = f.size,
-                        modified = 0L,
+                        modified = realMtime,
                         isDirectory = false,
                         md5 = f.md5
                     )

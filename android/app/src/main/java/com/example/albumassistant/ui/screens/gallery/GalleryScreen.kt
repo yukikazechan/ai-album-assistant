@@ -133,9 +133,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
+import kotlin.math.roundToInt
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -322,6 +325,13 @@ fun GalleryScreen(
         else -> fallbackOverlayTopPaddingDp
     }
     val floatingOverlayTopPaddingDp = stableOverlayTopPaddingDp
+    // 非时间轴视图（瀑布流/文件夹沉浸）同样采用纯 GPU translationY 零重排额头补齐与还原
+    val nonTimelineTopReservePx = with(density) { floatingOverlayTopPaddingDp.toPx() }
+    val nonTimelineBreathingPx = with(density) { 8.dp.toPx() }
+    val nonTimelineMaxLiftPx = if (isImmersiveEligible && uiState.viewMode != ViewMode.TIMELINE) {
+        (nonTimelineTopReservePx - nonTimelineBreathingPx).coerceAtLeast(0f)
+    } else 0f
+    val nonTimelineForeheadLiftAnim = remember { androidx.compose.animation.core.Animatable(0f) }
 
     // 下拉顶部进入隐私空间（橡胶阻尼偏移）
     val hapticFeedback = androidx.compose.ui.platform.LocalHapticFeedback.current
@@ -417,6 +427,42 @@ fun GalleryScreen(
         saver = androidx.compose.foundation.lazy.LazyListState.Saver
     ) { androidx.compose.foundation.lazy.LazyListState() }
     val staggeredState = androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState()
+
+    androidx.compose.runtime.LaunchedEffect(
+        isImmersiveEligible,
+        isImmersiveChromeHidden,
+        uiState.hasSelection,
+        uiState.isPasteMode,
+        uiState.viewMode,
+        nonTimelineTopReservePx
+    ) {
+        val shouldLift = isImmersiveEligible &&
+            uiState.viewMode != ViewMode.TIMELINE &&
+            isImmersiveChromeHidden &&
+            !uiState.hasSelection &&
+            !uiState.isPasteMode
+        val targetLift = if (shouldLift) {
+            val (idx, off) = when (uiState.viewMode) {
+                ViewMode.WATERFALL -> staggeredState.firstVisibleItemIndex to staggeredState.firstVisibleItemScrollOffset
+                ViewMode.LIST -> listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+                else -> gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+            }
+            computeImmersiveForeheadTargetLiftPx(
+                isImmersiveHidden = true,
+                firstVisibleItemIndex = idx,
+                firstVisibleItemScrollOffset = off,
+                topReservePx = nonTimelineTopReservePx,
+                edgeBreathingPx = nonTimelineBreathingPx
+            )
+        } else 0f
+        nonTimelineForeheadLiftAnim.animateTo(
+            targetValue = targetLift,
+            animationSpec = androidx.compose.animation.core.tween(
+                durationMillis = 230,
+                easing = androidx.compose.animation.core.FastOutSlowInEasing
+            )
+        )
+    }
 
     // 仅在用户点击“排序项”时回顶，避免切页返回误触发
     val sortScrollScope = androidx.compose.runtime.rememberCoroutineScope()
@@ -1778,6 +1824,23 @@ fun GalleryScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .weight(1f)
+                    .then(
+                        if (nonTimelineMaxLiftPx > 0f) {
+                            Modifier
+                                .layout { measurable, constraints ->
+                                    val extraPx = nonTimelineMaxLiftPx.roundToInt().coerceAtLeast(0)
+                                    val expanded = if (constraints.hasBoundedHeight && extraPx > 0) {
+                                        constraints.copy(maxHeight = constraints.maxHeight + extraPx)
+                                    } else constraints
+                                    val p = measurable.measure(expanded)
+                                    val outH = if (constraints.hasBoundedHeight) constraints.maxHeight else p.height
+                                    layout(p.width, outH) { p.place(0, 0) }
+                                }
+                                .graphicsLayer {
+                                    translationY = -nonTimelineForeheadLiftAnim.value
+                                }
+                        } else Modifier
+                    )
             ) {
             when {
                 uiState.isLoading -> {

@@ -109,6 +109,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.ContentScale
@@ -565,6 +566,26 @@ fun computeDualLayerMorphTransform(fromCols: Int, toCols: Int, progress: Float):
     }
 }
 
+/**
+ * 沉浸模式大额头 120Hz 零重排 GPU 上移距离计算（纯函数，便于 JVM 单测）：
+ * - 当顶栏/吸顶条隐藏且列表位于顶部暴露留白区时，返回需要平滑上移的像素值（保留 8dp 呼吸边距）；
+ * - 若列表已向下滚动超过顶栏预留高度（照片本已顶满屏幕最上缘），返回 0f 避免中途跳动；
+ * - 退出沉浸时返回 0f，与顶栏 230ms 滑入动画同频丝滑还原。
+ */
+fun computeImmersiveForeheadTargetLiftPx(
+    isImmersiveHidden: Boolean,
+    firstVisibleItemIndex: Int,
+    firstVisibleItemScrollOffset: Int,
+    topReservePx: Float,
+    edgeBreathingPx: Float
+): Float {
+    if (!isImmersiveHidden) return 0f
+    val maxLift = (topReservePx - edgeBreathingPx).coerceAtLeast(0f)
+    if (maxLift <= 0f) return 0f
+    if (firstVisibleItemIndex > 0) return 0f
+    return (maxLift - firstVisibleItemScrollOffset.coerceAtLeast(0).toFloat()).coerceIn(0f, maxLift)
+}
+
 private data class TimelineRenderSnapshot(
     val cols: Int,
     val isDenseOverview: Boolean,
@@ -707,6 +728,32 @@ fun GalleryTimelineView(
     val allSectionKeys = remember(sections) { sections.map { it.monthKey } }
     val stickyReserveDp = if (images.isNotEmpty() && (onToggleMonthCollapse != null || sections.isNotEmpty())) 50.dp else 4.dp
     val topReservedPx = with(density) { (topContentPadding + stickyReserveDp).toPx() }
+    val edgeBreathingPx = with(density) { 8.dp.toPx() }
+    val maxForeheadLiftPx = (topReservedPx - edgeBreathingPx).coerceAtLeast(0f)
+    val maxForeheadLiftDp = with(density) { maxForeheadLiftPx.toDp() }
+    val immersiveForeheadLiftAnim = remember { Animatable(0f) }
+
+    // 120Hz 零重排沉浸额头动效：仅在进入/退出沉浸态时以纯 GPU translationY 平滑补齐与还原，绝不修改 contentPadding 引发列表重排！
+    LaunchedEffect(showStickyControls, topReservedPx) {
+        val isHidden = !showStickyControls
+        val targetLift = if (isHidden) {
+            val idx = if (activeDenseOverview) activeDenseState.firstVisibleItemIndex else activeGridState.firstVisibleItemIndex
+            val off = if (activeDenseOverview) activeDenseState.firstVisibleItemScrollOffset else activeGridState.firstVisibleItemScrollOffset
+            computeImmersiveForeheadTargetLiftPx(
+                isImmersiveHidden = true,
+                firstVisibleItemIndex = idx,
+                firstVisibleItemScrollOffset = off,
+                topReservePx = topReservedPx,
+                edgeBreathingPx = edgeBreathingPx
+            )
+        } else {
+            0f
+        }
+        immersiveForeheadLiftAnim.animateTo(
+            targetValue = targetLift,
+            animationSpec = tween(durationMillis = 230, easing = FastOutSlowInEasing)
+        )
+    }
 
     // 统一监听当前活跃档位触底预加载
     LaunchedEffect(activeDenseState, activeGridState, activeDenseOverview, isLoadingMore) {
@@ -1118,6 +1165,25 @@ fun GalleryTimelineView(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
+                .layout { measurable, constraints ->
+                    val extraPx = maxForeheadLiftPx.roundToInt().coerceAtLeast(0)
+                    val expandedConstraints = if (constraints.hasBoundedHeight && extraPx > 0) {
+                        constraints.copy(
+                            minHeight = constraints.minHeight,
+                            maxHeight = constraints.maxHeight + extraPx
+                        )
+                    } else {
+                        constraints
+                    }
+                    val placeable = measurable.measure(expandedConstraints)
+                    val outH = if (constraints.hasBoundedHeight) constraints.maxHeight else placeable.height
+                    layout(placeable.width, outH) {
+                        placeable.place(0, 0)
+                    }
+                }
+                .graphicsLayer {
+                    translationY = -immersiveForeheadLiftAnim.value
+                }
         ) {
             mountedLayers.forEach { layerCols ->
                 key(layerCols) {
@@ -1169,7 +1235,7 @@ fun GalleryTimelineView(
                                     start = snapGapDp,
                                     end = snapGapDp,
                                     top = topContentPadding + stickyReserveDp,
-                                    bottom = 148.dp
+                                    bottom = 148.dp + maxForeheadLiftDp
                                 ),
                                 verticalArrangement = Arrangement.spacedBy(snapGapDp),
                                 modifier = Modifier.fillMaxSize()
@@ -1288,7 +1354,7 @@ fun GalleryTimelineView(
                                     start = snapGapDp,
                                     end = snapGapDp,
                                     top = topContentPadding + stickyReserveDp,
-                                    bottom = 148.dp
+                                    bottom = 148.dp + maxForeheadLiftDp
                                 ),
                                 horizontalArrangement = Arrangement.spacedBy(snapGapDp),
                                 verticalArrangement = Arrangement.spacedBy(snapGapDp),

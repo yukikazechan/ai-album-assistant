@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -109,11 +110,13 @@ import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import coil.compose.AsyncImage
 import com.example.albumassistant.data.service.FastScreenLogEntry
+import com.example.albumassistant.data.service.LocalCloudGuardService
 import com.example.albumassistant.data.service.OnnxDownloadProgress
 import com.example.albumassistant.data.service.OnnxModelPackage
 import com.example.albumassistant.data.service.PhantomTankHidePolicy
 import com.example.albumassistant.data.service.PrivacyShieldConfig
 import com.example.albumassistant.data.service.PrivacyVaultService
+import com.example.albumassistant.data.service.VaultBucket
 import com.example.albumassistant.data.service.VaultEntry
 import com.example.albumassistant.data.service.VaultIsolationMode
 import com.example.albumassistant.domain.model.ImageLabel
@@ -125,6 +128,12 @@ import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 private enum class VaultAlbumMode { TIMELINE, WATERFALL }
+private enum class VaultBucketFilter(val labelZh: String, val labelEn: String) {
+    ALL("全部", "All"),
+    PRIVACY_NSFW("隐私图片", "Privacy"),
+    IMPORTANT_DOC("重要文件", "Docs"),
+    MANUAL("手动隐藏", "Manual")
+}
 
 private val TEMP_RELEASE_PRESET_SECS = listOf(15, 30, 60, 180, 300, 600)
 
@@ -150,12 +159,14 @@ fun PrivacyVaultScreen(
     var authHint by remember { mutableStateOf<String?>(null) }
 
     var albumMode by rememberSaveable { mutableStateOf(VaultAlbumMode.TIMELINE) }
+    var bucketFilter by rememberSaveable { mutableStateOf(VaultBucketFilter.ALL) }
     var columnCount by rememberSaveable { mutableIntStateOf(3) }
     var collapsedMonths by remember { mutableStateOf<Set<String>>(emptySet()) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showWorkbenchSheet by remember { mutableStateOf(false) }
     var tempDurationPickerTargetIds by remember { mutableStateOf<List<String>?>(null) }
     var confirmDeleteIds by remember { mutableStateOf<List<String>?>(null) }
+    var inspectingEvidenceEntry by remember { mutableStateOf<VaultEntry?>(null) }
 
     val gridState = rememberLazyGridState()
     val staggeredState = rememberLazyStaggeredGridState()
@@ -264,8 +275,24 @@ fun PrivacyVaultScreen(
     }
 
     val entryById = remember(uiState.entries) { uiState.entries.associateBy { it.id } }
-    val albumAssets = remember(uiState.entries, uiState.labelsByEntryId) {
-        viewModel.toAlbumAssets(uiState.entries, uiState.labelsByEntryId)
+    val bucketCounts = remember(uiState.entries) {
+        mapOf(
+            VaultBucketFilter.ALL to uiState.entries.size,
+            VaultBucketFilter.PRIVACY_NSFW to uiState.entries.count { it.effectiveBucket == VaultBucket.PRIVACY_NSFW },
+            VaultBucketFilter.IMPORTANT_DOC to uiState.entries.count { it.effectiveBucket == VaultBucket.IMPORTANT_DOC },
+            VaultBucketFilter.MANUAL to uiState.entries.count { it.effectiveBucket == VaultBucket.MANUAL }
+        )
+    }
+    val filteredEntries = remember(uiState.entries, bucketFilter) {
+        when (bucketFilter) {
+            VaultBucketFilter.ALL -> uiState.entries
+            VaultBucketFilter.PRIVACY_NSFW -> uiState.entries.filter { it.effectiveBucket == VaultBucket.PRIVACY_NSFW }
+            VaultBucketFilter.IMPORTANT_DOC -> uiState.entries.filter { it.effectiveBucket == VaultBucket.IMPORTANT_DOC }
+            VaultBucketFilter.MANUAL -> uiState.entries.filter { it.effectiveBucket == VaultBucket.MANUAL }
+        }
+    }
+    val albumAssets = remember(filteredEntries, uiState.labelsByEntryId) {
+        viewModel.toAlbumAssets(filteredEntries, uiState.labelsByEntryId)
     }
     val activeTempEntries = remember(uiState.entries, nowMs) {
         uiState.entries.filter { it.isTemporarilyUnfrozen(nowMs) }
@@ -318,9 +345,16 @@ fun PrivacyVaultScreen(
                     actions = {
                         if (!isUnlocked) return@TopAppBar
                         if (selectedIds.isNotEmpty()) {
+                            if (selectedIds.size == 1) {
+                                IconButton(onClick = {
+                                    inspectingEvidenceEntry = entryById[selectedIds.first()]
+                                }) {
+                                    Icon(Icons.Default.Info, contentDescription = if (isEn) "Judgment Details" else "判定依据")
+                                }
+                            }
                             IconButton(onClick = {
-                                selectedIds = if (selectedIds.size == uiState.entries.size) emptySet()
-                                else uiState.entries.map { it.id }.toSet()
+                                selectedIds = if (selectedIds.size == filteredEntries.size) emptySet()
+                                else filteredEntries.map { it.id }.toSet()
                             }) {
                                 Icon(Icons.Default.SelectAll, contentDescription = if (isEn) "Select All" else "全选")
                             }
@@ -481,6 +515,47 @@ fun PrivacyVaultScreen(
                     .fillMaxSize()
                     .padding(padding)
             ) {
+                // v3.1.0 统一收口隐私相册分组胶囊：全部 / 隐私图片 / 重要文件 / 手动隐藏
+                if (uiState.entries.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        VaultBucketFilter.entries.forEach { tab ->
+                            val count = bucketCounts[tab] ?: 0
+                            val selected = bucketFilter == tab
+                            Surface(
+                                onClick = {
+                                    bucketFilter = tab
+                                    selectedIds = emptySet()
+                                },
+                                shape = CircleShape,
+                                color = if (selected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                )
+                            ) {
+                                Text(
+                                    text = "${if (isEn) tab.labelEn else tab.labelZh} $count",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // 仅当存在「临时显示中」条目时展示轻量倒计时条，平时完全不占版面
                 if (activeTempEntries.isNotEmpty()) {
                     val minLeft = activeTempEntries.minOf { it.remainingUnfrozenSeconds(nowMs) }
@@ -591,12 +666,20 @@ fun PrivacyVaultScreen(
                 } else {
                     val overlayBadgeFor: (com.example.albumassistant.domain.model.ImageAsset) -> String? = { asset ->
                         val entry = entryById[asset.id]
-                        if (entry != null && entry.isTemporarilyUnfrozen(nowMs)) {
-                            val sec = entry.remainingUnfrozenSeconds(nowMs)
-                            val mm = sec / 60
-                            val ss = sec % 60
-                            if (mm > 0) String.format("%d:%02d", mm, ss) else "${ss}s"
-                        } else null
+                        when {
+                            entry != null && entry.isTemporarilyUnfrozen(nowMs) -> {
+                                val sec = entry.remainingUnfrozenSeconds(nowMs)
+                                val mm = sec / 60
+                                val ss = sec % 60
+                                if (mm > 0) String.format("%d:%02d", mm, ss) else "${ss}s"
+                            }
+                            entry != null && bucketFilter == VaultBucketFilter.ALL -> when (entry.effectiveBucket) {
+                                VaultBucket.IMPORTANT_DOC -> if (isEn) "Doc" else "重要文件"
+                                VaultBucket.PRIVACY_NSFW -> if (isEn) "NSFW" else "隐私"
+                                VaultBucket.MANUAL -> null
+                            }
+                            else -> null
+                        }
                     }
 
                     Box(modifier = Modifier.fillMaxSize()) {
@@ -623,7 +706,7 @@ fun PrivacyVaultScreen(
                                     if (selectedIds.isNotEmpty()) {
                                         selectedIds = if (asset.id in selectedIds) selectedIds - asset.id else selectedIds + asset.id
                                     } else {
-                                        viewModel.prepareViewerForEntries(uiState.entries, uiState.labelsByEntryId)
+                                        viewModel.prepareViewerForEntries(filteredEntries, uiState.labelsByEntryId)
                                         onOpenImageViewer(asset.path)
                                     }
                                 },
@@ -665,7 +748,7 @@ fun PrivacyVaultScreen(
                                     if (selectedIds.isNotEmpty()) {
                                         selectedIds = if (asset.id in selectedIds) selectedIds - asset.id else selectedIds + asset.id
                                     } else {
-                                        viewModel.prepareViewerForEntries(uiState.entries, uiState.labelsByEntryId)
+                                        viewModel.prepareViewerForEntries(filteredEntries, uiState.labelsByEntryId)
                                         onOpenImageViewer(asset.path)
                                     }
                                 },
@@ -779,6 +862,128 @@ fun PrivacyVaultScreen(
             dismissButton = {
                 TextButton(onClick = { confirmDeleteIds = null }) {
                     Text(if (isEn) "Cancel" else "取消")
+                }
+            }
+        )
+    }
+
+    // 入舱判定依据与一键误判放行弹窗（透明可解释，彻底消除黑盒感）
+    inspectingEvidenceEntry?.let { entry ->
+        val evidence = remember(entry.guardEvidenceJson) {
+            LocalCloudGuardService.parseGuardEvidence(entry.guardEvidenceJson)
+        }
+        AlertDialog(
+            onDismissRequest = { inspectingEvidenceEntry = null },
+            title = {
+                Text(
+                    text = if (isEn) "Vault Judgment Details" else "入舱判定依据",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = entry.displayName,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val bucketText = when (entry.effectiveBucket) {
+                        VaultBucket.IMPORTANT_DOC -> "重要文件"
+                        VaultBucket.PRIVACY_NSFW -> "隐私图片"
+                        VaultBucket.MANUAL -> "手动隐藏"
+                    }
+                    Text(
+                        text = "当前分组：$bucketText",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (evidence != null) {
+                        if (evidence.docEngine.isNotBlank() || evidence.nsfwEngine.isNotBlank()) {
+                            Text(
+                                text = "判定引擎：${listOf(evidence.docEngine, evidence.nsfwEngine).filter { it.isNotBlank() && it != "未启用" }.distinct().joinToString(" + ").ifBlank { "本地规则" }}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        if (evidence.triggerChannel.isNotBlank()) {
+                            Text(
+                                text = "命中通道：${evidence.triggerChannel}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (evidence.docScore > 0f) {
+                            Text(
+                                text = "重要文件分：${(evidence.docScore * 100).toInt()}%（阈值 ${(evidence.docThreshold * 100).toInt()}%）",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        if (evidence.matchedDocScores.isNotEmpty()) {
+                            Text(
+                                text = "探针明细：" + evidence.matchedDocScores.entries.take(4)
+                                    .joinToString("、") { (k, v) -> "$k ${(v * 100).toInt()}%" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (evidence.bestNonDocLabel.isNotBlank() && evidence.bestNonDocScore > 0f) {
+                            Text(
+                                text = "日常对照最高：${evidence.bestNonDocLabel} ${(evidence.bestNonDocScore * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (evidence.nsfwScore > 0f) {
+                            Text(
+                                text = "隐私敏感分：${(evidence.nsfwScore * 100).toInt()}%（阈值 ${(evidence.nsfwThreshold * 100).toInt()}%）",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        if (!evidence.mnnVerificationSummary.isNullOrBlank()) {
+                            Text(
+                                text = "MNN 二次复核：${evidence.mnnVerificationSummary}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = if (entry.effectiveBucket == VaultBucket.MANUAL) {
+                                "由用户手动隐藏移入隐私相册。"
+                            } else {
+                                "隐私评分：${(entry.nsfwScore * 100).toInt()}%（历史入舱记录，无详细探针日志）"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = "提示：点击「误判放行」将把照片还原回原目录，并加入永久豁免白名单，今后无论自动或手动筛选都不再移入。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.restorePermanently(listOf(entry.id))
+                        selectedIds = selectedIds - entry.id
+                        inspectingEvidenceEntry = null
+                    }
+                ) {
+                    Text(if (isEn) "Restore & Exempt" else "误判放行并永久豁免")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { inspectingEvidenceEntry = null }) {
+                    Text(if (isEn) "Close" else "关闭")
                 }
             }
         )

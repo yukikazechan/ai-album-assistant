@@ -86,6 +86,17 @@ enum class PhantomTankHidePolicy(val key: String) {
     }
 }
 
+enum class VaultBucket(val key: String) {
+    PRIVACY_NSFW("privacy_nsfw"),
+    IMPORTANT_DOC("important_doc"),
+    MANUAL("manual");
+
+    companion object {
+        fun fromKey(raw: String?): VaultBucket =
+            entries.firstOrNull { it.key.equals(raw?.trim(), ignoreCase = true) } ?: PRIVACY_NSFW
+    }
+}
+
 data class VaultEntry(
     @SerializedName(value = "id", alternate = ["a"])
     val id: String,
@@ -119,11 +130,28 @@ data class VaultEntry(
     @SerializedName(value = "savedDescription", alternate = ["o"])
     val savedDescription: String? = null,
     @SerializedName(value = "savedMd5", alternate = ["p"])
-    val savedMd5: String? = null
+    val savedMd5: String? = null,
+    // v3.1.0 统一收口字段：隐私相册内部分组桶（privacy_nsfw / important_doc / manual）+ 透明判定依据 JSON
+    @SerializedName(value = "vaultBucket", alternate = ["q"])
+    val vaultBucket: String? = null,
+    @SerializedName(value = "guardEvidenceJson", alternate = ["r"])
+    val guardEvidenceJson: String? = null
 ) {
     /** Gson 反射反序列化旧 JSON 缺失字段时会绕过默认参数写入 null，统一用此安全视图防 NPE */
     val safeSavedTags: List<String>
         get() = @Suppress("USELESS_ELVIS") ((savedTags as List<String>?)?.filterNotNull().orEmpty())
+
+    /** 统一安全读取分组桶（兼容 v3.0.x 历史记录：按分类/标签或 nsfwScore 智能归类） */
+    val effectiveBucket: VaultBucket
+        get() {
+            val raw = @Suppress("USELESS_ELVIS") (vaultBucket as String?)?.trim().orEmpty()
+            if (raw.isNotEmpty()) return VaultBucket.fromKey(raw)
+            val cat = savedCategory?.trim().orEmpty()
+            if (cat == "重要文件" || safeSavedTags.any { it == "重要文件" || it == "证件卡片" }) {
+                return VaultBucket.IMPORTANT_DOC
+            }
+            return if (nsfwScore >= 0.45f) VaultBucket.PRIVACY_NSFW else VaultBucket.MANUAL
+        }
 
     /** 反序列化后清洗所有非空字段，彻底杜绝历史 JSON 缺字段引起的运行时 NPE */
     fun sanitized(): VaultEntry? {
@@ -135,13 +163,17 @@ data class VaultEntry(
             ?: safeOriginalPath.substringAfterLast('/')
         val safeIsolation = @Suppress("USELESS_ELVIS") (isolationMode as String?)?.takeIf { it.isNotBlank() }
             ?: VaultIsolationMode.SEAMLESS_ISOLATION.key
+        val safeBucket = @Suppress("USELESS_ELVIS") (vaultBucket as String?)?.trim()?.takeIf { it.isNotEmpty() }
+        val safeEvidence = @Suppress("USELESS_ELVIS") (guardEvidenceJson as String?)?.trim()?.takeIf { it.isNotEmpty() }
         return copy(
             id = safeId,
             originalPath = safeOriginalPath,
             vaultFileName = safeVaultFileName,
             displayName = safeDisplayName,
             isolationMode = safeIsolation,
-            savedTags = safeSavedTags
+            savedTags = safeSavedTags,
+            vaultBucket = safeBucket,
+            guardEvidenceJson = safeEvidence
         )
     }
 
@@ -775,6 +807,28 @@ class PrivacyVaultService @Inject constructor(
         )
     }
 
+    /** 供本地防上云防火墙共享查询：检查路径/内容是否已被用户标为「误判永久豁免」。 */
+    fun isExemptFromAutoGuard(path: String, fileSize: Long = -1L): Boolean =
+        isPathOrContentRestoredExempt(path, fileSize)
+
+    /** 供审核队列「标记误判并永久放行」直接写入统一永久豁免白名单。 */
+    fun markUserExempt(path: String, size: Long = 0L) {
+        val file = File(path)
+        val effSize = if (size > 0L) size else if (file.isFile) file.length() else 0L
+        val md5 = if (file.isFile && effSize > 0L) computeFileMd5(file) else null
+        addRestoredExemptRecord(path, size = effSize, md5 = md5)
+    }
+
+    /** 当前永久豁免白名单条数（供设置页展示与清理）。 */
+    fun getRestoredExemptCount(): Int = readRestoredExemptRecords().size
+
+    /** 清空全部永久豁免记录（用户主动重置时调用）。 */
+    fun clearAllRestoredExemptions() {
+        synchronized(exemptLock) {
+            saveRestoredExemptRecordsLocked(emptyList())
+        }
+    }
+
     private fun readScreenedFingerprints(): Set<String> =
         prefs.getStringSet(KEY_SCREENED_FINGERPRINTS, emptySet()).orEmpty()
 
@@ -1098,7 +1152,12 @@ class PrivacyVaultService @Inject constructor(
         sourcePath: String,
         nsfwScore: Float,
         modeOverride: VaultIsolationMode? = null,
-        isManualAction: Boolean = true
+        isManualAction: Boolean = true,
+        vaultBucket: VaultBucket? = null,
+        guardEvidenceJson: String? = null,
+        categoryOverride: String? = null,
+        tagsOverride: List<String>? = null,
+        descriptionOverride: String? = null
     ): Result<VaultEntry> = withContext(NonCancellable + Dispatchers.IO) {
         val res = mutex.withLock {
             runCatching {
@@ -1149,23 +1208,31 @@ class PrivacyVaultService @Inject constructor(
                 }
 
                 // 2. Write-Ahead 写前持久化索引：即便后续删除原图或进程意外中断，安全舱索引也 100% 在盘！
+                val resolvedBucket = vaultBucket ?: if (isManualAction && nsfwScore < 0.45f) VaultBucket.MANUAL else VaultBucket.PRIVACY_NSFW
+                val mergedSnapTags = if (!tagsOverride.isNullOrEmpty()) {
+                    (tagsOverride + snapTags).distinct().take(12)
+                } else {
+                    snapTags
+                }
                 val entry = VaultEntry(
                     id = entryId,
                     originalPath = srcFile.absolutePath,
                     vaultFileName = vaultFileName,
                     displayName = srcFile.name,
-                    nsfwScore = dbRow?.nsfw ?: nsfwScore,
+                    nsfwScore = if (vaultBucket == VaultBucket.IMPORTANT_DOC) nsfwScore else (dbRow?.nsfw ?: nsfwScore),
                     quarantinedAtMs = System.currentTimeMillis(),
                     isolationMode = mode.key,
                     tempUnfrozenUntilMs = 0L,
                     originalSize = origSize,
                     originalModifiedMs = origModifiedMs,
                     originalDateTakenMs = origDateTakenMs,
-                    savedCategory = dbRow?.category,
+                    savedCategory = categoryOverride?.takeIf { it.isNotBlank() } ?: dbRow?.category,
                     savedSubcategory = dbRow?.subcategory,
-                    savedTags = snapTags,
-                    savedDescription = dbRow?.description,
-                    savedMd5 = dbRow?.md5
+                    savedTags = mergedSnapTags,
+                    savedDescription = descriptionOverride?.takeIf { it.isNotBlank() } ?: dbRow?.description,
+                    savedMd5 = dbRow?.md5,
+                    vaultBucket = resolvedBucket.key,
+                    guardEvidenceJson = guardEvidenceJson?.takeIf { it.isNotBlank() }
                 )
                 current.add(0, entry)
                 saveEntriesInternal(current)

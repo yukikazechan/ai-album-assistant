@@ -150,6 +150,65 @@ class LocalMnnVlmService @Inject constructor(
         const val OPENCL_MODE_BUFFER_FAST = 68
 
         /**
+         * 纯函数解析 MNN 防上云复核 JSON 输出（100% JVM 可单测）：
+         * 容错 Markdown 代码块、思考标签 `<think>...</think>` 与中英文布尔值。
+         */
+        fun parseMnnGuardVerificationResponse(
+            rawText: String,
+            modelName: String = ""
+        ): MnnGuardVerificationResult {
+            val cleaned = rawText
+                .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("```json|```", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val start = cleaned.indexOf('{')
+            val end = cleaned.lastIndexOf('}')
+            if (start >= 0 && end > start) {
+                val jsonStr = cleaned.substring(start, end + 1)
+                val parsed = runCatching {
+                    @Suppress("DEPRECATION")
+                    val obj = com.google.gson.JsonParser().parse(jsonStr).asJsonObject
+                    val isDoc = (obj.get("is_doc") ?: obj.get("is_important_doc"))?.takeIf { !it.isJsonNull }?.let {
+                        when {
+                            it.isJsonPrimitive && it.asJsonPrimitive.isBoolean -> it.asBoolean
+                            it.isJsonPrimitive -> it.asString.equals("true", ignoreCase = true) || it.asString == "1"
+                            else -> false
+                        }
+                    } ?: false
+                    val isNsfw = (obj.get("is_nsfw") ?: obj.get("is_privacy_nsfw"))?.takeIf { !it.isJsonNull }?.let {
+                        when {
+                            it.isJsonPrimitive && it.asJsonPrimitive.isBoolean -> it.asBoolean
+                            it.isJsonPrimitive -> it.asString.equals("true", ignoreCase = true) || it.asString == "1"
+                            else -> false
+                        }
+                    } ?: false
+                    val docType = obj.get("doc_type")?.takeIf { !it.isJsonNull }?.asString?.trim()
+                        ?.takeIf { it.isNotEmpty() && it != "无" && !it.equals("none", ignoreCase = true) }
+                        .orEmpty()
+                    val reason = obj.get("reason")?.takeIf { !it.isJsonNull }?.asString?.trim().orEmpty()
+                    MnnGuardVerificationResult(
+                        isImportantDoc = isDoc,
+                        docType = docType,
+                        isPrivacyNsfw = isNsfw,
+                        reason = reason,
+                        rawText = rawText,
+                        modelName = modelName
+                    )
+                }.getOrNull()
+                if (parsed != null) return parsed
+            }
+            return MnnGuardVerificationResult(
+                isImportantDoc = false,
+                docType = "",
+                isPrivacyNsfw = false,
+                reason = "",
+                rawText = rawText,
+                modelName = modelName,
+                error = "MNN 复核输出无法解析为 JSON"
+            )
+        }
+
+        /**
          * 智能判断当前模型与设备内存组合是否需要启用 MNN 磁盘 mmap 缓存：
          * - 12GB+ 旗舰机（如天玑 9500 / 骁龙 8 Elite）且可用内存充裕时，2B~4B 模型直接驻留高速 LPDDR5X 内存（use_mmap=false），消除闪存缺页卡顿；
          * - 8GB 机型运行 ≤1.2GB 轻量模型直接驻留内存，零磁盘 mmap 占用；
@@ -1513,6 +1572,82 @@ class LocalMnnVlmService @Inject constructor(
                 scheduleIdleUnload()
             }
             results
+        }
+    }
+
+    /**
+     * 本地 MNN 视觉大模型防上云精准复核结果（用于边缘疑似图二次确认或直接作为本地防上云主引擎）。
+     */
+    data class MnnGuardVerificationResult(
+        val isImportantDoc: Boolean,
+        val docType: String,
+        val isPrivacyNsfw: Boolean,
+        val reason: String,
+        val rawText: String,
+        val modelName: String = "",
+        val error: String? = null
+    )
+
+    /**
+     * 对单张图片运行本地 MNN 视觉大模型进行重要文件与隐私敏感精准复核：
+     * - 仅输出简短 JSON（maxNewTokens = 96），有效读懂中文证件/银行卡/合同/病历并排除日常聊天截图、美食、风景与动漫误报。
+     */
+    suspend fun verifyCloudGuardImage(
+        packageId: String?,
+        imageBytes: ByteArray,
+        detectDocs: Boolean = true,
+        detectNsfw: Boolean = true,
+        customDocKeywords: List<String> = emptyList(),
+        aiBackground: String = "white",
+        backend: String = BACKEND_CPU,
+        imageSize: Int = 448
+    ): MnnGuardVerificationResult = withContext(Dispatchers.IO) {
+        if (imageBytes.isEmpty()) {
+            return@withContext MnnGuardVerificationResult(false, "", false, "", "", error = "图片字节为空")
+        }
+        sessionMutex.withLock {
+            idleUnloadJob?.cancel()
+            val (pkg, handle) = try {
+                ensureLoadedLocked(packageId, backend)
+            } catch (e: Exception) {
+                return@withContext MnnGuardVerificationResult(false, "", false, "", "", error = e.message ?: "MNN 模型加载失败")
+            }
+            val effectiveDecodeMaxSide = if (loadedSupportsDynamicHw) imageSize.coerceIn(280, 560) else loadedNativeImageSize.coerceIn(384, 896)
+            val jniImageSize = if (loadedSupportsDynamicHw) imageSize.coerceIn(280, 560) else 0
+            val tempFile = writePreprocessedTempJpeg(imageBytes, effectiveDecodeMaxSide, aiBackground)
+                ?: return@withContext MnnGuardVerificationResult(false, "", false, "", "", modelName = pkg.name, error = "无法解码图片")
+            try {
+                val extraKw = customDocKeywords.filter { it.isNotBlank() }.take(8).joinToString("、")
+                val sysPrompt = "You are a strict local photo privacy reviewer. Reply ONLY with a single valid JSON object, no markdown."
+                val userPrompt = buildString {
+                    append("严格审视这张图片：")
+                    if (detectDocs) {
+                        append("1) is_doc: 仅当图片真实包含身份证、护照、驾照、银行卡、带公章合同/证书、医院病历/化验单、密码/助记词")
+                        if (extraKw.isNotEmpty()) append("、或($extraKw)")
+                        append("时才为 true；日常聊天截图、商品页、美食、风景、普通动漫或表情包一律为 false。")
+                    }
+                    if (detectNsfw) {
+                        append("2) is_nsfw: 仅当存在明显裸露或成人色情隐私内容时为 true；普通自拍、常规穿衣或健康二次元立绘为 false。")
+                    }
+                    append("严格返回 JSON：{\"is_doc\":false,\"doc_type\":\"无\",\"is_nsfw\":false,\"reason\":\"简短中文理由\"}")
+                }
+                val resp = MnnVlmBridge.analyzeImage(
+                    handle = handle,
+                    imagePath = tempFile.absolutePath,
+                    systemPrompt = sysPrompt,
+                    userPrompt = userPrompt,
+                    imageSize = jniImageSize,
+                    maxNewTokens = 96
+                )
+                if (!resp.ok) {
+                    MnnGuardVerificationResult(false, "", false, "", resp.text, modelName = pkg.name, error = resp.error ?: "MNN 复核失败")
+                } else {
+                    parseMnnGuardVerificationResponse(resp.text, modelName = pkg.name)
+                }
+            } finally {
+                runCatching { tempFile.delete() }
+                scheduleIdleUnload()
+            }
         }
     }
 

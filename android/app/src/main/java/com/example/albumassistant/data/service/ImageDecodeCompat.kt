@@ -287,6 +287,12 @@ object ImageDecodeCompat {
                 if (maxSide > 0) {
                     val origSize = runCatching { JxlCoder.getSize(bytes) }.getOrNull()
                     if (origSize != null && origSize.width > 0 && origSize.height > 0) {
+                        val totalPixels = origSize.width.toLong() * origSize.height.toLong()
+                        // 无 Rust 流式降采样核心时，超过 64MP 的超高像素 JXL 走 JxlCoder 会分配数百 MB 原生帧引发 LMK，安全中止降采样兜底
+                        if (totalPixels > 64_000_000L) {
+                            Log.w(TAG, "JxlCoder skipped ultra-high-MP JXL (${origSize.width}x${origSize.height}) to prevent LMK OOM")
+                            return@withBlockingNativePermit null
+                        }
                         val maxDim = maxOf(origSize.width, origSize.height)
                         if (maxDim > maxSide) {
                             val ratio = maxSide.toFloat() / maxDim.toFloat()
@@ -304,6 +310,9 @@ object ImageDecodeCompat {
                             if (sampled != null) {
                                 Log.d(TAG, "JxlCoder sampled decode succeeded (${sampled.width}x${sampled.height})")
                                 return@withBlockingNativePermit sampled
+                            }
+                            if (totalPixels > 24_000_000L) {
+                                return@withBlockingNativePermit null
                             }
                         }
                     }

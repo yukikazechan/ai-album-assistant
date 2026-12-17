@@ -95,20 +95,22 @@ class V309FeaturesTest {
     }
 
     @Test
-    fun localCloudGuardVerdictRoutingPathChecksAndDocModelSelection() {
+    fun localCloudGuardVerdictRoutingAndDocModelSelection() {
+        // 兼容旧版 "album" 键值自动平滑迁移至 PRIVACY_VAULT
+        assertEquals(CloudGuardAction.PRIVACY_VAULT, CloudGuardAction.fromKey("album"))
         val cfg = LocalCloudGuardConfig(
             enabled = true,
             detectImportantDocs = true,
             detectPrivacyNsfw = true,
-            importantDocAction = CloudGuardAction.MOVE_TO_ALBUM.key,
+            importantDocAction = "album",
             privacyNsfwAction = CloudGuardAction.PRIVACY_VAULT.key,
-            protectedAlbumPath = "/storage/emulated/0/Pictures/重要与隐私隔离",
             docSensitivity = 0.24f,
             nsfwThreshold = 0.65f,
             customDocKeywords = listOf("保密协议")
         ).sanitized()
+        assertEquals(CloudGuardAction.PRIVACY_VAULT, cfg.safeDocAction)
 
-        // 1) SigLIP 2 命中银行卡 -> 移入独立隔离相册
+        // 1) SigLIP 2 命中银行卡 -> 统一移入隐私相册（内部按「重要文件」分 Tab）
         val docVerdict = LocalCloudGuardService.evaluateGuardVerdict(
             config = cfg,
             fileName = "IMG_20261216_120000.jpg",
@@ -122,7 +124,7 @@ class V309FeaturesTest {
         )
         assertTrue(docVerdict.shouldIntercept)
         assertEquals(CloudGuardTriggerType.IMPORTANT_DOC, docVerdict.triggerType)
-        assertEquals(CloudGuardAction.MOVE_TO_ALBUM, docVerdict.action)
+        assertEquals(CloudGuardAction.PRIVACY_VAULT, docVerdict.action)
 
         // 2) 未装 SigLIP 2 时，文件名包含「身份证」或自定义关键词「保密协议」也必须兜底拦截
         val nameVerdict = LocalCloudGuardService.evaluateGuardVerdict(
@@ -133,7 +135,7 @@ class V309FeaturesTest {
         )
         assertTrue(nameVerdict.shouldIntercept)
         assertEquals(CloudGuardTriggerType.IMPORTANT_DOC, nameVerdict.triggerType)
-        assertEquals(CloudGuardAction.MOVE_TO_ALBUM, nameVerdict.action)
+        assertEquals(CloudGuardAction.PRIVACY_VAULT, nameVerdict.action)
 
         // 3) 命中隐私 NSFW -> 移入隐私相册
         val nsfwVerdict = LocalCloudGuardService.evaluateGuardVerdict(
@@ -166,29 +168,7 @@ class V309FeaturesTest {
         assertFalse(passVerdict.shouldIntercept)
         assertEquals(CloudGuardTriggerType.NONE, passVerdict.triggerType)
 
-        // 6) 隔离目录路径判定 & 防覆盖重名解析
-        assertTrue(
-            LocalCloudGuardService.isPathInsideProtectedAlbum(
-                "/storage/emulated/0/Pictures/重要与隐私隔离/重要文件/id.jpg",
-                "/storage/emulated/0/Pictures/重要与隐私隔离"
-            )
-        )
-        assertFalse(
-            LocalCloudGuardService.isPathInsideProtectedAlbum(
-                "/storage/emulated/0/Pictures/重要与隐私隔离2/id.jpg",
-                "/storage/emulated/0/Pictures/重要与隐私隔离"
-            )
-        )
-        val existing = setOf(File("/root/重要文件/doc.jpg").path)
-        val target = LocalCloudGuardService.resolveProtectedTargetFile(
-            protectedRoot = "/root",
-            triggerType = CloudGuardTriggerType.IMPORTANT_DOC,
-            sourceFileName = "doc.jpg",
-            existsCheck = { it.path in existing }
-        )
-        assertEquals("doc_1.jpg", target.name)
-
-        // 7) 重要文件 ONNX 模型优选顺序：优先 SigLIP 2，跳过纯 NSFW 二分类模型
+        // 6) 重要文件 ONNX 模型优选顺序：优先 SigLIP 2，跳过纯 NSFW 二分类模型
         val nsfwPkg = OnnxModelPackage(
             id = "falconsai_nsfw_vit",
             name = "Falconsai NSFW",

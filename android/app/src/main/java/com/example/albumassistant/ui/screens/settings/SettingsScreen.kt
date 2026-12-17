@@ -145,11 +145,14 @@ fun SettingsScreen(
     var showAlistSyncSheet by remember { mutableStateOf(false) }
     val cloudGuardConfig by viewModel.cloudGuardConfig.collectAsState()
     val cloudGuardScanProgress by viewModel.cloudGuardScanProgress.collectAsState()
-    val cloudGuardLastSummary by viewModel.cloudGuardLastSummary.collectAsState()
+    val cloudGuardAuditLogs by viewModel.cloudGuardAuditLogs.collectAsState()
+    val cloudGuardSafeCacheCount by viewModel.cloudGuardSafeCacheCount.collectAsState()
+    val cloudGuardExemptCount by viewModel.cloudGuardExemptCount.collectAsState()
+    val cloudGuardPreviewResult by viewModel.cloudGuardPreviewResult.collectAsState()
+    val cloudGuardCommitSummary by viewModel.cloudGuardCommitSummary.collectAsState()
+    val cloudGuardDiagnosticResult by viewModel.cloudGuardDiagnosticResult.collectAsState()
+    val isDiagnosingCloudGuard by viewModel.isDiagnosingCloudGuard.collectAsState()
     var showCloudGuardSheet by remember { mutableStateOf(false) }
-    val decisionStudioRunState by viewModel.decisionStudioRunState.collectAsState()
-    val decisionStudioLastResult by viewModel.decisionStudioLastResult.collectAsState()
-    var showDecisionStudioSheet by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val mainScrollState = rememberScrollState()
     val scope = androidx.compose.runtime.rememberCoroutineScope()
@@ -847,8 +850,7 @@ fun SettingsScreen(
                                     Decision2PowerStrip(
                                         provider = uiState.decisionProvider,
                                         currentModel = uiState.decisionModelName,
-                                        onSelectModel = { viewModel.updateDecisionModelName(it) },
-                                        onOpenDecisionStudio = { showDecisionStudioSheet = true }
+                                        onSelectModel = { viewModel.updateDecisionModelName(it) }
                                     )
                                 }
                             )
@@ -900,8 +902,7 @@ fun SettingsScreen(
                                                 Decision2PowerStrip(
                                                     provider = uiState.decisionProvider,
                                                     currentModel = uiState.decisionModelName,
-                                                    onSelectModel = { viewModel.updateDecisionModelName(it) },
-                                                    onOpenDecisionStudio = { showDecisionStudioSheet = true }
+                                                    onSelectModel = { viewModel.updateDecisionModelName(it) }
                                                 )
                                                 TwoStageDetailCategoryPicker(
                                                     selectedCategories = uiState.detailCategories,
@@ -1071,17 +1072,22 @@ fun SettingsScreen(
                     }
                 }
 
-                // 2.6 本地 ONNX 防上云防火墙入口（重要文件与隐私图片先分出，绝不上传至在线云端模型）
+                // 2.6 统一 Stage 1「上云前本地预筛与拦截」（合并防上云安全安检 + 常规图本地省流预筛）
                 Spacer(modifier = Modifier.height(10.dp))
+                val anyLocalPreScreenActive = cloudGuardConfig.enabled ||
+                    (uiState.aiRunMode != ApiProfile.AI_RUN_MODE_LOCAL_ONNX && uiState.enableLocalOnnxPreScreen)
                 Surface(
-                    onClick = { showCloudGuardSheet = true },
+                    onClick = {
+                        viewModel.refreshCloudGuardMeta()
+                        showCloudGuardSheet = true
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
-                    color = if (cloudGuardConfig.enabled) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+                    color = if (anyLocalPreScreenActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
                     else MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
                     border = BorderStroke(
                         1.dp,
-                        if (cloudGuardConfig.enabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.50f)
+                        if (anyLocalPreScreenActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.50f)
                         else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
                     )
                 ) {
@@ -1097,7 +1103,7 @@ fun SettingsScreen(
                                 .size(32.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(
-                                    if (cloudGuardConfig.enabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                                    if (anyLocalPreScreenActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
                                     else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.8f)
                                 ),
                             contentAlignment = Alignment.Center
@@ -1105,36 +1111,42 @@ fun SettingsScreen(
                             Icon(
                                 imageVector = Icons.Default.Shield,
                                 contentDescription = null,
-                                tint = if (cloudGuardConfig.enabled) MaterialTheme.colorScheme.primary
+                                tint = if (anyLocalPreScreenActive) MaterialTheme.colorScheme.primary
                                 else MaterialTheme.colorScheme.onSecondaryContainer,
                                 modifier = Modifier.size(17.dp)
                             )
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (isEn) "Local Cloud-Upload Guard" else "本地防上云防火墙",
+                                text = if (isEn) "Pre-Cloud Local Screening & Guard" else "上云前本地预筛与拦截",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            val guardSubtitle = buildString {
+                                if (cloudGuardConfig.enabled) {
+                                    val destTxt = if (cloudGuardConfig.safeDocAction == com.example.albumassistant.data.service.CloudGuardAction.PRIVACY_VAULT ||
+                                        cloudGuardConfig.safeNsfwAction == com.example.albumassistant.data.service.CloudGuardAction.PRIVACY_VAULT
+                                    ) "隐私相册" else "仅拦截不上云"
+                                    val edgeTxt = if (cloudGuardConfig.safeEdgePolicy == com.example.albumassistant.data.service.CloudGuardEdgePolicy.MNN_SECOND_CHECK) {
+                                        "MNN 二次复核"
+                                    } else {
+                                        "依据+撤回"
+                                    }
+                                    append("安全拦截已开（$destTxt / $edgeTxt）")
+                                }
+                                if (uiState.aiRunMode != ApiProfile.AI_RUN_MODE_LOCAL_ONNX && uiState.enableLocalOnnxPreScreen) {
+                                    if (isNotEmpty()) append(" · ")
+                                    append("常规图省流预筛已开")
+                                }
+                                if (isEmpty()) {
+                                    append("可选本地引擎先拦证件/隐私入隐私相册，亦可按需开启省流预筛")
+                                }
+                            }
                             Text(
-                                text = if (cloudGuardConfig.enabled) {
-                                    val docTxt = when (cloudGuardConfig.safeDocAction) {
-                                        com.example.albumassistant.data.service.CloudGuardAction.PRIVACY_VAULT -> "重要文件→隐私相册"
-                                        com.example.albumassistant.data.service.CloudGuardAction.MOVE_TO_ALBUM -> "重要文件→独立相册"
-                                        com.example.albumassistant.data.service.CloudGuardAction.SKIP_ONLY -> "重要文件→仅拦截"
-                                    }
-                                    val nsfwTxt = when (cloudGuardConfig.safeNsfwAction) {
-                                        com.example.albumassistant.data.service.CloudGuardAction.PRIVACY_VAULT -> "隐私图→隐私相册"
-                                        com.example.albumassistant.data.service.CloudGuardAction.MOVE_TO_ALBUM -> "隐私图→独立相册"
-                                        com.example.albumassistant.data.service.CloudGuardAction.SKIP_ONLY -> "隐私图→仅拦截"
-                                    }
-                                    "已开启：$docTxt / $nsfwTxt"
-                                } else {
-                                    "未开启：本地 ONNX 先分流重要文件与隐私图，不上云识别"
-                                },
+                                text = guardSubtitle,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 2,
@@ -1143,14 +1155,19 @@ fun SettingsScreen(
                         }
                         Surface(
                             shape = CircleShape,
-                            color = if (cloudGuardConfig.enabled) MaterialTheme.colorScheme.primaryContainer
+                            color = if (anyLocalPreScreenActive) MaterialTheme.colorScheme.primaryContainer
                             else MaterialTheme.colorScheme.surfaceContainerHigh
                         ) {
                             Text(
-                                text = if (cloudGuardConfig.enabled) "已开启" else "配置",
+                                text = when {
+                                    cloudGuardConfig.enabled && uiState.aiRunMode != ApiProfile.AI_RUN_MODE_LOCAL_ONNX && uiState.enableLocalOnnxPreScreen -> "全开"
+                                    cloudGuardConfig.enabled -> "防上云"
+                                    uiState.aiRunMode != ApiProfile.AI_RUN_MODE_LOCAL_ONNX && uiState.enableLocalOnnxPreScreen -> "省流开"
+                                    else -> "配置"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (cloudGuardConfig.enabled) MaterialTheme.colorScheme.onPrimaryContainer
+                                color = if (anyLocalPreScreenActive) MaterialTheme.colorScheme.onPrimaryContainer
                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 softWrap = false,
@@ -1160,41 +1177,33 @@ fun SettingsScreen(
                     }
                 }
 
-                // 3. 云端模式底部的单行紧凑 ONNX 初筛开关（默认收起，开启或下载中才展开）
-                if (uiState.aiRunMode != ApiProfile.AI_RUN_MODE_LOCAL_ONNX) {
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-                        modifier = Modifier.padding(vertical = 12.dp)
-                    )
-                    LocalOnnxPreScreenStrip(
-                        enabled = uiState.enableLocalOnnxPreScreen,
-                        activePackage = activeOnnxPkg,
+                // 当在云端模式下开启了省流预筛或正在下载本地 ONNX 模型时，平滑展开本地模型包管理面板
+                if (uiState.aiRunMode != ApiProfile.AI_RUN_MODE_LOCAL_ONNX &&
+                    (uiState.enableLocalOnnxPreScreen || uiState.onnxDownloadProgress != null)
+                ) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    LocalOnnxModelsPanel(
+                        packages = uiState.onnxPackages,
+                        activePackageId = uiState.activeOnnxPackageId,
+                        isImporting = uiState.isImportingOnnx,
+                        isTesting = uiState.isTestingConnection,
                         downloadProgress = uiState.onnxDownloadProgress,
-                        onToggleEnabled = { viewModel.updateEnableLocalOnnxPreScreen(it) }
-                    ) {
-                        LocalOnnxModelsPanel(
-                            packages = uiState.onnxPackages,
-                            activePackageId = uiState.activeOnnxPackageId,
-                            isImporting = uiState.isImportingOnnx,
-                            isTesting = uiState.isTestingConnection,
-                            downloadProgress = uiState.onnxDownloadProgress,
-                            tagRules = uiState.onnxTagRules,
-                            showHeader = false,
-                            onOpenStore = {
-                                modelStoreInitialTab = 0
-                                showOnnxStoreSheet = true
-                            },
-                            onImportLocal = { onnxModelPicker.launch(arrayOf("*/*")) },
-                            onOpenTagRules = { showOnnxTagRulesSheet = true },
-                            onPauseDownload = { viewModel.cancelOnnxDownload() },
-                            onSelectPackage = { viewModel.selectOnnxPackage(it) },
-                            onAttachLabel = { pkgId ->
-                                viewModel.openOnnxLabelTableInspector(pkgId)
-                            },
-                            onVerifyPackage = { viewModel.verifyOnnxPackage(it) },
-                            onDeletePackage = { viewModel.deleteOnnxPackage(it) }
-                        )
-                    }
+                        tagRules = uiState.onnxTagRules,
+                        showHeader = false,
+                        onOpenStore = {
+                            modelStoreInitialTab = 0
+                            showOnnxStoreSheet = true
+                        },
+                        onImportLocal = { onnxModelPicker.launch(arrayOf("*/*")) },
+                        onOpenTagRules = { showOnnxTagRulesSheet = true },
+                        onPauseDownload = { viewModel.cancelOnnxDownload() },
+                        onSelectPackage = { viewModel.selectOnnxPackage(it) },
+                        onAttachLabel = { pkgId ->
+                            viewModel.openOnnxLabelTableInspector(pkgId)
+                        },
+                        onVerifyPackage = { viewModel.verifyOnnxPackage(it) },
+                        onDeletePackage = { viewModel.deleteOnnxPackage(it) }
+                    )
                 }
             }
             
@@ -2067,49 +2076,40 @@ fun SettingsScreen(
     if (showCloudGuardSheet) {
         LocalCloudGuardBottomSheet(
             config = cloudGuardConfig,
-            effectiveProtectedPath = viewModel.effectiveCloudGuardProtectedPath(),
             installedOnnxPackages = uiState.onnxPackages,
+            installedMnnPackages = uiState.mnnPackages,
             downloadProgress = uiState.onnxDownloadProgress,
             scanProgress = cloudGuardScanProgress,
-            lastScanSummary = cloudGuardLastSummary,
+            previewResult = cloudGuardPreviewResult,
+            lastCommitSummary = cloudGuardCommitSummary,
+            diagnosticResult = cloudGuardDiagnosticResult,
+            isDiagnosing = isDiagnosingCloudGuard,
+            auditLogs = cloudGuardAuditLogs,
+            safeCacheCount = cloudGuardSafeCacheCount,
+            exemptCount = cloudGuardExemptCount,
+            initialTab = 0,
+            enableCostSavePreScreen = uiState.enableLocalOnnxPreScreen,
+            onToggleCostSavePreScreen = if (uiState.aiRunMode != ApiProfile.AI_RUN_MODE_LOCAL_ONNX) {
+                { enabled -> viewModel.updateEnableLocalOnnxPreScreen(enabled) }
+            } else {
+                null
+            },
             onDismiss = { showCloudGuardSheet = false },
             onUpdateConfig = { transform -> viewModel.updateCloudGuardConfig(transform) },
-            onDownloadSiglip2 = {
-                viewModel.downloadCloudGuardPreset(
-                    com.example.albumassistant.data.service.LocalOnnxClassifierService.PRESET_ID_SIGLIP2_BASE_224
-                )
-            },
-            onDownloadFastNsfw = {
-                viewModel.downloadCloudGuardPreset(
-                    com.example.albumassistant.data.service.LocalOnnxClassifierService.PRESET_ID_NSFW_FAST
-                )
-            },
+            onDownloadPreset = { presetId -> viewModel.downloadCloudGuardPreset(presetId) },
             onPauseDownload = { viewModel.cancelOnnxDownload() },
-            onRunLocalSortNow = { viewModel.runLocalCloudGuardSortNow() },
-            onCancelLocalSort = { viewModel.cancelLocalCloudGuardSort() }
-        )
-    }
-
-    if (showDecisionStudioSheet) {
-        val activeDecisionLabel = if (uiState.decisionApiKey.isNotBlank()) {
-            "${ApiProfile.shortBadgeFor(uiState.decisionProvider)} / ${uiState.decisionModelName.ifBlank { ApiProfile.defaultModelFor(uiState.decisionProvider) }}"
-        } else if (ApiProfile.isDecisionProvider(ApiProfile.resolveEffectiveProvider(uiState.provider, uiState.modelName, uiState.modelBaseUrl)) && uiState.apiKey.isNotBlank()) {
-            "${ApiProfile.shortBadgeFor(uiState.provider)} / ${uiState.modelName}"
-        } else null
-        com.example.albumassistant.ui.components.DecisionStudioBottomSheet(
-            runState = decisionStudioRunState,
-            lastResult = decisionStudioLastResult,
-            localCloudGuardEnabled = cloudGuardConfig.enabled,
-            activeDecisionModelLabel = activeDecisionLabel,
-            onDismiss = { showDecisionStudioSheet = false },
-            onRunScan = { mode, maxPhotos, rules, buckets ->
-                viewModel.runDecisionStudioScan(mode, maxPhotos, rules, buckets)
+            onRunPreviewScan = { scope -> viewModel.runLocalCloudGuardPreview(scope) },
+            onCancelScan = { viewModel.cancelLocalCloudGuardSort() },
+            onCommitReview = { toProtect, toExempt ->
+                viewModel.commitLocalCloudGuardReview(toProtect, toExempt)
             },
-            onCancelScan = { viewModel.cancelDecisionStudioScan() },
-            onBatchFavorite = { viewModel.decisionStudioBatchFavorite(it) },
-            onBatchTag = { paths, tag -> viewModel.decisionStudioBatchTag(paths, tag) },
-            onBatchMoveToAlbum = { paths, album -> viewModel.decisionStudioBatchMoveToAlbum(paths, album) },
-            onBatchDelete = { viewModel.decisionStudioBatchDelete(it) }
+            onDiagnoseImageBytes = { name, bytes ->
+                viewModel.diagnoseCloudGuardImageBytes(name, bytes)
+            },
+            onUndoAuditEntry = { auditId -> viewModel.undoCloudGuardAuditEntry(auditId) },
+            onUndoAuditBatch = { batchId -> viewModel.undoCloudGuardAuditBatch(batchId) },
+            onClearSafeCache = { viewModel.clearCloudGuardSafeCache() },
+            onClearExemptions = { viewModel.clearCloudGuardExemptions() }
         )
     }
 
@@ -3261,90 +3261,41 @@ private fun SaveStateDot(isSaving: Boolean) {
 private fun Decision2PowerStrip(
     provider: String,
     currentModel: String,
-    onSelectModel: (String) -> Unit,
-    onOpenDecisionStudio: () -> Unit
+    onSelectModel: (String) -> Unit
 ) {
+    val effectiveProvider = ApiProfile.resolveEffectiveProvider(provider, currentModel, "")
+    if (effectiveProvider != ApiProfile.PROVIDER_GEMINI_DECISIONS) return
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        val effectiveProvider = ApiProfile.resolveEffectiveProvider(provider, currentModel, "")
-        if (effectiveProvider == ApiProfile.PROVIDER_GEMINI_DECISIONS) {
-            Text(
-                text = "Google 决策模型快选",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            androidx.compose.foundation.layout.FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                ApiProfile.GEMINI_DECISIONS_PRESET_MODELS.forEach { preset ->
-                    val selected = currentModel.equals(preset, ignoreCase = true)
-                    Surface(
-                        onClick = { onSelectModel(preset) },
-                        shape = androidx.compose.foundation.shape.CircleShape,
-                        color = if (selected) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(
-                            0.8.dp,
-                            if (selected) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-                        )
-                    ) {
-                        Text(
-                            text = if (preset == "gemini-decision-2") "gemini-decision-2（推荐）" else preset,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            softWrap = false,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        )
-                    }
-                }
-            }
-        }
-        Surface(
-            onClick = onOpenDecisionStudio,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f),
-            border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f))
+        Text(
+            text = "Google 决策模型快选",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        androidx.compose.foundation.layout.FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.AutoAwesome,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.tertiary,
-                    modifier = Modifier.size(17.dp)
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "决策模型工坊（选大片 / 找废片 / 自定义筛图）",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+            ApiProfile.GEMINI_DECISIONS_PRESET_MODELS.forEach { preset ->
+                val selected = currentModel.equals(preset, ignoreCase = true)
+                Surface(
+                    onClick = { onSelectModel(preset) },
+                    shape = androidx.compose.foundation.shape.CircleShape,
+                    color = if (selected) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(
+                        0.8.dp,
+                        if (selected) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
                     )
+                ) {
                     Text(
-                        text = "0 输出 Token 单次并行打分，极速挑壁纸、清废片、按自然语言分桶",
+                        text = if (preset == "gemini-decision-2") "gemini-decision-2（推荐）" else preset,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                 }
-                Text(
-                    text = "打开",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.tertiary,
-                    maxLines = 1,
-                    softWrap = false
-                )
             }
         }
     }

@@ -50,6 +50,7 @@ class TasksViewModel @Inject constructor(
     private val configRepository: ConfigRepository,
     private val localCloudGuardService: com.example.albumassistant.data.service.LocalCloudGuardService,
     private val localOnnxClassifierService: com.example.albumassistant.data.service.LocalOnnxClassifierService,
+    private val localMnnVlmService: com.example.albumassistant.data.service.LocalMnnVlmService,
     private val decisionStudioService: com.example.albumassistant.data.service.DecisionStudioService
 ) : ViewModel() {
     
@@ -60,14 +61,30 @@ class TasksViewModel @Inject constructor(
         localCloudGuardService.configFlow
     val cloudGuardScanProgress: StateFlow<com.example.albumassistant.data.service.CloudGuardScanProgress> =
         localCloudGuardService.scanProgressFlow
+    val cloudGuardAuditLogs: StateFlow<List<com.example.albumassistant.data.service.GuardAuditLogEntry>> =
+        localCloudGuardService.auditLogsFlow
+    val cloudGuardSafeCacheCount: StateFlow<Int> = localCloudGuardService.safeCacheCountFlow
     val onnxDownloadProgress: StateFlow<com.example.albumassistant.data.service.OnnxDownloadProgress?> =
         localOnnxClassifierService.downloadProgressFlow
     private val _installedOnnxPackages = MutableStateFlow<List<com.example.albumassistant.data.service.OnnxModelPackage>>(emptyList())
     val installedOnnxPackages: StateFlow<List<com.example.albumassistant.data.service.OnnxModelPackage>> =
         _installedOnnxPackages.asStateFlow()
-    private val _cloudGuardLastSummary = MutableStateFlow<com.example.albumassistant.data.service.CloudGuardScanSummary?>(null)
-    val cloudGuardLastSummary: StateFlow<com.example.albumassistant.data.service.CloudGuardScanSummary?> =
-        _cloudGuardLastSummary.asStateFlow()
+    private val _installedMnnPackages = MutableStateFlow<List<com.example.albumassistant.data.service.MnnVlmPackage>>(emptyList())
+    val installedMnnPackages: StateFlow<List<com.example.albumassistant.data.service.MnnVlmPackage>> =
+        _installedMnnPackages.asStateFlow()
+    private val _cloudGuardExemptCount = MutableStateFlow(localCloudGuardService.getUserExemptCount())
+    val cloudGuardExemptCount: StateFlow<Int> = _cloudGuardExemptCount.asStateFlow()
+    private val _cloudGuardPreviewResult = MutableStateFlow<com.example.albumassistant.data.service.GuardPreviewScanResult?>(null)
+    val cloudGuardPreviewResult: StateFlow<com.example.albumassistant.data.service.GuardPreviewScanResult?> =
+        _cloudGuardPreviewResult.asStateFlow()
+    private val _cloudGuardCommitSummary = MutableStateFlow<com.example.albumassistant.data.service.GuardCommitSummary?>(null)
+    val cloudGuardCommitSummary: StateFlow<com.example.albumassistant.data.service.GuardCommitSummary?> =
+        _cloudGuardCommitSummary.asStateFlow()
+    private val _cloudGuardDiagnosticResult = MutableStateFlow<com.example.albumassistant.data.service.GuardDiagnosticResult?>(null)
+    val cloudGuardDiagnosticResult: StateFlow<com.example.albumassistant.data.service.GuardDiagnosticResult?> =
+        _cloudGuardDiagnosticResult.asStateFlow()
+    private val _isDiagnosingCloudGuard = MutableStateFlow(false)
+    val isDiagnosingCloudGuard: StateFlow<Boolean> = _isDiagnosingCloudGuard.asStateFlow()
     private var cloudGuardScanJob: kotlinx.coroutines.Job? = null
 
     val decisionStudioRunState: StateFlow<com.example.albumassistant.data.service.DecisionStudioRunState> =
@@ -82,14 +99,14 @@ class TasksViewModel @Inject constructor(
     fun refreshGuardAndStudioMeta() {
         viewModelScope.launch {
             _installedOnnxPackages.value = runCatching { localOnnxClassifierService.listPackages() }.getOrDefault(emptyList())
+            _installedMnnPackages.value = runCatching { localMnnVlmService.listPackages() }.getOrDefault(emptyList())
+            _cloudGuardExemptCount.value = localCloudGuardService.getUserExemptCount()
             val ep = runCatching { decisionStudioService.resolveActiveDecisionEndpoint() }.getOrNull()
             _activeDecisionModelLabel.value = ep?.let {
                 "${com.example.albumassistant.data.model.ApiProfile.shortBadgeFor(it.provider)} / ${it.modelName}"
             }
         }
     }
-
-    fun effectiveCloudGuardProtectedPath(): String = localCloudGuardService.effectiveProtectedAlbumPath()
 
     fun updateCloudGuardConfig(
         transform: (com.example.albumassistant.data.service.LocalCloudGuardConfig) -> com.example.albumassistant.data.service.LocalCloudGuardConfig
@@ -107,23 +124,32 @@ class TasksViewModel @Inject constructor(
         localOnnxClassifierService.pauseActiveDownload()
     }
 
-    fun runLocalCloudGuardSortNow() {
+    fun runLocalCloudGuardPreview(scope: com.example.albumassistant.data.service.CloudGuardScanScope) {
         if (cloudGuardScanJob?.isActive == true) return
         cloudGuardScanJob = viewModelScope.launch {
+            _cloudGuardCommitSummary.value = null
             runCatching {
                 val cfg = configRepository.loadConfig()
-                localCloudGuardService.scanAndSortLocalPhotosNow(
+                localCloudGuardService.previewLocalPhotosForReview(
+                    scope = scope,
                     activeAppOnnxId = cfg.activeOnnxPackageId,
                     tagRules = cfg.onnxTagRules
                 )
-            }.onSuccess { summary ->
-                _cloudGuardLastSummary.value = summary
+            }.onSuccess { res ->
+                _cloudGuardPreviewResult.value = res
+                _cloudGuardExemptCount.value = localCloudGuardService.getUserExemptCount()
                 _uiState.update {
-                    it.copy(message = "本地分拣完成：重要文件 ${summary.importantDocCount} 张，隐私图 ${summary.privacyNsfwCount} 张")
+                    it.copy(
+                        message = if (res.candidates.isEmpty()) {
+                            "安检完成：共扫描 ${res.scannedCount} 张（跳过已过筛 ${res.skippedCachedSafeCount} 张），未发现需拦截图"
+                        } else {
+                            "安检预览就绪：检出 ${res.candidates.size} 张待审核照片，请勾选确认移入"
+                        }
+                    )
                 }
             }.onFailure { err ->
                 if (err !is kotlinx.coroutines.CancellationException) {
-                    _uiState.update { it.copy(error = "本地分拣异常：${err.message}") }
+                    _uiState.update { it.copy(error = "本地安检异常：${err.message}") }
                 }
             }
         }
@@ -132,6 +158,73 @@ class TasksViewModel @Inject constructor(
     fun cancelLocalCloudGuardSort() {
         cloudGuardScanJob?.cancel()
         cloudGuardScanJob = null
+    }
+
+    fun commitLocalCloudGuardReview(
+        toProtect: List<com.example.albumassistant.data.service.GuardCandidatePreview>,
+        toExempt: List<com.example.albumassistant.data.service.GuardCandidatePreview>
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                localCloudGuardService.commitReviewedCandidates(toProtect, toExempt)
+            }.onSuccess { summary ->
+                _cloudGuardCommitSummary.value = summary
+                _cloudGuardPreviewResult.value = null
+                _cloudGuardExemptCount.value = localCloudGuardService.getUserExemptCount()
+                _uiState.update {
+                    it.copy(message = "已移入隐私相册 ${summary.movedToVaultCount} 张，永久豁免误判 ${summary.markedExemptCount} 张")
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(error = "提交审核失败：${err.message}") }
+            }
+        }
+    }
+
+    fun diagnoseCloudGuardImageBytes(displayName: String, bytes: ByteArray) {
+        if (_isDiagnosingCloudGuard.value) return
+        viewModelScope.launch {
+            _isDiagnosingCloudGuard.value = true
+            try {
+                val cfg = configRepository.loadConfig()
+                _cloudGuardDiagnosticResult.value = localCloudGuardService.diagnoseImageBytes(
+                    displayName = displayName,
+                    bytes = bytes,
+                    activeAppOnnxId = cfg.activeOnnxPackageId,
+                    tagRules = cfg.onnxTagRules
+                )
+            } catch (e: Exception) {
+                _uiState.update { it.copy(error = "单图诊断失败：${e.message}") }
+            } finally {
+                _isDiagnosingCloudGuard.value = false
+            }
+        }
+    }
+
+    fun undoCloudGuardAuditEntry(auditId: String) {
+        viewModelScope.launch {
+            val ok = localCloudGuardService.undoSingleAuditEntry(auditId)
+            _cloudGuardExemptCount.value = localCloudGuardService.getUserExemptCount()
+            _uiState.update { it.copy(message = if (ok) "已撤回原相册并永久豁免" else "撤回失败") }
+        }
+    }
+
+    fun undoCloudGuardAuditBatch(batchId: String) {
+        viewModelScope.launch {
+            val n = localCloudGuardService.undoAuditBatch(batchId)
+            _cloudGuardExemptCount.value = localCloudGuardService.getUserExemptCount()
+            _uiState.update { it.copy(message = if (n > 0) "已整批撤回 $n 张并永久豁免" else "无待撤回条目") }
+        }
+    }
+
+    fun clearCloudGuardSafeCache() {
+        localCloudGuardService.clearSafeCache()
+        _uiState.update { it.copy(message = "已清空安全图缓存") }
+    }
+
+    fun clearCloudGuardExemptions() {
+        localCloudGuardService.clearAllUserExemptions()
+        _cloudGuardExemptCount.value = localCloudGuardService.getUserExemptCount()
+        _uiState.update { it.copy(message = "已清空永久豁免名单") }
     }
 
     fun runDecisionStudioScan(

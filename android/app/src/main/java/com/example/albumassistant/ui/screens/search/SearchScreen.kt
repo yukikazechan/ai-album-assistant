@@ -191,8 +191,13 @@ fun SearchScreen(
     var preferPosterForResults by remember(uiState.enableSearchPoster) {
         mutableStateOf(uiState.enableSearchPoster)
     }
-    // 全部标签抽屉状态
+    // 全部标签抽屉状态 & AI 智能规则筛图弹窗（v3.1.0 回归搜索页边界）
     var showAllTagsSheet by remember { mutableStateOf(false) }
+    var showAiRuleFilterSheet by remember { mutableStateOf(false) }
+    val aiFilterRunState by viewModel.aiFilterRunState.collectAsState()
+    val aiFilterLastResult by viewModel.aiFilterLastResult.collectAsState()
+    val activeDecisionModelLabel by viewModel.activeDecisionModelLabel.collectAsState()
+    val cloudGuardConfig by viewModel.cloudGuardConfig.collectAsState()
 
     androidx.compose.runtime.LaunchedEffect(pendingSearchAction) {
         val raw = pendingSearchAction ?: return@LaunchedEffect
@@ -775,6 +780,38 @@ fun SearchScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            // 搜索页专属：AI 智能规则筛图入口（自然语言条件 + 多路分桶）
+                            Surface(
+                                onClick = {
+                                    searchBarVisible = false
+                                    viewModel.refreshAiFilterEngineMeta()
+                                    showAiRuleFilterSheet = true
+                                },
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.85f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f))
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.tertiary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = if (isEnSearch) "AI Rule Filter" else "AI 规则筛图",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
                             SearchFilterMode.entries.forEach { mode ->
                                 val selected = uiState.filterMode == mode
                                 val modeLabel = if (isEnSearch) {
@@ -1006,6 +1043,25 @@ fun SearchScreen(
             onToggleTag = { viewModel.toggleTag(it) },
             onClearSelected = { viewModel.clearSelectedTags() },
             onDismiss = { showAllTagsSheet = false }
+        )
+    }
+
+    if (showAiRuleFilterSheet) {
+        com.example.albumassistant.ui.components.DecisionStudioBottomSheet(
+            lockedMode = com.example.albumassistant.data.service.DecisionModelCodec.StudioMode.CUSTOM_FILTER,
+            runState = aiFilterRunState,
+            lastResult = aiFilterLastResult,
+            localCloudGuardEnabled = cloudGuardConfig.enabled,
+            activeDecisionModelLabel = activeDecisionModelLabel,
+            onDismiss = { showAiRuleFilterSheet = false },
+            onRunScan = { mode, maxPhotos, rules, buckets ->
+                viewModel.runAiRuleFilter(mode, maxPhotos, rules, buckets)
+            },
+            onCancelScan = { viewModel.cancelAiRuleFilter() },
+            onBatchFavorite = { viewModel.aiFilterBatchFavorite(it) },
+            onBatchTag = { paths, tag -> viewModel.aiFilterBatchTag(paths, tag) },
+            onBatchMoveToAlbum = { paths, album -> viewModel.aiFilterBatchMoveToAlbum(paths, album) },
+            onBatchDelete = { viewModel.aiFilterBatchDelete(it) }
         )
     }
 }

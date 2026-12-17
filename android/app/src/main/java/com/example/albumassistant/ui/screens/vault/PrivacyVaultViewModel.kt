@@ -80,27 +80,43 @@ class PrivacyVaultViewModel @Inject constructor(
             entry: VaultEntry,
             roomEntity: ImageResultEntity?
         ): ImageLabel? {
+            val evidenceSummary = com.example.albumassistant.data.service.LocalCloudGuardService
+                .parseGuardEvidence(entry.guardEvidenceJson)
+                ?.conciseSummary()
+                ?.takeIf { it.isNotBlank() }
             if (roomEntity != null && (!roomEntity.category.isNullOrBlank() || !roomEntity.tagsJson.isNullOrBlank() || !roomEntity.description.isNullOrBlank())) {
                 val parsedTags = runCatching {
                     if (roomEntity.tagsJson.isNullOrBlank()) emptyList()
                     else gson.fromJson(roomEntity.tagsJson, Array<String>::class.java)?.filterNotNull().orEmpty()
                 }.getOrDefault(emptyList())
+                val mergedDesc = listOfNotNull(
+                    evidenceSummary?.let { "入舱判定：$it" },
+                    roomEntity.description?.takeIf { it.isNotBlank() && it != evidenceSummary }
+                ).joinToString("\n").takeIf { it.isNotBlank() }
                 return ImageLabel(
                     category = roomEntity.category ?: "未分类",
                     subcategory = roomEntity.subcategory,
                     tags = parsedTags,
-                    description = roomEntity.description,
+                    description = mergedDesc,
                     confidence = roomEntity.confidence,
                     nsfw = roomEntity.nsfw ?: entry.nsfwScore
                 )
             }
             val safeTags = entry.safeSavedTags
-            if (!entry.savedCategory.isNullOrBlank() || safeTags.isNotEmpty() || !entry.savedDescription.isNullOrBlank()) {
+            if (!entry.savedCategory.isNullOrBlank() || safeTags.isNotEmpty() || !entry.savedDescription.isNullOrBlank() || evidenceSummary != null) {
+                val mergedDesc = listOfNotNull(
+                    evidenceSummary?.let { "入舱判定：$it" },
+                    entry.savedDescription?.takeIf { it.isNotBlank() && it != evidenceSummary }
+                ).joinToString("\n").takeIf { it.isNotBlank() }
                 return ImageLabel(
-                    category = entry.savedCategory ?: "未分类",
+                    category = entry.savedCategory ?: when (entry.effectiveBucket) {
+                        com.example.albumassistant.data.service.VaultBucket.IMPORTANT_DOC -> "重要文件"
+                        com.example.albumassistant.data.service.VaultBucket.PRIVACY_NSFW -> "隐私保护"
+                        com.example.albumassistant.data.service.VaultBucket.MANUAL -> "未分类"
+                    },
                     subcategory = entry.savedSubcategory,
                     tags = safeTags,
-                    description = entry.savedDescription,
+                    description = mergedDesc,
                     confidence = 1f,
                     nsfw = entry.nsfwScore
                 )

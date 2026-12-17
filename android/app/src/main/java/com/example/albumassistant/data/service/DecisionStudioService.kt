@@ -164,16 +164,13 @@ class DecisionStudioService @Inject constructor(
             val cfg = configRepository.loadConfig()
             val lockedPaths = privacyVaultService.allVaultOriginalPaths()
             val guardCfg = localCloudGuardService.currentConfig()
-            val protectedRoot = localCloudGuardService.effectiveProtectedAlbumPath(guardCfg)
 
             val media = localFileService.queryAllMediaFlattened(
                 scopePrefix = scopeDir,
                 maxItems = (maxPhotos * 2).coerceIn(40, 800),
                 excludedPaths = lockedPaths
             ).filter { entry ->
-                !entry.isVideo &&
-                    File(entry.path).isFile &&
-                    (!guardCfg.enabled || !LocalCloudGuardService.isPathInsideProtectedAlbum(entry.path, protectedRoot))
+                !entry.isVideo && File(entry.path).isFile
             }.take(maxPhotos.coerceIn(10, 200))
 
             if (media.isEmpty()) {

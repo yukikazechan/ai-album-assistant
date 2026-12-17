@@ -63,8 +63,21 @@ class SearchViewModel @Inject constructor(
     private val searchRepository: SearchRepository,
     private val fileRepository: FileRepository,
     private val taskRepository: TaskRepository,
-    private val configRepository: com.example.albumassistant.data.repository.ConfigRepository
+    private val configRepository: com.example.albumassistant.data.repository.ConfigRepository,
+    private val decisionStudioService: com.example.albumassistant.data.service.DecisionStudioService,
+    private val localCloudGuardService: com.example.albumassistant.data.service.LocalCloudGuardService
 ) : ViewModel() {
+
+    val aiFilterRunState: StateFlow<com.example.albumassistant.data.service.DecisionStudioRunState> =
+        decisionStudioService.runState
+    val cloudGuardConfig: StateFlow<com.example.albumassistant.data.service.LocalCloudGuardConfig> =
+        localCloudGuardService.configFlow
+    private val _aiFilterLastResult = MutableStateFlow<com.example.albumassistant.data.service.DecisionStudioRunResult?>(null)
+    val aiFilterLastResult: StateFlow<com.example.albumassistant.data.service.DecisionStudioRunResult?> =
+        _aiFilterLastResult.asStateFlow()
+    private val _activeDecisionModelLabel = MutableStateFlow<String?>(null)
+    val activeDecisionModelLabel: StateFlow<String?> = _activeDecisionModelLabel.asStateFlow()
+    private var aiFilterJob: Job? = null
     
     private val _uiState = MutableStateFlow(SearchUiState())
     val uiState: StateFlow<SearchUiState> = _uiState.asStateFlow()
@@ -643,5 +656,83 @@ class SearchViewModel @Inject constructor(
         fileRepository.cacheAssets(targetList)
         val paths = targetList.map { it.path }
         fileRepository.setViewerImageList(paths)
+    }
+
+    fun refreshAiFilterEngineMeta() {
+        viewModelScope.launch {
+            val ep = runCatching { decisionStudioService.resolveActiveDecisionEndpoint() }.getOrNull()
+            _activeDecisionModelLabel.value = ep?.let {
+                "${com.example.albumassistant.data.model.ApiProfile.shortBadgeFor(it.provider)} / ${it.modelName}"
+            }
+        }
+    }
+
+    fun runAiRuleFilter(
+        mode: com.example.albumassistant.data.service.DecisionModelCodec.StudioMode,
+        maxPhotos: Int,
+        customRules: List<String>,
+        customBuckets: List<String>
+    ) {
+        if (aiFilterJob?.isActive == true) return
+        aiFilterJob = viewModelScope.launch {
+            runCatching {
+                decisionStudioService.runStudioScan(
+                    mode = mode,
+                    maxPhotos = maxPhotos,
+                    customRules = customRules,
+                    customBuckets = customBuckets
+                )
+            }.onSuccess { result ->
+                _aiFilterLastResult.value = result
+                if (!result.error.isNullOrBlank()) {
+                    _uiState.update { it.copy(error = result.error) }
+                }
+            }.onFailure { err ->
+                if (err !is kotlinx.coroutines.CancellationException) {
+                    _uiState.update { it.copy(error = "智能规则筛图失败：${err.message}") }
+                }
+            }
+        }
+    }
+
+    fun cancelAiRuleFilter() {
+        aiFilterJob?.cancel()
+        aiFilterJob = null
+    }
+
+    fun aiFilterBatchFavorite(paths: List<String>) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            val cfg = configRepository.loadConfig()
+            configRepository.saveConfig(cfg.copy(favoriteImages = cfg.favoriteImages + paths))
+            _uiState.update { it.copy(message = "已收藏 ${paths.size} 张图片") }
+        }
+    }
+
+    fun aiFilterBatchTag(paths: List<String>, tag: String) {
+        if (paths.isEmpty() || tag.isBlank()) return
+        viewModelScope.launch {
+            val count = decisionStudioService.applyTagToImages(paths, tag)
+            fileRepository.notifyBatchChanged()
+            _uiState.update { it.copy(message = "已为 $count 张图片追加标签「$tag」") }
+        }
+    }
+
+    fun aiFilterBatchMoveToAlbum(paths: List<String>, albumName: String) {
+        if (paths.isEmpty() || albumName.isBlank()) return
+        viewModelScope.launch {
+            val count = decisionStudioService.moveImagesToAlbum(paths, albumName)
+            fileRepository.notifyBatchChanged()
+            _uiState.update { it.copy(message = "已移入相册「$albumName」($count 张)") }
+        }
+    }
+
+    fun aiFilterBatchDelete(paths: List<String>) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            val count = decisionStudioService.deleteClutterImages(paths)
+            fileRepository.notifyBatchChanged()
+            _uiState.update { it.copy(message = "已清理 $count 张图片") }
+        }
     }
 }

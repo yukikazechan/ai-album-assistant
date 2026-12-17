@@ -108,11 +108,18 @@ fun TasksScreen(
     var showClearHistoryDialog by remember { mutableStateOf(false) }
     var showBatchToolsMenu by remember { mutableStateOf(false) }
     var showCloudGuardSheet by remember { mutableStateOf(false) }
-    var showDecisionStudioSheet by remember { mutableStateOf(false) }
+    var activeSmartToolMode by remember { mutableStateOf<com.example.albumassistant.data.service.DecisionModelCodec.StudioMode?>(null) }
     val cloudGuardConfig by viewModel.cloudGuardConfig.collectAsState()
     val cloudGuardScanProgress by viewModel.cloudGuardScanProgress.collectAsState()
-    val cloudGuardLastSummary by viewModel.cloudGuardLastSummary.collectAsState()
+    val cloudGuardPreviewResult by viewModel.cloudGuardPreviewResult.collectAsState()
+    val cloudGuardCommitSummary by viewModel.cloudGuardCommitSummary.collectAsState()
+    val cloudGuardDiagnosticResult by viewModel.cloudGuardDiagnosticResult.collectAsState()
+    val isDiagnosingCloudGuard by viewModel.isDiagnosingCloudGuard.collectAsState()
+    val cloudGuardAuditLogs by viewModel.cloudGuardAuditLogs.collectAsState()
+    val cloudGuardSafeCacheCount by viewModel.cloudGuardSafeCacheCount.collectAsState()
+    val cloudGuardExemptCount by viewModel.cloudGuardExemptCount.collectAsState()
     val installedOnnxPackages by viewModel.installedOnnxPackages.collectAsState()
+    val installedMnnPackages by viewModel.installedMnnPackages.collectAsState()
     val onnxDownloadProgress by viewModel.onnxDownloadProgress.collectAsState()
     val decisionStudioRunState by viewModel.decisionStudioRunState.collectAsState()
     val decisionStudioLastResult by viewModel.decisionStudioLastResult.collectAsState()
@@ -298,14 +305,14 @@ fun TasksScreen(
                                         text = {
                                             Column {
                                                 Text(
-                                                    if (isEnTask) "Local Privacy & Doc Guard" else "本地分拣重要文件与隐私图",
+                                                    if (isEnTask) "Local Safety & Privacy Check" else "本地重要文件与隐私安检",
                                                     style = MaterialTheme.typography.bodyMedium,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    if (isEnTask) "Sort docs/privacy locally via ONNX before cloud"
-                                                    else "本地 ONNX 拦截证件与隐私图不上云",
+                                                    if (isEnTask) "Preview local scores before moving to Privacy Vault"
+                                                    else "先扫分值再审，确认后统一进隐私相册",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
@@ -331,14 +338,47 @@ fun TasksScreen(
                                         text = {
                                             Column {
                                                 Text(
-                                                    if (isEnTask) "Decision Studio" else "决策模型工坊（选片/清废）",
+                                                    if (isEnTask) "Smart Clutter Cleanup" else "智能废片与临时图清理",
                                                     style = MaterialTheme.typography.bodyMedium,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    if (isEnTask) "Zero-output scoring, clutter & custom rules"
-                                                    else "0 输出极速选大片、找废片与规则分桶",
+                                                    if (isEnTask) "Detect blurry shots, accidental photos & temp screenshots"
+                                                    else "找出模糊虚焦、误拍与临时验证码截图",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                Icons.Default.DeleteSweep,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        },
+                                        onClick = {
+                                            showBatchToolsMenu = false
+                                            viewModel.refreshGuardAndStudioMeta()
+                                            activeSmartToolMode = com.example.albumassistant.data.service.DecisionModelCodec.StudioMode.FIND_CLUTTER
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    if (isEnTask) "Smart Highlights & Wallpapers" else "智能选大片与壁纸",
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    if (isEnTask) "Pick standout shots, wallpapers & best burst frames"
+                                                    else "挑出高光大片、壁纸与连拍最清晰帧",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
@@ -357,7 +397,7 @@ fun TasksScreen(
                                         onClick = {
                                             showBatchToolsMenu = false
                                             viewModel.refreshGuardAndStudioMeta()
-                                            showDecisionStudioSheet = true
+                                            activeSmartToolMode = com.example.albumassistant.data.service.DecisionModelCodec.StudioMode.CURATE_BEST
                                         }
                                     )
                                     if (historyTaskCount > 0) {
@@ -660,36 +700,41 @@ fun TasksScreen(
     if (showCloudGuardSheet) {
         com.example.albumassistant.ui.screens.settings.LocalCloudGuardBottomSheet(
             config = cloudGuardConfig,
-            effectiveProtectedPath = viewModel.effectiveCloudGuardProtectedPath(),
             installedOnnxPackages = installedOnnxPackages,
+            installedMnnPackages = installedMnnPackages,
             downloadProgress = onnxDownloadProgress,
             scanProgress = cloudGuardScanProgress,
-            lastScanSummary = cloudGuardLastSummary,
+            previewResult = cloudGuardPreviewResult,
+            lastCommitSummary = cloudGuardCommitSummary,
+            diagnosticResult = cloudGuardDiagnosticResult,
+            isDiagnosing = isDiagnosingCloudGuard,
+            auditLogs = cloudGuardAuditLogs,
+            safeCacheCount = cloudGuardSafeCacheCount,
+            exemptCount = cloudGuardExemptCount,
+            initialTab = 1,
             onDismiss = { showCloudGuardSheet = false },
             onUpdateConfig = { transform -> viewModel.updateCloudGuardConfig(transform) },
-            onDownloadSiglip2 = {
-                viewModel.downloadCloudGuardPreset(
-                    com.example.albumassistant.data.service.LocalOnnxClassifierService.PRESET_ID_SIGLIP2_BASE_224
-                )
-            },
-            onDownloadFastNsfw = {
-                viewModel.downloadCloudGuardPreset(
-                    com.example.albumassistant.data.service.LocalOnnxClassifierService.PRESET_ID_NSFW_FAST
-                )
-            },
+            onDownloadPreset = { presetId -> viewModel.downloadCloudGuardPreset(presetId) },
             onPauseDownload = { viewModel.pauseOnnxDownload() },
-            onRunLocalSortNow = { viewModel.runLocalCloudGuardSortNow() },
-            onCancelLocalSort = { viewModel.cancelLocalCloudGuardSort() }
+            onRunPreviewScan = { scope -> viewModel.runLocalCloudGuardPreview(scope) },
+            onCancelScan = { viewModel.cancelLocalCloudGuardSort() },
+            onCommitReview = { protect, exempt -> viewModel.commitLocalCloudGuardReview(protect, exempt) },
+            onDiagnoseImageBytes = { name, bytes -> viewModel.diagnoseCloudGuardImageBytes(name, bytes) },
+            onUndoAuditEntry = { id -> viewModel.undoCloudGuardAuditEntry(id) },
+            onUndoAuditBatch = { bid -> viewModel.undoCloudGuardAuditBatch(bid) },
+            onClearSafeCache = { viewModel.clearCloudGuardSafeCache() },
+            onClearExemptions = { viewModel.clearCloudGuardExemptions() }
         )
     }
 
-    if (showDecisionStudioSheet) {
+    activeSmartToolMode?.let { lockedMode ->
         com.example.albumassistant.ui.components.DecisionStudioBottomSheet(
+            lockedMode = lockedMode,
             runState = decisionStudioRunState,
             lastResult = decisionStudioLastResult,
             localCloudGuardEnabled = cloudGuardConfig.enabled,
             activeDecisionModelLabel = activeDecisionModelLabel,
-            onDismiss = { showDecisionStudioSheet = false },
+            onDismiss = { activeSmartToolMode = null },
             onRunScan = { mode, maxPhotos, rules, buckets ->
                 viewModel.runDecisionStudioScan(mode, maxPhotos, rules, buckets)
             },

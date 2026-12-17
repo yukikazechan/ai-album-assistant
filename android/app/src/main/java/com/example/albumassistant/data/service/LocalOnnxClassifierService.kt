@@ -1080,7 +1080,9 @@ class LocalOnnxClassifierService @Inject constructor(
         docThreshold: Float,
         customDocKeywords: List<String> = emptyList(),
         aiBackground: String = "white",
-        tagRules: OnnxTagRulesConfig = OnnxTagRulesConfig()
+        tagRules: OnnxTagRulesConfig = OnnxTagRulesConfig(),
+        enabledDocCategories: Set<String> = Siglip2ZeroShotEngine.DEFAULT_ENABLED_DOC_CATEGORIES,
+        minNonDocMargin: Float = -0.06f
     ): Map<String, Siglip2ZeroShotEngine.ImportantDocProbeResult> = withContext(Dispatchers.IO) {
         if (images.isEmpty()) return@withContext emptyMap()
         val pkg = resolvePackage(packageId)?.takeIf { it.isSiglip2 }
@@ -1148,7 +1150,9 @@ class LocalOnnxClassifierService @Inject constructor(
                     textCache = textCache,
                     docThreshold = docThreshold,
                     logitScaleExp = pkg.logitScaleExp,
-                    logitBias = pkg.logitBias
+                    logitBias = pkg.logitBias,
+                    enabledDocCategories = enabledDocCategories,
+                    minNonDocMargin = minNonDocMargin
                 )
             }
         }

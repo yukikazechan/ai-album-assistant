@@ -1,7 +1,15 @@
 package com.example.albumassistant.ui.screens.settings
 
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -19,17 +27,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.FolderSpecial
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -47,58 +56,119 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.albumassistant.data.service.CloudGuardAction
+import com.example.albumassistant.data.service.CloudGuardEdgePolicy
 import com.example.albumassistant.data.service.CloudGuardScanProgress
-import com.example.albumassistant.data.service.CloudGuardScanSummary
+import com.example.albumassistant.data.service.CloudGuardScanScope
+import com.example.albumassistant.data.service.CloudGuardTriggerType
+import com.example.albumassistant.data.service.GuardAuditLogEntry
+import com.example.albumassistant.data.service.GuardCandidatePreview
+import com.example.albumassistant.data.service.GuardCommitSummary
+import com.example.albumassistant.data.service.GuardDiagnosticResult
+import com.example.albumassistant.data.service.GuardPreviewScanResult
 import com.example.albumassistant.data.service.LocalCloudGuardConfig
-import com.example.albumassistant.data.service.LocalCloudGuardService
 import com.example.albumassistant.data.service.LocalOnnxClassifierService
+import com.example.albumassistant.data.service.MnnVlmPackage
 import com.example.albumassistant.data.service.OnnxDownloadProgress
 import com.example.albumassistant.data.service.OnnxModelPackage
+import com.example.albumassistant.data.service.Siglip2ZeroShotEngine
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * 本地 ONNX 防上云防火墙弹窗：
- * - 在线模型识别前由本地 ONNX 拦截「重要文件（身份证/银行卡/合同/病历/财务/密码）」与「隐私敏感图」；
- * - 命中后自动转入「隐私相册」或「独立隔离相册」，严格阻断上传至在线云端模型；
- * - 支持一键本地离线全相册分拣。
+ * 统一「上云前本地预筛与安全安检」配置及透明审核弹窗（v3.1.0）：
+ * - Tab 0（配置与引擎）：合并「安全防上云拦截」与「常规图本地省流预筛」，手动双路选引擎（ONNX / MNN / 仅规则 / 关闭）、
+ *   统一收口隐私相册、边缘疑似双方案自由选（进隐私相册+撤回 vs MNN 二次复核）、6 子类开关与三态缓存/豁免管理；
+ * - Tab 1（先扫后审与诊断）：只读扫描出带分值与对照场景的可视化审核队列（勾选移入隐私相册 / 标为误判永久放行）+ 单图打分诊断器；
+ * - Tab 2（拦截日志与撤回）：查看最近 200 条拦截明细，支持单条或整批一键撤销并永久豁免。
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun LocalCloudGuardBottomSheet(
     config: LocalCloudGuardConfig,
-    effectiveProtectedPath: String,
     installedOnnxPackages: List<OnnxModelPackage>,
+    installedMnnPackages: List<MnnVlmPackage>,
     downloadProgress: OnnxDownloadProgress?,
     scanProgress: CloudGuardScanProgress,
-    lastScanSummary: CloudGuardScanSummary?,
+    previewResult: GuardPreviewScanResult?,
+    lastCommitSummary: GuardCommitSummary?,
+    diagnosticResult: GuardDiagnosticResult?,
+    isDiagnosing: Boolean,
+    auditLogs: List<GuardAuditLogEntry>,
+    safeCacheCount: Int,
+    exemptCount: Int,
+    initialTab: Int = 0,
+    // 合并「常规图本地省流预筛」开关（来自原 enableLocalOnnxPreScreen，仅设置页传入非空回调时展示）
+    enableCostSavePreScreen: Boolean = false,
+    onToggleCostSavePreScreen: ((Boolean) -> Unit)? = null,
     onDismiss: () -> Unit,
     onUpdateConfig: ((LocalCloudGuardConfig) -> LocalCloudGuardConfig) -> Unit,
-    onDownloadSiglip2: () -> Unit,
-    onDownloadFastNsfw: () -> Unit,
+    onDownloadPreset: (String) -> Unit,
     onPauseDownload: () -> Unit,
-    onRunLocalSortNow: () -> Unit,
-    onCancelLocalSort: () -> Unit
+    onRunPreviewScan: (CloudGuardScanScope) -> Unit,
+    onCancelScan: () -> Unit,
+    onCommitReview: (toProtect: List<GuardCandidatePreview>, toExempt: List<GuardCandidatePreview>) -> Unit,
+    onDiagnoseImageBytes: (displayName: String, bytes: ByteArray) -> Unit,
+    onUndoAuditEntry: (String) -> Unit,
+    onUndoAuditBatch: (String) -> Unit,
+    onClearSafeCache: () -> Unit,
+    onClearExemptions: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val hasSiglip2 = remember(installedOnnxPackages) { installedOnnxPackages.any { it.isSiglip2 } }
-    val hasFastNsfw = remember(installedOnnxPackages) { installedOnnxPackages.any { it.isNsfwFast } }
-    val hasAnyNsfwModel = remember(installedOnnxPackages) { installedOnnxPackages.isNotEmpty() }
+    val context = LocalContext.current
 
-    var albumPathDraft by remember(config.protectedAlbumPath) {
-        mutableStateOf(config.protectedAlbumPath.ifBlank { effectiveProtectedPath })
-    }
+    var activeTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 2)) }
     var customKeywordsDraft by remember(config.customDocKeywords) {
-        mutableStateOf(config.safeCustomDocKeywords.joinToString("、"))
+        mutableStateOf(config.safeCustomDocKeywords.joinToString("，"))
     }
+    var selectedScope by remember { mutableStateOf(CloudGuardScanScope.UNSCREENED_ONLY) }
+    var reviewFilter by remember { mutableIntStateOf(0) } // 0=全部 1=重要文件 2=隐私 3=边缘疑似
+
+    var selectedCandidatePaths by remember(previewResult) {
+        mutableStateOf(
+            previewResult?.candidates.orEmpty()
+                .filter { it.selectedByDefault }
+                .map { it.path }
+                .toSet()
+        )
+    }
+
+    val singleImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                    ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                    ?: uri.lastPathSegment?.substringAfterLast('/')
+                    ?: "sample.jpg"
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes != null && bytes.isNotEmpty()) {
+                    onDiagnoseImageBytes(name, bytes)
+                }
+            }
+        }
+    }
+
+    val hasSiglip2 = remember(installedOnnxPackages) { installedOnnxPackages.any { it.isSiglip2 } }
+    val hasNsfwFast = remember(installedOnnxPackages) { installedOnnxPackages.any { it.isNsfwFast } }
+    val docOnnxOptions = remember(installedOnnxPackages) { installedOnnxPackages.filter { !it.isNsfwFast } }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -113,10 +183,11 @@ fun LocalCloudGuardBottomSheet(
                 .padding(bottom = 26.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // 标题栏
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Icon(
                     imageVector = Icons.Default.Shield,
@@ -126,360 +197,76 @@ fun LocalCloudGuardBottomSheet(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "本地防上云防火墙（重要文件与隐私分流）",
+                        text = "上云前本地预筛与安全安检",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "在发往任何在线云端模型前，先由本地 ONNX 拦截并分流，绝不上传私密与证件照片",
+                        text = "手动选本地引擎，先审后进隐私相册，已筛安全图 0ms 缓存不重算",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2
                     )
                 }
             }
 
-            // 1. 总开关
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = if (config.enabled) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
-                else MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(
-                    0.8.dp,
-                    if (config.enabled) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
-                    else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+            // 顶部三分页胶囊
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val tabs = listOf(
+                    0 to "配置与引擎",
+                    1 to if (previewResult != null && previewResult.candidates.isNotEmpty()) "审核队列 (${previewResult.candidates.size})" else "先扫后审与诊断",
+                    2 to if (auditLogs.isNotEmpty()) "日志与撤回 (${auditLogs.count { !it.undone }})" else "日志与撤回"
                 )
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                tabs.forEach { (idx, label) ->
+                    val sel = activeTab == idx
+                    Surface(
+                        onClick = { activeTab = idx },
+                        modifier = Modifier.weight(1f),
+                        shape = CircleShape,
+                        color = if (sel) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(
+                            1.dp,
+                            if (sel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                        )
+                    ) {
                         Text(
-                            text = "在线识别前自动启用本地拦截",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (sel) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "开启后，云端大模型、决策模型与决策工坊都会先走本地 ONNX 预筛并自动跳过隔离相册",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = config.enabled,
-                        onCheckedChange = { checked -> onUpdateConfig { it.copy(enabled = checked) } }
-                    )
-                }
-            }
-
-            // 2. 本地 ONNX 引擎就绪态与一键下载
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "本地 ONNX 识别引擎状态",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    ModelStatusRow(
-                        title = "重要文件零样本（SigLIP 2）",
-                        ready = hasSiglip2,
-                        readyText = "已就绪（识别身份证/银行卡/合同/病历/票据/自定义词）",
-                        missingText = "未安装（仅靠文件名/已有标签兜底，建议安装 ~365MB）",
-                        isDownloading = downloadProgress?.presetId == LocalOnnxClassifierService.PRESET_ID_SIGLIP2_BASE_224,
-                        downloadProgress = downloadProgress,
-                        onDownload = onDownloadSiglip2,
-                        onPause = onPauseDownload
-                    )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
-                    ModelStatusRow(
-                        title = "隐私敏感首筛（Falconsai NSFW）",
-                        ready = hasFastNsfw || hasAnyNsfwModel,
-                        readyText = if (hasFastNsfw) "专职 ViT-224 已就绪（40~80ms/张）" else "复用已有 ONNX 模型（推荐装 ~83MB 专职版）",
-                        missingText = "未安装（建议下载 ~83MB 极速 NSFW 首筛模型）",
-                        isDownloading = downloadProgress?.presetId == LocalOnnxClassifierService.PRESET_ID_NSFW_FAST,
-                        downloadProgress = downloadProgress,
-                        onDownload = onDownloadFastNsfw,
-                        onPause = onPauseDownload,
-                        showDownloadWhenReady = !hasFastNsfw
-                    )
-                }
-            }
-
-            // 3. 重要文件 / 证件敏感资料分流策略
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.FolderSpecial,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "拦截重要文件与证件资料",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "身份证、护照、银行卡、合同公章、医疗病历、账单发票、密码助记词",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = config.detectImportantDocs,
-                            onCheckedChange = { checked -> onUpdateConfig { it.copy(detectImportantDocs = checked) } }
-                        )
-                    }
-
-                    if (config.detectImportantDocs) {
-                        Text(
-                            text = "命中重要文件后的去向",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        ActionChoiceRow(
-                            selected = config.safeDocAction,
-                            onSelect = { act -> onUpdateConfig { it.copy(importantDocAction = act.key) } }
-                        )
-
-                        Text(
-                            text = "识别敏感度（当前阈值 ${(config.docSensitivity * 100).roundToInt()}%）",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            listOf(
-                                "保守防误伤" to 0.32f,
-                                "均衡推荐" to 0.24f,
-                                "严格防漏" to 0.18f
-                            ).forEach { (label, value) ->
-                                val active = kotlin.math.abs(config.docSensitivity - value) < 0.03f
-                                GuardChip(
-                                    label = label,
-                                    selected = active,
-                                    onClick = { onUpdateConfig { it.copy(docSensitivity = value) } }
-                                )
-                            }
-                        }
-
-                        OutlinedTextField(
-                            value = customKeywordsDraft,
-                            onValueChange = { text ->
-                                customKeywordsDraft = text
-                                val parsed = text.split(",", "，", "、", "\n")
-                                    .map { it.trim() }
-                                    .filter { it.isNotEmpty() }
-                                    .distinct()
-                                onUpdateConfig { it.copy(customDocKeywords = parsed) }
-                            },
-                            label = { Text("自定义重要文件词（逗号或顿号分隔）") },
-                            placeholder = { Text("如：营业执照、车牌、体检报告、保密合同") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 8.dp)
                         )
                     }
                 }
             }
 
-            // 4. 隐私 / 敏感图片分流策略
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "拦截隐私 / 敏感图片（NSFW）",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "本地首筛超阈值即刻拦截，避免上传至云端触发审核或隐私泄露",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = config.detectPrivacyNsfw,
-                            onCheckedChange = { checked -> onUpdateConfig { it.copy(detectPrivacyNsfw = checked) } }
-                        )
-                    }
-
-                    if (config.detectPrivacyNsfw) {
-                        Text(
-                            text = "命中隐私图片后的去向",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        ActionChoiceRow(
-                            selected = config.safeNsfwAction,
-                            onSelect = { act -> onUpdateConfig { it.copy(privacyNsfwAction = act.key) } }
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "拦截阈值",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = "${(config.nsfwThreshold * 100).roundToInt()}%",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        Slider(
-                            value = config.nsfwThreshold,
-                            onValueChange = { v -> onUpdateConfig { it.copy(nsfwThreshold = v.coerceIn(0.30f, 0.92f)) } },
-                            valueRange = 0.30f..0.92f
-                        )
-                    }
-                }
-            }
-
-            // 5. 独立隔离相册路径设置
-            if (config.safeDocAction == CloudGuardAction.MOVE_TO_ALBUM || config.safeNsfwAction == CloudGuardAction.MOVE_TO_ALBUM) {
+            // 下载进度条（如有）
+            if (downloadProgress != null) {
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
                 ) {
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "独立隔离相册目录",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            TextButton(
-                                onClick = {
-                                    val def = LocalCloudGuardService.defaultProtectedAlbumDirPath()
-                                    albumPathDraft = def
-                                    onUpdateConfig { it.copy(protectedAlbumPath = "") }
-                                },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
-                            ) {
-                                Text("恢复默认", style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                        OutlinedTextField(
-                            value = albumPathDraft,
-                            onValueChange = { path ->
-                                albumPathDraft = path
-                                onUpdateConfig { it.copy(protectedAlbumPath = path.trim()) }
-                            },
-                            singleLine = true,
-                            label = { Text("目标目录（内部分「重要文件 / 隐私图片」子目录）") },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                }
-            }
-
-            // 6. 一键本地离线分拣全相册（全程不上云）
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
-                border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.40f))
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "一键离线分拣现有相册（0 云端上传）",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "立即用本地 ONNX 扫描全机相册，提前把重要文件与隐私图片分到隐私相册或独立隔离相册，之后再跑云端识别更安心。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (scanProgress.isRunning) {
-                        val frac = if (scanProgress.total > 0) {
-                            (scanProgress.processed.toFloat() / scanProgress.total.toFloat()).coerceIn(0f, 1f)
-                        } else null
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "${scanProgress.stageText}（重要 ${scanProgress.matchedDocs} / 隐私 ${scanProgress.matchedNsfw}）",
+                                text = "${downloadProgress.stageText} ${downloadProgress.sizeSummary}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.weight(1f),
@@ -487,63 +274,895 @@ fun LocalCloudGuardBottomSheet(
                                 overflow = TextOverflow.Ellipsis
                             )
                             TextButton(
-                                onClick = onCancelLocalSort,
+                                onClick = onPauseDownload,
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                             ) {
-                                Text("停止", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+                                Text("暂停", style = MaterialTheme.typography.labelSmall)
                             }
                         }
+                        val frac = downloadProgress.fraction
                         if (frac != null) {
                             LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
                         } else {
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
-                    } else {
-                        Button(
-                            onClick = onRunLocalSortNow,
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp)
+                    }
+                }
+            }
+
+            when (activeTab) {
+                // =========================================================
+                // Tab 0：配置与手动双路引擎选择
+                // =========================================================
+                0 -> {
+                    // 1. 统一前置两大总开关（安全防上云 + 可选常规图省流预筛）
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("立即本地分拣重要文件与隐私图")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                    Text(
+                                        text = "① 上云前安全防上云拦截",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "发往在线模型前先本地拦截重要文件与隐私图；已通过审核的安全图与豁免图 0ms 直接放行不重算",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = config.enabled,
+                                    onCheckedChange = { checked -> onUpdateConfig { it.copy(enabled = checked) } }
+                                )
+                            }
+
+                            if (onToggleCostSavePreScreen != null) {
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                        Text(
+                                            text = "② 常规图本地省流预筛（可选）",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "普通高置信照片直接由本地 ONNX 打标落库省云端 Token，仅疑难图继续上云",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Switch(
+                                        checked = enableCostSavePreScreen,
+                                        onCheckedChange = onToggleCostSavePreScreen
+                                    )
+                                }
+                            }
                         }
                     }
 
-                    lastScanSummary?.let { summary ->
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                    // 2. 手动双路引擎选择（彻底解决「缺少手动选择引擎」）
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
+                                Icon(Icons.Default.Memory, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                                 Text(
-                                    text = "上次分拣完成：共扫描 ${summary.scannedCount} 张",
-                                    style = MaterialTheme.typography.labelMedium,
+                                    text = "手动选择本地识别引擎",
+                                    style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold
                                 )
+                            }
+
+                            // 2A. 重要文件引擎选择器
+                            Text(
+                                text = "重要文件识别引擎",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                GuardOptionChip(
+                                    label = "自动优选",
+                                    selected = config.safeDocEngineSpec == LocalCloudGuardConfig.ENGINE_AUTO,
+                                    onClick = { onUpdateConfig { it.copy(preferredDocPkgId = LocalCloudGuardConfig.ENGINE_AUTO) } }
+                                )
+                                docOnnxOptions.forEach { pkg ->
+                                    val spec = "${LocalCloudGuardConfig.PREFIX_ONNX}${pkg.id}"
+                                    GuardOptionChip(
+                                        label = "ONNX:${pkg.name}",
+                                        selected = config.safeDocEngineSpec == spec || config.safeDocEngineSpec == pkg.id,
+                                        onClick = { onUpdateConfig { it.copy(preferredDocPkgId = spec) } }
+                                    )
+                                }
+                                installedMnnPackages.forEach { mnn ->
+                                    val spec = "${LocalCloudGuardConfig.PREFIX_MNN}${mnn.id}"
+                                    GuardOptionChip(
+                                        label = "MNN:${mnn.name}",
+                                        selected = config.safeDocEngineSpec == spec,
+                                        onClick = { onUpdateConfig { it.copy(preferredDocPkgId = spec) } }
+                                    )
+                                }
+                                GuardOptionChip(
+                                    label = "仅文件名规则",
+                                    selected = config.safeDocEngineSpec == LocalCloudGuardConfig.ENGINE_RULES_ONLY,
+                                    onClick = { onUpdateConfig { it.copy(preferredDocPkgId = LocalCloudGuardConfig.ENGINE_RULES_ONLY) } }
+                                )
+                                GuardOptionChip(
+                                    label = "关闭",
+                                    selected = config.safeDocEngineSpec == LocalCloudGuardConfig.ENGINE_DISABLED,
+                                    onClick = { onUpdateConfig { it.copy(preferredDocPkgId = LocalCloudGuardConfig.ENGINE_DISABLED) } }
+                                )
+                            }
+                            if (!hasSiglip2) {
+                                OutlinedButton(
+                                    onClick = { onDownloadPreset(LocalOnnxClassifierService.PRESET_ID_SIGLIP2_BASE_224) },
+                                    enabled = downloadProgress == null,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(Icons.Default.Download, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("下载推荐重要文件引擎 SigLIP 2 (~365MB)", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+                            // 2B. 隐私敏感引擎选择器
+                            Text(
+                                text = "隐私敏感识别引擎（与隐私工作台同步）",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                GuardOptionChip(
+                                    label = "自动优选",
+                                    selected = config.safeNsfwEngineSpec == LocalCloudGuardConfig.ENGINE_AUTO,
+                                    onClick = { onUpdateConfig { it.copy(preferredNsfwPkgId = LocalCloudGuardConfig.ENGINE_AUTO) } }
+                                )
+                                installedOnnxPackages.forEach { pkg ->
+                                    val spec = "${LocalCloudGuardConfig.PREFIX_ONNX}${pkg.id}"
+                                    GuardOptionChip(
+                                        label = "ONNX:${pkg.name}",
+                                        selected = config.safeNsfwEngineSpec == spec || config.safeNsfwEngineSpec == pkg.id,
+                                        onClick = { onUpdateConfig { it.copy(preferredNsfwPkgId = spec) } }
+                                    )
+                                }
+                                installedMnnPackages.forEach { mnn ->
+                                    val spec = "${LocalCloudGuardConfig.PREFIX_MNN}${mnn.id}"
+                                    GuardOptionChip(
+                                        label = "MNN:${mnn.name}",
+                                        selected = config.safeNsfwEngineSpec == spec,
+                                        onClick = { onUpdateConfig { it.copy(preferredNsfwPkgId = spec) } }
+                                    )
+                                }
+                                GuardOptionChip(
+                                    label = "仅已有评分",
+                                    selected = config.safeNsfwEngineSpec == LocalCloudGuardConfig.ENGINE_RULES_ONLY,
+                                    onClick = { onUpdateConfig { it.copy(preferredNsfwPkgId = LocalCloudGuardConfig.ENGINE_RULES_ONLY) } }
+                                )
+                                GuardOptionChip(
+                                    label = "关闭",
+                                    selected = config.safeNsfwEngineSpec == LocalCloudGuardConfig.ENGINE_DISABLED,
+                                    onClick = { onUpdateConfig { it.copy(preferredNsfwPkgId = LocalCloudGuardConfig.ENGINE_DISABLED) } }
+                                )
+                            }
+                            if (!hasNsfwFast) {
+                                OutlinedButton(
+                                    onClick = { onDownloadPreset(LocalOnnxClassifierService.PRESET_ID_NSFW_FAST) },
+                                    enabled = downloadProgress == null,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(Icons.Default.Download, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("下载极速隐私首筛 Falconsai ViT (~83MB)", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. 边缘疑似图处理方案（双方案自由选）
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "边缘疑似图处理方案",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "当分数刚过阈值处于中间地带时，可自由选择先入隐私相册并保留一键撤回，或交由本机 MNN 视觉大模型自动读图复核。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                GuardOptionChip(
+                                    label = "直接进隐私相册（可撤回）",
+                                    selected = config.safeEdgePolicy == CloudGuardEdgePolicy.DIRECT_VAULT_WITH_UNDO,
+                                    onClick = { onUpdateConfig { it.copy(edgePolicy = CloudGuardEdgePolicy.DIRECT_VAULT_WITH_UNDO.key) } }
+                                )
+                                GuardOptionChip(
+                                    label = "本机 MNN 大模型二次复核",
+                                    selected = config.safeEdgePolicy == CloudGuardEdgePolicy.MNN_SECOND_CHECK,
+                                    onClick = { onUpdateConfig { it.copy(edgePolicy = CloudGuardEdgePolicy.MNN_SECOND_CHECK.key) } }
+                                )
+                            }
+                            if (config.safeEdgePolicy == CloudGuardEdgePolicy.MNN_SECOND_CHECK) {
+                                if (installedMnnPackages.isEmpty()) {
+                                    Text(
+                                        text = "当前尚未安装本地 MNN 视觉模型（可在「设置 → AI 识别与模型 → 本地离线」下载），未安装时将自动回退为直接进隐私相册并留痕撤回。",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                } else {
+                                    Text(
+                                        text = "复核所用 MNN 模型：",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        installedMnnPackages.forEach { mnn ->
+                                            val chosen = (config.mnnEdgeVerifyPkgId == mnn.id) ||
+                                                (config.mnnEdgeVerifyPkgId.isNullOrBlank() && installedMnnPackages.first().id == mnn.id)
+                                            GuardOptionChip(
+                                                label = mnn.name,
+                                                selected = chosen,
+                                                onClick = { onUpdateConfig { it.copy(mnnEdgeVerifyPkgId = mnn.id) } }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 4. 重要文件细分子类 + 精准度门控 + 统一隐私相册去向
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text("重要文件与证件拦截", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "默认仅开启 5 类核心证件/机密，日常购物/转账截图类默认关闭防误伤",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = config.detectImportantDocs,
+                                    onCheckedChange = { v -> onUpdateConfig { it.copy(detectImportantDocs = v) } }
+                                )
+                            }
+                            if (config.detectImportantDocs) {
+                                Text("去向（统一收口隐私相册）", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    GuardOptionChip(
+                                        label = "移入隐私相册（重要文件组）",
+                                        selected = config.safeDocAction == CloudGuardAction.PRIVACY_VAULT,
+                                        onClick = { onUpdateConfig { it.copy(importantDocAction = CloudGuardAction.PRIVACY_VAULT.key) } }
+                                    )
+                                    GuardOptionChip(
+                                        label = "仅本地阻断不上云",
+                                        selected = config.safeDocAction == CloudGuardAction.SKIP_ONLY,
+                                        onClick = { onUpdateConfig { it.copy(importantDocAction = CloudGuardAction.SKIP_ONLY.key) } }
+                                    )
+                                }
+                                Text("启用检测子类（点按开关）", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                val enabledCats = config.safeEnabledDocCategories
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Siglip2ZeroShotEngine.ALL_DOC_CATEGORIES.forEach { (catKey, label) ->
+                                        val active = catKey in enabledCats
+                                        GuardOptionChip(
+                                            label = label,
+                                            selected = active,
+                                            onClick = {
+                                                onUpdateConfig { cur ->
+                                                    val curSet = cur.safeEnabledDocCategories.toMutableSet()
+                                                    if (active) curSet.remove(catKey) else curSet.add(catKey)
+                                                    cur.copy(enabledDocCategories = curSet.toList())
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
                                 Text(
-                                    text = "重要文件 ${summary.importantDocCount} 张 | 隐私图 ${summary.privacyNsfwCount} 张 | 隐私相册 +${summary.movedToVaultCount} | 隔离相册 +${summary.movedToAlbumCount}",
-                                    style = MaterialTheme.typography.bodySmall,
+                                    text = "识别阈值 ${(config.docSensitivity * 100).roundToInt()}% · 日常场景防误伤强度",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf(
+                                        Triple("保守防误伤 (36%)", 0.36f, 0.02f),
+                                        Triple("均衡推荐 (28%)", 0.28f, -0.06f),
+                                        Triple("严格防漏 (20%)", 0.20f, -0.14f)
+                                    ).forEach { (label, thresh, margin) ->
+                                        GuardOptionChip(
+                                            label = label,
+                                            selected = kotlin.math.abs(config.docSensitivity - thresh) < 0.03f,
+                                            onClick = { onUpdateConfig { it.copy(docSensitivity = thresh, docMinMargin = margin) } }
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("启用文件名证件关键词兜底", style = MaterialTheme.typography.bodySmall)
+                                    Switch(
+                                        checked = config.enableFilenameRules,
+                                        onCheckedChange = { v -> onUpdateConfig { it.copy(enableFilenameRules = v) } }
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = customKeywordsDraft,
+                                    onValueChange = { text ->
+                                        customKeywordsDraft = text
+                                        val parsed = text.split(",", "，", "、", "\n").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                                        onUpdateConfig { it.copy(customDocKeywords = parsed) }
+                                    },
+                                    label = { Text("自定义重要文件关键词（逗号分隔）") },
+                                    placeholder = { Text("如：营业执照，房产证，体检报告") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+
+                    // 5. 隐私图片拦截（与隐私工作台共享阈值与白名单）
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text("隐私 / 敏感图片拦截", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Text("与隐私空间共享阈值与永久豁免名单", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                Switch(
+                                    checked = config.detectPrivacyNsfw,
+                                    onCheckedChange = { v -> onUpdateConfig { it.copy(detectPrivacyNsfw = v) } }
+                                )
+                            }
+                            if (config.detectPrivacyNsfw) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    GuardOptionChip(
+                                        label = "移入隐私相册（隐私图片组）",
+                                        selected = config.safeNsfwAction == CloudGuardAction.PRIVACY_VAULT,
+                                        onClick = { onUpdateConfig { it.copy(privacyNsfwAction = CloudGuardAction.PRIVACY_VAULT.key) } }
+                                    )
+                                    GuardOptionChip(
+                                        label = "仅本地阻断不上云",
+                                        selected = config.safeNsfwAction == CloudGuardAction.SKIP_ONLY,
+                                        onClick = { onUpdateConfig { it.copy(privacyNsfwAction = CloudGuardAction.SKIP_ONLY.key) } }
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("敏感拦截阈值", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("${(config.nsfwThreshold * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                                }
+                                Slider(
+                                    value = config.nsfwThreshold,
+                                    onValueChange = { v -> onUpdateConfig { it.copy(nsfwThreshold = v) } },
+                                    valueRange = 0.30f..0.92f
+                                )
+                            }
+                        }
+                    }
+
+                    // 6. 去重指纹缓存与永久豁免管理
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Default.VerifiedUser, null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(18.dp))
+                                Text("去重缓存与误判豁免（绝不重复筛选）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            }
+                            Text(
+                                text = "已过筛安全图缓存：$safeCacheCount 张（规则不变时开启自动 0ms 直接放行）\n用户永久豁免白名单：$exemptCount 张（误判撤回后永久不再拦截）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = onClearSafeCache,
+                                    enabled = safeCacheCount > 0,
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Text("清空安全缓存", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = onClearExemptions,
+                                    enabled = exemptCount > 0,
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Text("清空豁免名单", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // =========================================================
+                // Tab 1：先扫后审可视化审核队列 + 单图快速打分诊断器
+                // =========================================================
+                1 -> {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("本地只读安检（先看分值依据，确认后再移入）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                CloudGuardScanScope.entries.forEach { sc ->
+                                    GuardOptionChip(
+                                        label = sc.displayLabel,
+                                        selected = selectedScope == sc,
+                                        onClick = { selectedScope = sc }
+                                    )
+                                }
+                            }
+                            if (scanProgress.isRunning) {
+                                val frac = if (scanProgress.total > 0) {
+                                    (scanProgress.processed.toFloat() / scanProgress.total.toFloat()).coerceIn(0f, 1f)
+                                } else null
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "${scanProgress.stageText}（命中 重要${scanProgress.matchedDocs} / 隐私${scanProgress.matchedNsfw}）",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 2
+                                    )
+                                    TextButton(onClick = onCancelScan) {
+                                        Text("停止", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                                if (frac != null) LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                                else LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            } else {
+                                Button(
+                                    onClick = { onRunPreviewScan(selectedScope) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("开始扫描预览（不直接移动文件）")
+                                }
+                            }
+                        }
+                    }
+
+                    // 最近提交结果提示
+                    lastCommitSummary?.let { cs ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.35f)
+                        ) {
+                            Text(
+                                text = "已执行：移入隐私相册 ${cs.movedToVaultCount} 张 · 仅阻断 ${cs.skippedOnlyCount} 张 · 标为误判永久豁免 ${cs.markedExemptCount} 张",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.fillMaxWidth().padding(12.dp)
+                            )
+                        }
+                    }
+
+                    // 审核队列卡片列表
+                    if (previewResult != null) {
+                        val allCands = previewResult.candidates
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "本次扫描 ${previewResult.scannedCount} 张（跳过已过筛安全图 ${previewResult.skippedCachedSafeCount} 张 · 跳过豁免 ${previewResult.skippedExemptCount} 张）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "使用引擎：${previewResult.usedModelsSummary}",
+                                    style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
-                                Text(
-                                    text = "使用引擎：${summary.usedModelsSummary}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                summary.warningMessage?.let { w ->
+                                if (allCands.isEmpty()) {
                                     Text(
-                                        text = w,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.tertiary
+                                        text = previewResult.warningMessage ?: "未检出需要拦截的重要文件或隐私图片，全部安全放行！",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.tertiary,
+                                        fontWeight = FontWeight.Medium
                                     )
+                                } else {
+                                    val filtered = when (reviewFilter) {
+                                        1 -> allCands.filter { it.verdict.triggerType == CloudGuardTriggerType.IMPORTANT_DOC || it.verdict.triggerType == CloudGuardTriggerType.BOTH }
+                                        2 -> allCands.filter { it.verdict.triggerType == CloudGuardTriggerType.PRIVACY_NSFW || it.verdict.triggerType == CloudGuardTriggerType.BOTH }
+                                        3 -> allCands.filter { it.verdict.isEdgeCase }
+                                        else -> allCands
+                                    }
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        GuardOptionChip("全部 ${allCands.size}", reviewFilter == 0) { reviewFilter = 0 }
+                                        GuardOptionChip("重要文件 ${allCands.count { it.verdict.triggerType == CloudGuardTriggerType.IMPORTANT_DOC || it.verdict.triggerType == CloudGuardTriggerType.BOTH }}", reviewFilter == 1) { reviewFilter = 1 }
+                                        GuardOptionChip("隐私 ${allCands.count { it.verdict.triggerType == CloudGuardTriggerType.PRIVACY_NSFW || it.verdict.triggerType == CloudGuardTriggerType.BOTH }}", reviewFilter == 2) { reviewFilter = 2 }
+                                        GuardOptionChip("边缘疑似 ${allCands.count { it.verdict.isEdgeCase }}", reviewFilter == 3) { reviewFilter = 3 }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextButton(
+                                            onClick = { selectedCandidatePaths = filtered.map { it.path }.toSet() },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                        ) { Text("全选当前", style = MaterialTheme.typography.labelSmall) }
+                                        TextButton(
+                                            onClick = { selectedCandidatePaths = emptySet() },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                        ) { Text("全不选", style = MaterialTheme.typography.labelSmall) }
+                                    }
+                                    filtered.take(60).forEach { cand ->
+                                        val checked = cand.path in selectedCandidatePaths
+                                        val ev = cand.verdict.evidence
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (checked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)
+                                            else MaterialTheme.colorScheme.surface,
+                                            border = BorderStroke(
+                                                0.8.dp,
+                                                if (checked) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                                                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+                                            ),
+                                            modifier = Modifier.fillMaxWidth().clickable {
+                                                selectedCandidatePaths = if (checked) selectedCandidatePaths - cand.path else selectedCandidatePaths + cand.path
+                                            }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().padding(8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                AsyncImage(
+                                                    model = ImageRequest.Builder(context).data(cand.path).size(160).crossfade(false).build(),
+                                                    contentDescription = cand.name,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.size(56.dp).clip(RoundedCornerShape(8.dp))
+                                                )
+                                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = cand.name,
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f, fill = false)
+                                                        )
+                                                        if (cand.verdict.isEdgeCase) {
+                                                            Text(
+                                                                text = "边缘疑似",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.error
+                                                            )
+                                                        }
+                                                    }
+                                                    Text(
+                                                        text = ev.conciseSummary(),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 3,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                Checkbox(
+                                                    checked = checked,
+                                                    onCheckedChange = { c ->
+                                                        selectedCandidatePaths = if (c) selectedCandidatePaths + cand.path else selectedCandidatePaths - cand.path
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (filtered.size > 60) {
+                                        Text("当前仅预览前 60 张（全部勾选提交将生效于全部 ${selectedCandidatePaths.size} 张）", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    val toProtect = allCands.filter { it.path in selectedCandidatePaths }
+                                    val toExempt = allCands.filter { it.path !in selectedCandidatePaths }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Button(
+                                            onClick = { onCommitReview(toProtect, toExempt) },
+                                            enabled = toProtect.isNotEmpty() || toExempt.isNotEmpty(),
+                                            modifier = Modifier.weight(1f),
+                                            shape = RoundedCornerShape(12.dp)
+                                        ) {
+                                            Icon(Icons.Default.Lock, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                if (toExempt.isNotEmpty()) "确认移入 ${toProtect.size} 张（其余 ${toExempt.size} 张豁免）"
+                                                else "确认移入隐私相册 (${toProtect.size} 张)",
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 单图快速试跑诊断器
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Default.BugReport, null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(18.dp))
+                                Text("单图打分诊断器（调阈值神器）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            }
+                            Text(
+                                text = "任选 1 张日常图或证件图，实时打印双路引擎耗时、各探针原始分值、对照日常场景分与是否拦截。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            OutlinedButton(
+                                onClick = { singleImagePicker.launch("image/*") },
+                                enabled = !isDiagnosing,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text(if (isDiagnosing) "正在用本地引擎测算..." else "选择 1 张图片实测打分")
+                            }
+                            diagnosticResult?.let { diag ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.colorScheme.surface
+                                ) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = "${diag.fileName}（${diag.elapsedMs}ms）",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = if (diag.verdict.shouldIntercept) "结论：命中拦截 -> ${diag.verdict.reason}"
+                                            else if (diag.marginSuppressed) "结论：已放行（日常对照分压倒文档探针，已自动抑制误报）"
+                                            else "结论：安全放行（未触及阈值）",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (diag.verdict.shouldIntercept) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "引擎：重要文件=${diag.docEngineUsed} | 隐私=${diag.nsfwEngineUsed}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            text = "隐私分：${(diag.nsfwScore * 100).roundToInt()}%（阈值 ${(config.nsfwThreshold * 100).roundToInt()}%）" +
+                                                if (diag.bestNonDocLabel.isNotBlank()) " | 日常对照最高：${diag.bestNonDocLabel} ${(diag.bestNonDocScore * 100).roundToInt()}%" else "",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        if (diag.docProbeScores.isNotEmpty()) {
+                                            Text(
+                                                text = "重要文件探针分值：" + diag.docProbeScores.entries.take(5)
+                                                    .joinToString(" · ") { (k, v) -> "$k ${(v * 100).roundToInt()}%" },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // =========================================================
+                // Tab 2：拦截审计日志与按单张/整批一键撤回
+                // =========================================================
+                2 -> {
+                    if (auditLogs.isEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(Icons.Default.History, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(32.dp))
+                                Text("暂无本地拦截记录", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "后续无论手动安检还是云端前自动拦截，都会在这里留下完整引擎与分值依据并支持一键撤回。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    } else {
+                        val fmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
+                        val grouped = remember(auditLogs) { auditLogs.groupBy { it.batchId.ifBlank { it.id } } }
+                        grouped.entries.take(15).forEach { (batchId, items) ->
+                            val activeCount = items.count { !it.undone }
+                            val first = items.first()
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "${first.batchLabel.ifBlank { "本地拦截批次" }} · ${items.size} 张",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = fmt.format(Date(first.timestampMs)),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        if (activeCount > 0) {
+                                            FilledTonalButton(
+                                                onClick = { onUndoAuditBatch(batchId) },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                            ) {
+                                                Icon(Icons.Default.Restore, null, modifier = Modifier.size(14.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("整批撤回 ($activeCount)", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        } else {
+                                            Text("已全部撤回", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                                        }
+                                    }
+                                    items.take(8).forEach { log ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = log.fileName,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = log.evidence.conciseSummary(),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (log.undone) {
+                                                Icon(Icons.Default.CheckCircle, null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(16.dp))
+                                            } else {
+                                                TextButton(
+                                                    onClick = { onUndoAuditEntry(log.id) },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                                ) {
+                                                    Text("撤回豁免", style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (items.size > 8) {
+                                        Text("其余 ${items.size - 8} 张可使用上方「整批撤回」统一处理", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
                                 }
                             }
                         }
@@ -555,111 +1174,7 @@ fun LocalCloudGuardBottomSheet(
 }
 
 @Composable
-private fun ModelStatusRow(
-    title: String,
-    ready: Boolean,
-    readyText: String,
-    missingText: String,
-    isDownloading: Boolean,
-    downloadProgress: OnnxDownloadProgress?,
-    onDownload: () -> Unit,
-    onPause: () -> Unit,
-    showDownloadWhenReady: Boolean = false
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(
-                imageVector = if (ready) Icons.Default.CheckCircle else Icons.Default.Warning,
-                contentDescription = null,
-                tint = if (ready) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
-                modifier = Modifier.size(16.dp)
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = if (ready) readyText else missingText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            if (isDownloading) {
-                OutlinedButton(
-                    onClick = onPause,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Icon(Icons.Default.Pause, null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("暂停", style = MaterialTheme.typography.labelSmall)
-                }
-            } else if (!ready || showDownloadWhenReady) {
-                FilledTonalButton(
-                    onClick = onDownload,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Icon(Icons.Default.Download, null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("下载", style = MaterialTheme.typography.labelSmall)
-                }
-            }
-        }
-        if (isDownloading && downloadProgress != null) {
-            Text(
-                text = "${downloadProgress.stageText} (${downloadProgress.sizeSummary})",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            val frac = downloadProgress.fraction
-            if (frac != null) {
-                LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
-            } else {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ActionChoiceRow(
-    selected: CloudGuardAction,
-    onSelect: (CloudGuardAction) -> Unit
-) {
-    FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        GuardChip(
-            label = "移入隐私相册",
-            selected = selected == CloudGuardAction.PRIVACY_VAULT,
-            onClick = { onSelect(CloudGuardAction.PRIVACY_VAULT) }
-        )
-        GuardChip(
-            label = "单独转入其他相册",
-            selected = selected == CloudGuardAction.MOVE_TO_ALBUM,
-            onClick = { onSelect(CloudGuardAction.MOVE_TO_ALBUM) }
-        )
-        GuardChip(
-            label = "仅拦截不上云",
-            selected = selected == CloudGuardAction.SKIP_ONLY,
-            onClick = { onSelect(CloudGuardAction.SKIP_ONLY) }
-        )
-    }
-}
-
-@Composable
-private fun GuardChip(
+private fun GuardOptionChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit
@@ -669,7 +1184,7 @@ private fun GuardChip(
         shape = CircleShape,
         color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
         border = BorderStroke(
-            0.8.dp,
+            1.dp,
             if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
         )
     ) {
@@ -677,10 +1192,10 @@ private fun GuardChip(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
             softWrap = false,
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
         )
     }
 }

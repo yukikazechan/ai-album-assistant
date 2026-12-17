@@ -77,14 +77,15 @@ import com.example.albumassistant.data.service.DecisionStudioRunState
 import kotlin.math.roundToInt
 
 /**
- * 谷歌 Gemini Decision 2 / 决策模型专属相册工坊（0 输出 Token / ~150ms 极速多维评分）：
- * 1. 智能选大片 / 挑壁纸（CURATE_BEST）
- * 2. 智能找废片 / 一键清理（FIND_CLUTTER）
- * 3. 自定义自然语言零训练极速筛图与多路分桶（CUSTOM_FILTER）
+ * 按单一用户场景锁定的智能相册筛选/评估工具面板（v3.1.0 清晰边界重构，不以底层模型名绑死标题）：
+ * - [DecisionModelCodec.StudioMode.CURATE_BEST]：任务页「智能选大片与壁纸」（支持综合出片 / 锁屏壁纸 / 连拍择优 / 人像光影预设）
+ * - [DecisionModelCodec.StudioMode.FIND_CLUTTER]：任务页「智能废片与临时图清理」（支持全面体检 / 仅模糊误拍 / 仅临时截图预设）
+ * - [DecisionModelCodec.StudioMode.CUSTOM_FILTER]：搜索页「AI 智能规则筛图与分桶」（1~8 条自然语言条件 + 可选多路分桶）
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun DecisionStudioBottomSheet(
+    lockedMode: DecisionModelCodec.StudioMode,
     runState: DecisionStudioRunState,
     lastResult: DecisionStudioRunResult?,
     localCloudGuardEnabled: Boolean,
@@ -105,8 +106,10 @@ fun DecisionStudioBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
 
-    var selectedMode by remember { mutableStateOf(DecisionModelCodec.StudioMode.CURATE_BEST) }
+    val selectedMode = lockedMode
     var maxPhotos by remember { mutableIntStateOf(60) }
+    var activeCuratePreset by remember { mutableIntStateOf(0) } // 0=综合出片 1=绝美壁纸 2=连拍择优 3=人像光影
+    var activeClutterPreset by remember { mutableIntStateOf(0) } // 0=全面废片 1=仅模糊误拍 2=仅临时截图
     var customRulesText by remember { mutableStateOf("画面清晰美观适合发朋友圈，光线构图出众") }
     var customBucketsText by remember { mutableStateOf("精选留念，日常普通，可以清理") }
     var selectedPaths by remember(lastResult) {
@@ -121,13 +124,19 @@ fun DecisionStudioBottomSheet(
     var moveAlbumName by remember(selectedMode) {
         mutableStateOf(
             when (selectedMode) {
-                DecisionModelCodec.StudioMode.CURATE_BEST -> "决策精选大片"
+                DecisionModelCodec.StudioMode.CURATE_BEST -> "精选大片"
                 DecisionModelCodec.StudioMode.FIND_CLUTTER -> "待清理废片"
-                DecisionModelCodec.StudioMode.CUSTOM_FILTER -> "决策筛选结果"
+                DecisionModelCodec.StudioMode.CUSTOM_FILTER -> "智能筛选结果"
             }
         )
     }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    val sheetTitle = when (selectedMode) {
+        DecisionModelCodec.StudioMode.CURATE_BEST -> "智能选大片与壁纸"
+        DecisionModelCodec.StudioMode.FIND_CLUTTER -> "智能废片与临时图清理"
+        DecisionModelCodec.StudioMode.CUSTOM_FILTER -> "AI 智能规则筛图"
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -155,15 +164,15 @@ fun DecisionStudioBottomSheet(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "决策模型工坊（Gemini Decision 2）",
+                        text = sheetTitle,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = activeDecisionModelLabel?.let { "当前引擎：$it（0 输出 Token 并行决策）" }
-                            ?: "未配置决策模型，请先在「设置 → AI 模型」填写 gemini-decision-2",
+                        text = activeDecisionModelLabel?.let { "当前加速引擎：$it" }
+                            ?: "未配置决策加速引擎，请先在「设置 → AI 识别与模型」配置任意决策模型",
                         style = MaterialTheme.typography.bodySmall,
                         color = if (activeDecisionModelLabel != null) MaterialTheme.colorScheme.onSurfaceVariant
                         else MaterialTheme.colorScheme.error,
@@ -194,26 +203,37 @@ fun DecisionStudioBottomSheet(
                 }
             }
 
-            // 模式切换胶囊
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                StudioModeChip(
-                    label = "智能选大片 / 壁纸",
-                    selected = selectedMode == DecisionModelCodec.StudioMode.CURATE_BEST,
-                    onClick = { selectedMode = DecisionModelCodec.StudioMode.CURATE_BEST }
-                )
-                StudioModeChip(
-                    label = "智能找废片 / 清理",
-                    selected = selectedMode == DecisionModelCodec.StudioMode.FIND_CLUTTER,
-                    onClick = { selectedMode = DecisionModelCodec.StudioMode.FIND_CLUTTER }
-                )
-                StudioModeChip(
-                    label = "自定义极速筛图",
-                    selected = selectedMode == DecisionModelCodec.StudioMode.CUSTOM_FILTER,
-                    onClick = { selectedMode = DecisionModelCodec.StudioMode.CUSTOM_FILTER }
-                )
+            // 按场景展示专属实用预设（不再把三个不相关模式揉在同一个弹窗里）
+            when (selectedMode) {
+                DecisionModelCodec.StudioMode.CURATE_BEST -> {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("综合出片精选", "绝美手机壁纸", "连拍择优挑清晰", "人像光影高光").forEachIndexed { idx, label ->
+                            StudioModeChip(
+                                label = label,
+                                selected = activeCuratePreset == idx,
+                                onClick = { activeCuratePreset = idx }
+                            )
+                        }
+                    }
+                }
+                DecisionModelCodec.StudioMode.FIND_CLUTTER -> {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("全面废片体检", "仅模糊虚焦与误拍", "仅临时截图与验证码").forEachIndexed { idx, label ->
+                            StudioModeChip(
+                                label = label,
+                                selected = activeClutterPreset == idx,
+                                onClick = { activeClutterPreset = idx }
+                            )
+                        }
+                    }
+                }
+                DecisionModelCodec.StudioMode.CUSTOM_FILTER -> Unit
             }
 
             // 模式说明 + 参数
@@ -338,9 +358,45 @@ fun DecisionStudioBottomSheet(
                     } else {
                         Button(
                             onClick = {
-                                val rules = customRulesText.split(",", "，", "\n").map { it.trim() }.filter { it.isNotEmpty() }
-                                val buckets = customBucketsText.split(",", "，", "、", "\n").map { it.trim() }.filter { it.isNotEmpty() }
-                                onRunScan(selectedMode, maxPhotos, rules, buckets)
+                                val (dispatchMode, dispatchRules, dispatchBuckets) = when (selectedMode) {
+                                    DecisionModelCodec.StudioMode.CURATE_BEST -> when (activeCuratePreset) {
+                                        1 -> Triple(
+                                            DecisionModelCodec.StudioMode.CUSTOM_FILTER,
+                                            listOf("构图干净无杂乱UI文字，色彩质感极佳，适合做高清手机或桌面壁纸"),
+                                            listOf("绝美壁纸", "日常普通")
+                                        )
+                                        2 -> Triple(
+                                            DecisionModelCodec.StudioMode.CUSTOM_FILTER,
+                                            listOf("主体对焦极其锐利无运动模糊，构图端正，连拍中画质最清晰的最佳一张"),
+                                            listOf("连拍最佳", "轻微模糊")
+                                        )
+                                        3 -> Triple(
+                                            DecisionModelCodec.StudioMode.CUSTOM_FILTER,
+                                            listOf("人像眼神清晰表情自然，光线层次与肤色质感出众的高光照片"),
+                                            listOf("人像高光", "普通随拍")
+                                        )
+                                        else -> Triple(DecisionModelCodec.StudioMode.CURATE_BEST, emptyList(), emptyList())
+                                    }
+                                    DecisionModelCodec.StudioMode.FIND_CLUTTER -> when (activeClutterPreset) {
+                                        1 -> Triple(
+                                            DecisionModelCodec.StudioMode.CUSTOM_FILTER,
+                                            listOf("画面明显模糊抖动、失焦，或口袋/地面/遮挡镜头等误拍废片"),
+                                            listOf("模糊误拍废片", "正常可保留")
+                                        )
+                                        2 -> Triple(
+                                            DecisionModelCodec.StudioMode.CUSTOM_FILTER,
+                                            listOf("一次性临时截图：验证码、快递物流、过期二维码、弹窗或无长期保留价值的界面截图"),
+                                            listOf("临时可清截图", "有价值内容")
+                                        )
+                                        else -> Triple(DecisionModelCodec.StudioMode.FIND_CLUTTER, emptyList(), emptyList())
+                                    }
+                                    DecisionModelCodec.StudioMode.CUSTOM_FILTER -> {
+                                        val rules = customRulesText.split(",", "，", "\n").map { it.trim() }.filter { it.isNotEmpty() }
+                                        val buckets = customBucketsText.split(",", "，", "、", "\n").map { it.trim() }.filter { it.isNotEmpty() }
+                                        Triple(DecisionModelCodec.StudioMode.CUSTOM_FILTER, rules, buckets)
+                                    }
+                                }
+                                onRunScan(dispatchMode, maxPhotos, dispatchRules, dispatchBuckets)
                             },
                             enabled = activeDecisionModelLabel != null,
                             modifier = Modifier.fillMaxWidth(),
@@ -350,9 +406,9 @@ fun DecisionStudioBottomSheet(
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 when (selectedMode) {
-                                    DecisionModelCodec.StudioMode.CURATE_BEST -> "开始极速选大片（最近 $maxPhotos 张）"
-                                    DecisionModelCodec.StudioMode.FIND_CLUTTER -> "开始极速找废片（最近 $maxPhotos 张）"
-                                    DecisionModelCodec.StudioMode.CUSTOM_FILTER -> "按自定义规则极速筛图（最近 $maxPhotos 张）"
+                                    DecisionModelCodec.StudioMode.CURATE_BEST -> "开始选大片（最近 $maxPhotos 张）"
+                                    DecisionModelCodec.StudioMode.FIND_CLUTTER -> "开始废片体检（最近 $maxPhotos 张）"
+                                    DecisionModelCodec.StudioMode.CUSTOM_FILTER -> "按规则智能筛图（最近 $maxPhotos 张）"
                                 }
                             )
                         }
